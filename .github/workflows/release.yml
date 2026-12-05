@@ -18,8 +18,15 @@ env:
 
 jobs:
   guest:
-    name: Guest (Linux, static)
-    runs-on: ubuntu-latest
+    name: Guest (${{ matrix.arch }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            arch: x86_64
+          - os: ubuntu-24.04-arm
+            arch: aarch64
     steps:
       - uses: actions/checkout@v4
       - name: The tag matches Cargo.toml
@@ -29,12 +36,12 @@ jobs:
             echo "Tag $GITHUB_REF_NAME does not match version $version in Cargo.toml"
             exit 1
           fi
-      - run: rustup target add x86_64-unknown-linux-musl
-      - run: cargo build --release -p habitat-guest --target x86_64-unknown-linux-musl
+      - run: rustup target add ${{ matrix.arch }}-unknown-linux-musl
+      - run: cargo build --release -p habitat-guest --target ${{ matrix.arch }}-unknown-linux-musl
       - uses: actions/upload-artifact@v4
         with:
-          name: guest
-          path: target/x86_64-unknown-linux-musl/release/habitat-guest
+          name: guest-${{ matrix.arch }}
+          path: target/${{ matrix.arch }}-unknown-linux-musl/release/habitat-guest
 
   build:
     name: Build (${{ matrix.target }})
@@ -46,19 +53,26 @@ jobs:
         include:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
+            arch: x86_64
           - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
+            arch: x86_64
+          - os: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+            arch: aarch64
           - os: macos-latest
             target: aarch64-apple-darwin
+            arch: aarch64
           - os: macos-latest
             target: x86_64-apple-darwin
+            arch: x86_64
     steps:
       - uses: actions/checkout@v4
       - run: rustup target add ${{ matrix.target }}
       - run: cargo build --release -p habitat-ai --target ${{ matrix.target }}
       - uses: actions/download-artifact@v4
         with:
-          name: guest
+          name: guest-${{ matrix.arch }}
           path: guest
       - name: Package (Windows)
         if: runner.os == 'Windows'
@@ -121,17 +135,24 @@ jobs:
         include:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
+            arch: x86_64
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
+            arch: x86_64
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            arch: aarch64
           - os: macos-latest
             target: aarch64-apple-darwin
+            arch: aarch64
           - os: macos-latest
             target: x86_64-apple-darwin
+            arch: x86_64
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
-          name: guest
+          name: guest-${{ matrix.arch }}
           path: packages/python/data/scripts
       - name: The guest is executable
         if: runner.os != 'Windows'
