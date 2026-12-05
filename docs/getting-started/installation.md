@@ -20,16 +20,15 @@
     ```
 
     It installs Habitat in `~/.local/bin` and runs `habitat setup` (below).
-    VMs need an Intel Mac for now; on Apple silicon agents run on
-    the host (`--body host`).
 
-=== "Linux (x86-64)"
+=== "Linux"
 
     ```bash
     curl -fsSL https://habitat-ai-labs.github.io/habitat/install.sh | sh
     ```
 
     It installs Habitat in `~/.local/bin` and runs `habitat setup` (below).
+    Works on x86-64 and ARM64 (Raspberry Pi 4 or 5 with a 64-bit system).
 
 === "pip"
 
@@ -42,6 +41,10 @@
 
     The package holds the `habitat` program for your platform and its guest;
     `habitat setup` installs QEMU and downloads the VM image.
+
+VMs need an x86-64 processor for now. On ARM computers (Apple silicon Macs,
+Raspberry Pi) Habitat runs and agents run on the computer itself
+(`--body host`); VMs on ARM come in a later release.
 
 Run the same command again to update. Every download is checked against the
 release's `SHA256SUMS`. To pin a version, set `HABITAT_VERSION=v0.2.0` first.
