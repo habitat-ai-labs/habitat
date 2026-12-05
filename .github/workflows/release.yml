@@ -38,7 +38,7 @@ jobs:
           fi
       - run: rustup target add ${{ matrix.arch }}-unknown-linux-musl
       - run: cargo build --release -p habitat-guest --target ${{ matrix.arch }}-unknown-linux-musl
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: guest-${{ matrix.arch }}
           path: target/${{ matrix.arch }}-unknown-linux-musl/release/habitat-guest
@@ -90,7 +90,7 @@ jobs:
           cp target/${{ matrix.target }}/release/habitat guest/habitat-guest LICENSE README.md "$dir"
           chmod 755 "$dir/habitat" "$dir/habitat-guest"
           tar -czf "$dir.tar.gz" -C "$dir" .
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: habitat-${{ matrix.target }}
           path: habitat-${{ matrix.target }}.*
@@ -163,7 +163,7 @@ jobs:
           manylinux: "2_28"
           working-directory: packages/python
           args: --release --out dist
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: wheels-${{ matrix.target }}
           path: packages/python/dist/*.whl
