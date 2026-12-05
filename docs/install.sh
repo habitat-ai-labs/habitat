@@ -4,14 +4,14 @@
 #   curl -fsSL https://habitat-ai-labs.github.io/habitat/install.sh | sh
 #
 # Puts `habitat` in ~/.local/bin and the guest it runs in VMs in
-# ~/.local/lib/habitat, checking both against the release's SHA256SUMS. On
-# macOS with Homebrew it also installs QEMU, which runs the VMs; on Linux it
-# says how.
+# ~/.local/lib/habitat, checking both against the release's SHA256SUMS, then
+# runs `habitat setup`, which offers to install QEMU and downloads the VM
+# image.
 #
 # Environment:
 #   HABITAT_VERSION      a release tag such as v0.1.0 (default: the latest)
 #   HABITAT_INSTALL_DIR  where `habitat` goes (default: ~/.local/bin)
-#   HABITAT_NO_QEMU=1    do not install QEMU
+#   HABITAT_NO_SETUP=1   skip `habitat setup`
 #   HABITAT_DOWNLOAD_URL where releases are downloaded from (for mirrors)
 set -eu
 
@@ -71,25 +71,15 @@ case ":$PATH:" in
     *) say "Add it to your PATH: echo 'export PATH=\"$bin_dir:\$PATH\"' >> ~/.profile (then open a new terminal)" ;;
 esac
 
-# QEMU runs the VMs agents live in.
-if ! command -v qemu-system-x86_64 >/dev/null 2>&1 && [ -z "${HABITAT_NO_QEMU:-}" ]; then
-    case "$target" in
-        aarch64-apple-darwin)
-            say "VMs need an Intel Mac for now; on this Mac agents run with --body host." ;;
-        *-apple-darwin)
-            if command -v brew >/dev/null 2>&1; then
-                say "Installing QEMU with Homebrew, for VMs..."
-                brew install qemu || say "QEMU did not install; agents can still run with --body host."
-            else
-                say "For VMs, install QEMU: brew install qemu"
-            fi ;;
-        *)
-            say "For VMs, install QEMU: sudo apt install qemu-system-x86 (or your package manager's)."
-            [ -w /dev/kvm ] || say "For full speed, give yourself KVM: sudo usermod -aG kvm \$USER (then log in again)." ;;
-    esac
-fi
-
+# QEMU, the hypervisor and the VM image: `habitat setup` asks before each step.
 say ""
-"$bin_dir/habitat" bodies || true
+if [ -n "${HABITAT_NO_SETUP:-}${HABITAT_NO_QEMU:-}" ]; then
+    "$bin_dir/habitat" bodies || true
+elif (: </dev/tty) 2>/dev/null; then
+    # This script is piped into sh, so read the answers from the terminal.
+    "$bin_dir/habitat" setup </dev/tty || true
+else
+    "$bin_dir/habitat" setup || true
+fi
 say ""
 say "Next: https://habitat-ai-labs.github.io/habitat/getting-started/quickstart/"

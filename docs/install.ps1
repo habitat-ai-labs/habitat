@@ -4,13 +4,14 @@
 #
 # Puts habitat.exe and the guest it runs in VMs in
 # %LOCALAPPDATA%\Programs\habitat, checks them against the release's
-# SHA256SUMS, adds that folder to your PATH, and installs QEMU with winget
-# if it is missing.
+# SHA256SUMS, adds that folder to your PATH, then runs `habitat setup`, which
+# offers to install QEMU and turn on Windows Hypervisor Platform, and
+# downloads the VM image.
 #
 # Environment:
 #   HABITAT_VERSION      a release tag such as v0.1.0 (default: the latest)
 #   HABITAT_INSTALL_DIR  where to install (default: %LOCALAPPDATA%\Programs\habitat)
-#   HABITAT_NO_QEMU=1    do not install QEMU
+#   HABITAT_NO_SETUP=1   skip `habitat setup`
 #   HABITAT_DOWNLOAD_URL where releases are downloaded from (for mirrors)
 
 # Run in a script block so `irm | iex` leaves your session's settings alone.
@@ -63,23 +64,9 @@
     }
     if (-not (($env:Path -split ';') -contains $dir)) { $env:Path = "$env:Path;$dir" }
 
-    # QEMU runs the VMs agents live in.
-    $qemu = (Get-Command qemu-system-x86_64.exe -ErrorAction SilentlyContinue) -or
-        (Test-Path 'C:\Program Files\qemu\qemu-system-x86_64.exe')
-    if (-not $qemu -and -not $env:HABITAT_NO_QEMU) {
-        if (Get-Command winget -ErrorAction SilentlyContinue) {
-            Write-Host 'Installing QEMU with winget, for VMs...'
-            winget install -e --id SoftwareFreedomConservancy.QEMU --accept-source-agreements --accept-package-agreements
-            if ($LASTEXITCODE -ne 0) { Write-Host 'QEMU did not install; agents can still run with --body host.' }
-        } else {
-            Write-Host 'For VMs, install QEMU: https://www.qemu.org/download/#windows'
-        }
-    }
-
+    # QEMU, the hypervisor and the VM image: `habitat setup` asks before each step.
     Write-Host ''
-    & $exe bodies
+    if ($env:HABITAT_NO_SETUP -or $env:HABITAT_NO_QEMU) { & $exe bodies } else { & $exe setup }
     Write-Host ''
-    Write-Host 'If "vm" says Windows Hypervisor Platform is off, turn it on once, in PowerShell as administrator, then restart:'
-    Write-Host '  Enable-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform -All'
     Write-Host 'Next: https://habitat-ai-labs.github.io/habitat/getting-started/quickstart/'
 }
