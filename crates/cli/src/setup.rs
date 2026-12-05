@@ -38,6 +38,14 @@ fn step(what: &str, command: &[&str], after: Option<&'static str>) -> Step {
 pub fn plan(facts: &Facts, os: &str, arch: &str) -> Plan {
     let mut plan = Plan::default();
     let has = |name: &str| facts.installers.contains(&name);
+    if arch != "x86_64" {
+        plan.notes.push(
+            "VMs on ARM computers come in a later release: for now, agents run on this \
+             computer with --body host."
+                .into(),
+        );
+        return plan;
+    }
     match os {
         "windows" => {
             if facts.qemu.is_none() {
@@ -75,9 +83,6 @@ pub fn plan(facts: &Facts, os: &str, arch: &str) -> Plan {
                 ));
             }
         }
-        "macos" if arch == "aarch64" => plan.notes.push(
-            "VMs need an Intel Mac for now: on this Mac, agents run with --body host.".into(),
-        ),
         "macos" => {
             if facts.qemu.is_none() {
                 if has("brew") {
@@ -185,7 +190,7 @@ pub fn run(root: &std::path::Path, yes: bool) -> Result<(), Box<dyn std::error::
     }
 
     // The image, so the first run starts right away.
-    if !(cfg!(target_os = "macos") && cfg!(target_arch = "aarch64")) {
+    if habitat_bodies::vm::ARCH_SUPPORTED {
         let images = crate::images_dir(root);
         println!();
         match habitat_bodies::image::ensure(&images, |m| println!("{m}")) {
@@ -261,10 +266,12 @@ mod tests {
     }
 
     #[test]
-    fn apple_silicon_is_told_to_use_the_host() {
-        let plan = plan(&facts(false, &["brew"]), "macos", "aarch64");
-        assert!(plan.steps.is_empty());
-        assert!(plan.notes[0].contains("--body host"));
+    fn arm_computers_are_told_to_use_the_host() {
+        for os in ["macos", "linux"] {
+            let plan = plan(&facts(false, &["brew", "apt-get"]), os, "aarch64");
+            assert!(plan.steps.is_empty());
+            assert!(plan.notes[0].contains("--body host"));
+        }
         let intel = super::plan(&facts(false, &["brew"]), "macos", "x86_64");
         assert_eq!(intel.steps[0].command, ["brew", "install", "qemu"]);
     }

@@ -72,11 +72,20 @@ impl Accel {
     }
 }
 
+/// Whether VMs run on this processor. The image is x86-64 only for now.
+pub const ARCH_SUPPORTED: bool = cfg!(target_arch = "x86_64");
+
+/// The Rust target the guest is built for on this processor, such as
+/// `x86_64-unknown-linux-musl`.
+pub fn guest_target() -> String {
+    format!("{}-unknown-linux-musl", std::env::consts::ARCH)
+}
+
 /// The `habitat-guest` built with this Habitat, to put in VMs so the two
 /// always match: `HABITAT_GUEST` if set; else `habitat-guest` next to this
 /// program or in `../lib/habitat` from it (where installers put it); else,
-/// in a source checkout, the newest
-/// `x86_64-unknown-linux-musl` build in its `target` folder. Only Linux
+/// in a source checkout, the newest [`guest_target`] build in its `target`
+/// folder. Only Linux
 /// programs are taken. `None` means the image's own guest is used.
 pub fn find_guest() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("HABITAT_GUEST") {
@@ -95,11 +104,7 @@ pub fn find_guest() -> Option<PathBuf> {
     dir.ancestors()
         .take(4)
         .flat_map(|a| {
-            ["release", "debug"].map(|p| {
-                a.join("x86_64-unknown-linux-musl")
-                    .join(p)
-                    .join("habitat-guest")
-            })
+            ["release", "debug"].map(|p| a.join(guest_target()).join(p).join("habitat-guest"))
         })
         .filter(|p| is_linux_program(p))
         .max_by_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok())
@@ -454,8 +459,9 @@ impl VmBody {
                 protocol::PROTOCOL,
                 match &self.config.guest {
                     Some(path) => format!(
-                        "Rebuild {} with `cargo build --release -p habitat-guest --target x86_64-unknown-linux-musl`",
-                        path.display()
+                        "Rebuild {} with `cargo build --release -p habitat-guest --target {}`",
+                        path.display(),
+                        guest_target()
                     ),
                     None => "Update Habitat, or delete the image folder so the current image is downloaded".into(),
                 }

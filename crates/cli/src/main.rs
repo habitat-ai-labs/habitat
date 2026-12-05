@@ -1185,6 +1185,13 @@ fn run_agent(
     let mut browser_source: Option<habitat_runtime::browser::BrowserSource> = None;
     let mut browser_egress: Option<EgressPolicy> = None;
     if kind == "vm" {
+        if !habitat_bodies::vm::ARCH_SUPPORTED {
+            return Err(format!(
+                "VMs on ARM computers come in a later release. To run on this computer \
+                 instead, as you: habitat run {name} --body host"
+            )
+            .into());
+        }
         // Network for the VM: only through the broker, only if the agent has
         // allowed domains, granted secrets or a browser.
         let any_domain = domains.iter().any(|d| d == "*");

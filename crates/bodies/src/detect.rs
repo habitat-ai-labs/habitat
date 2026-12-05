@@ -188,6 +188,14 @@ fn libkrun_macos() -> BackendStatus {
 }
 
 fn qemu_unix(probe: &Probe, accel: &str, accel_ok: bool) -> BackendStatus {
+    if !crate::vm::ARCH_SUPPORTED {
+        return BackendStatus {
+            backend: Backend::Qemu,
+            ready: false,
+            detail: "VMs on ARM computers come in a later release".into(),
+            fix: Some("run agents on this computer with --body host".into()),
+        };
+    }
     let names = ["qemu-system-x86_64", "qemu-system-aarch64"];
     let found = probe.find(&names, &[]);
     BackendStatus {
