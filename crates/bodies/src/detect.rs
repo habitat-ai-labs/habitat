@@ -64,6 +64,51 @@ pub fn detect() -> Vec<BackendStatus> {
     }
 }
 
+/// What `habitat setup` needs to know about this machine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Facts {
+    /// QEMU's x86-64 system emulator, if installed.
+    pub qemu: Option<PathBuf>,
+    /// Windows: whether Windows Hypervisor Platform is on.
+    pub windows_hypervisor: bool,
+    /// Linux: `/dev/kvm` is missing (`Some(false)`) or not usable by this
+    /// user (`Some(true)`); `None` when usable or not Linux.
+    pub kvm_problem: Option<bool>,
+    /// Package managers found on `PATH`, by program name.
+    pub installers: Vec<&'static str>,
+}
+
+/// The [`Facts`] of this machine.
+pub fn facts() -> Facts {
+    let probe = Probe::system();
+    let program_files = PathBuf::from(r"C:\Program Files\qemu");
+    let qemu_names: &[&str] = if cfg!(windows) {
+        &["qemu-system-x86_64.exe"]
+    } else {
+        &["qemu-system-x86_64"]
+    };
+    let installers = ["winget", "brew", "apt-get", "dnf", "pacman", "zypper"]
+        .into_iter()
+        .filter(|name| {
+            let exe = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+            probe.find(&[exe.as_str()], &[]).is_some()
+        })
+        .collect();
+    Facts {
+        qemu: probe.find(qemu_names, &[program_files]),
+        windows_hypervisor: cfg!(windows)
+            && (probe.exists)(&probe.system_root.join(r"System32\WinHvPlatform.dll")),
+        kvm_problem: if cfg!(target_os = "linux") {
+            kvm(&probe)
+                .err()
+                .map(|e| (probe.exists)(Path::new("/dev/kvm")) && !e.is_empty())
+        } else {
+            None
+        },
+        installers,
+    }
+}
+
 /// What detection may look at, so tests can fake a machine.
 struct Probe {
     exists: fn(&Path) -> bool,

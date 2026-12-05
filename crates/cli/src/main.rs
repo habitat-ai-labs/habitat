@@ -6,6 +6,7 @@
 //! Bodies (microVMs) are not built yet: tools run in this process.
 
 mod demo;
+mod setup;
 
 use habitat_broker::EgressPolicy;
 use habitat_minds::{HttpMind, Mind, Pricing};
@@ -296,6 +297,13 @@ enum Command {
     /// Show where agents can run on this machine: the host, and which VM
     /// backends are ready or what each one is missing.
     Bodies,
+    /// Install what VMs need on this machine (QEMU, the hypervisor, KVM
+    /// access) and download the VM image, asking before each step.
+    Setup {
+        /// Run every step without asking.
+        #[arg(long, short)]
+        yes: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -953,52 +961,9 @@ fn execute(command: Command, root: &std::path::Path) -> Result<ExitCode, Box<dyn
             }
         }
         Command::Bodies => {
-            use habitat_bodies::Body;
-            let host = habitat_bodies::HostBody::new(root);
-            let caps = host.capabilities();
-            println!(
-                "host   ready      {}: runs as you, no isolation ({} cores)",
-                host.label(),
-                caps.cpus
-            );
-            for status in habitat_bodies::detect() {
-                println!(
-                    "vm     {:<10} {}: {}",
-                    if status.ready { "ready" } else { "not ready" },
-                    status.backend.name(),
-                    status.detail
-                );
-                if let Some(fix) = status.fix {
-                    println!("         to fix: {fix}");
-                }
-            }
-            let images = images_dir(root);
-            let has = |f: &str| images.join(f).exists();
-            if has("vmlinuz") && (has("rootfs.img") || has("initramfs.cpio.gz")) {
-                let version = std::fs::read_to_string(images.join("VERSION"))
-                    .map(|v| v.trim().to_owned())
-                    .unwrap_or_else(|_| "built by hand".into());
-                println!("image  ready      {} ({version})", images.display());
-                match (habitat_bodies::vm::find_guest(), has("rootfs.img")) {
-                    (Some(guest), true) => {
-                        println!("guest  this build {}", guest.display())
-                    }
-                    (Some(_), false) => println!(
-                        "guest  the image's: this image is too old to take Habitat's own; the next download will"
-                    ),
-                    (None, _) => println!("guest  the image's"),
-                }
-            } else {
-                println!(
-                    "image  missing    {}\n         downloaded on the first VM run ({})",
-                    images.display(),
-                    habitat_bodies::image::IMAGE_VERSION
-                );
-            }
-            println!(
-                "\nRun in a VM with `habitat run <agent> --body vm`, or `body: vm` in its definition."
-            );
+            print_bodies(root);
         }
+        Command::Setup { yes } => setup::run(root, yes)?,
         Command::Key => {
             let path = identity_path(root);
             let (identity, created) = keys::load_or_create(&path)?;
@@ -1871,6 +1836,55 @@ fn fill_secrets(url: &str, secrets: &[habitat_broker::Secret]) -> Result<String,
 }
 
 /// VM images: `images/x86_64` in the Habitat home.
+/// What `habitat bodies` prints.
+fn print_bodies(root: &std::path::Path) {
+    use habitat_bodies::Body;
+    let host = habitat_bodies::HostBody::new(root);
+    let caps = host.capabilities();
+    println!(
+        "host   ready      {}: runs as you, no isolation ({} cores)",
+        host.label(),
+        caps.cpus
+    );
+    for status in habitat_bodies::detect() {
+        println!(
+            "vm     {:<10} {}: {}",
+            if status.ready { "ready" } else { "not ready" },
+            status.backend.name(),
+            status.detail
+        );
+        if let Some(fix) = status.fix {
+            println!("         to fix: {fix}");
+        }
+    }
+    let images = images_dir(root);
+    let has = |f: &str| images.join(f).exists();
+    if has("vmlinuz") && (has("rootfs.img") || has("initramfs.cpio.gz")) {
+        let version = std::fs::read_to_string(images.join("VERSION"))
+            .map(|v| v.trim().to_owned())
+            .unwrap_or_else(|_| "built by hand".into());
+        println!("image  ready      {} ({version})", images.display());
+        match (habitat_bodies::vm::find_guest(), has("rootfs.img")) {
+            (Some(guest), true) => {
+                println!("guest  this build {}", guest.display())
+            }
+            (Some(_), false) => println!(
+                "guest  the image's: this image is too old to take Habitat's own; the next download will"
+            ),
+            (None, _) => println!("guest  the image's"),
+        }
+    } else {
+        println!(
+            "image  missing    {}\n         downloaded on the first VM run ({})",
+            images.display(),
+            habitat_bodies::image::IMAGE_VERSION
+        );
+    }
+    println!(
+        "\nRun in a VM with `habitat run <agent> --body vm`, or `body: vm` in its definition."
+    );
+}
+
 fn images_dir(root: &std::path::Path) -> PathBuf {
     root.parent().unwrap_or(root).join("images").join("x86_64")
 }

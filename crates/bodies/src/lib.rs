@@ -28,7 +28,7 @@ pub mod netmux;
 pub mod protocol;
 pub mod vm;
 
-pub use detect::{Backend, BackendStatus, detect};
+pub use detect::{Backend, BackendStatus, Facts, detect, facts};
 pub use host::HostBody;
 pub use vm::{Accel, VmBody, VmConfig};
 
