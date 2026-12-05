@@ -820,7 +820,7 @@ dependencies = [
 
 [[package]]
 name = "habitat-ai"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "clap",
  "habitat-bodies",
@@ -835,7 +835,7 @@ dependencies = [
 
 [[package]]
 name = "habitat-bodies"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64",
  "habitat-broker",
@@ -851,7 +851,7 @@ dependencies = [
 
 [[package]]
 name = "habitat-broker"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "habitat-core",
  "serde",
@@ -862,7 +862,7 @@ dependencies = [
 
 [[package]]
 name = "habitat-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "age",
  "flate2",
@@ -878,14 +878,14 @@ dependencies = [
 
 [[package]]
 name = "habitat-guest"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "habitat-bodies",
 ]
 
 [[package]]
 name = "habitat-minds"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -895,7 +895,7 @@ dependencies = [
 
 [[package]]
 name = "habitat-runtime"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "habitat-bodies",
  "habitat-broker",
