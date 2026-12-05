@@ -2,7 +2,16 @@
 
 **Agents that outlive their machines.**
 
-This package will provide the Habitat AI Python SDK. Habitat AI is pre-alpha;
-this version is a placeholder.
+Habitat is an open-source runtime for AI agents: each agent lives in a
+portable history and runs in a VM of its own on your laptop, your servers or
+any cloud. This package installs the `habitat` command.
 
-Follow progress at https://github.com/habitat-ai-labs/habitat
+```bash
+pipx install habitat-ai      # or: uv tool install habitat-ai, pip install habitat-ai
+habitat setup                # installs QEMU if needed and downloads the VM image
+habitat bodies
+```
+
+Documentation: https://habitat-ai-labs.github.io/habitat/
+
+Source: https://github.com/habitat-ai-labs/habitat

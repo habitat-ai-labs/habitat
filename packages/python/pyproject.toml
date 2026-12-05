@@ -1,19 +1,38 @@
+# `pip install habitat-ai` (or `pipx install`, `uv tool install`) installs the
+# `habitat` command: a wheel per platform holding the Rust binary, built by
+# maturin, with `habitat-guest`, the Linux program Habitat puts in VMs, next
+# to it. The Release workflow copies the guest into data/scripts/ and builds
+# the wheels; the version comes from Cargo.toml.
 [build-system]
-requires = ["hatchling"]
-build-backend = "hatchling.build"
+requires = ["maturin>=1.7,<2"]
+build-backend = "maturin"
 
 [project]
 name = "habitat-ai"
-version = "0.0.1"
-description = "Habitat AI: an open-source runtime for agents that outlive their machines. Pre-alpha placeholder."
+description = "Habitat AI: an open-source runtime for agents that outlive their machines."
 readme = "README.md"
 license = "Apache-2.0"
-requires-python = ">=3.10"
+requires-python = ">=3.8"
 keywords = ["ai", "agents", "microvm", "sandbox", "runtime"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Rust",
+    "Topic :: Software Development",
+]
+dynamic = ["version"]
 
 [project.urls]
 Homepage = "https://github.com/habitat-ai-labs/habitat"
+Documentation = "https://habitat-ai-labs.github.io/habitat/"
 Issues = "https://github.com/habitat-ai-labs/habitat/issues"
 
-[tool.hatch.build.targets.wheel]
-packages = ["src/habitat_ai"]
+[tool.maturin]
+manifest-path = "../../crates/cli/Cargo.toml"
+bindings = "bin"
+data = "data"
+strip = true

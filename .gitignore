@@ -28,3 +28,6 @@ Thumbs.db
 .env.*
 !.env.example
 site/
+
+# The guest copied in to build Python wheels
+/packages/python/data/

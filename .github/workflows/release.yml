@@ -1,9 +1,10 @@
 name: Release
 
 # Builds `habitat` for each platform, with the Linux `habitat-guest` VMs run
-# next to it, and publishes them as a GitHub release. Push a tag such as
-# `v0.1.0`, matching the version in Cargo.toml. The install scripts
-# (docs/install.sh, docs/install.ps1) download from the latest release.
+# next to it, and publishes them as a GitHub release and as Python wheels on
+# PyPI (`pip install habitat-ai`). Push a tag such as `v0.2.0`, matching the
+# version in Cargo.toml. The install scripts (docs/install.sh,
+# docs/install.ps1) download from the latest release.
 
 on:
   push:
@@ -104,7 +105,60 @@ jobs:
 
             ```bash
             curl -fsSL https://habitat-ai-labs.github.io/habitat/install.sh | sh   # macOS, Linux
+            pipx install habitat-ai && habitat setup                               # with Python
             ```
 
             Each archive holds `habitat` and `habitat-guest`, the program Habitat puts in
             every VM it starts. Checksums are in SHA256SUMS.
+
+  wheels:
+    name: Wheel (${{ matrix.target }})
+    needs: guest
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: macos-latest
+            target: aarch64-apple-darwin
+          - os: macos-latest
+            target: x86_64-apple-darwin
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: guest
+          path: packages/python/data/scripts
+      - name: The guest is executable
+        if: runner.os != 'Windows'
+        run: chmod 755 packages/python/data/scripts/habitat-guest
+      - uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          manylinux: "2_28"
+          working-directory: packages/python
+          args: --release --out dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheels-${{ matrix.target }}
+          path: packages/python/dist/*.whl
+
+  pypi:
+    name: Publish to PyPI
+    needs: [wheels, publish]
+    runs-on: ubuntu-latest
+    # PyPI trusts this workflow (trusted publishing): no token is stored.
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: wheels-*
+          merge-multiple: true
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@release/v1
