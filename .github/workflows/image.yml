@@ -50,7 +50,7 @@ jobs:
           path: out/*
       - name: Publish
         if: startsWith(github.ref, 'refs/tags/image-v')
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           # The latest release is the CLI's: the install scripts download it.
           make_latest: false
