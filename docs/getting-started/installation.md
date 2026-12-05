@@ -11,7 +11,7 @@
     ```
 
     It installs Habitat in `%LOCALAPPDATA%\Programs\habitat`, adds it to
-    your PATH, and installs QEMU with winget if it is missing.
+    your PATH, and runs `habitat setup` (below).
 
 === "macOS"
 
@@ -19,8 +19,8 @@
     curl -fsSL https://habitat-ai-labs.github.io/habitat/install.sh | sh
     ```
 
-    It installs Habitat in `~/.local/bin`, and QEMU with Homebrew if it is
-    missing. VMs need an Intel Mac for now; on Apple silicon agents run on
+    It installs Habitat in `~/.local/bin` and runs `habitat setup` (below).
+    VMs need an Intel Mac for now; on Apple silicon agents run on
     the host (`--body host`).
 
 === "Linux (x86-64)"
@@ -29,10 +29,22 @@
     curl -fsSL https://habitat-ai-labs.github.io/habitat/install.sh | sh
     ```
 
-    It installs Habitat in `~/.local/bin` and says how to install QEMU.
+    It installs Habitat in `~/.local/bin` and runs `habitat setup` (below).
+
+=== "pip"
+
+    If you work in Python, install it as a tool:
+
+    ```bash
+    pipx install habitat-ai     # or: uv tool install habitat-ai, pip install habitat-ai
+    habitat setup
+    ```
+
+    The package holds the `habitat` program for your platform and its guest;
+    `habitat setup` installs QEMU and downloads the VM image.
 
 Run the same command again to update. Every download is checked against the
-release's `SHA256SUMS`. To pin a version, set `HABITAT_VERSION=v0.1.0` first.
+release's `SHA256SUMS`. To pin a version, set `HABITAT_VERSION=v0.2.0` first.
 
 Each release also has the archives, to install by hand: `habitat` (or
 `habitat.exe`) and `habitat-guest`, the Linux program Habitat puts in every
@@ -77,42 +89,26 @@ See [Models](../guides/models.md) for pricing and reasoning options.
 ## Prepare the VM
 
 Agents run in a VM of their own by default. Habitat starts it with QEMU and
-your platform's hypervisor:
+your platform's hypervisor. The install scripts end with this command; run it
+yourself after installing with pip or from source:
 
-=== "Windows"
+```bash
+habitat setup
+```
 
-    Turn on Windows Hypervisor Platform once, in PowerShell as administrator,
-    then restart:
+It shows each step and asks before running it: install QEMU (winget,
+Homebrew or your Linux package manager), turn on Windows Hypervisor Platform
+(Windows asks for administrator approval, then restart), let you use KVM on
+Linux; then it downloads the VM image. `habitat setup --yes` runs every step
+without asking.
 
-    ```powershell
-    Enable-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform -All
-    ```
-
-    The installer sets up QEMU; to do it yourself, then open a new terminal:
-
-    ```powershell
-    winget install SoftwareFreedomConservancy.QEMU
-    ```
-
-=== "Linux"
-
-    Install QEMU from your package manager. With KVM (`/dev/kvm`) it runs at
-    full speed; add yourself to the `kvm` group if needed.
-
-=== "macOS"
-
-    ```bash
-    brew install qemu
-    ```
-
-Check what your machine can do:
+Check what your machine can do at any time:
 
 ```bash
 habitat bodies
 ```
 
-The VM's Linux image is downloaded and verified on the first VM run. To
-build your own instead, on Linux or WSL:
+To build the VM image yourself, on Linux or WSL:
 `sudo images/build.sh ~/.habitat/images/x86_64`.
 
 You can skip the VM and run agents on your computer with `--body host`; see

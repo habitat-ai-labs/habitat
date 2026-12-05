@@ -246,6 +246,17 @@ Usage: habitat bodies [OPTIONS]
 Options:
 ```
 
+### `habitat setup`
+
+```text
+Install what VMs need on this machine (QEMU, the hypervisor, KVM access) and download the VM image, asking before each step
+
+Usage: habitat setup [OPTIONS]
+
+Options:
+  -y, --yes         Run every step without asking
+```
+
 ### `habitat grant`
 
 ```text

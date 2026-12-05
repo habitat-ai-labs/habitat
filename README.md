@@ -35,6 +35,7 @@ irm https://habitat-ai-labs.github.io/habitat/install.ps1 | iex       # Windows
 
 ```bash
 curl -fsSL https://habitat-ai-labs.github.io/habitat/install.sh | sh  # macOS, Linux
+pipx install habitat-ai && habitat setup                              # or with Python
 ```
 
 Then `habitat bodies` shows what your machine can run. Details and building
