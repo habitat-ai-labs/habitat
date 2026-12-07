@@ -118,6 +118,7 @@ jobs:
             ```
 
             ```bash
+            brew install habitat-ai-labs/tap/habitat && habitat setup              # macOS, Linux with Homebrew
             curl -fsSL https://habitat-ai-labs.github.io/habitat/install.sh | sh   # macOS, Linux
             pipx install habitat-ai && habitat setup                               # with Python
             ```
@@ -183,3 +184,39 @@ jobs:
           merge-multiple: true
           path: dist
       - uses: pypa/gh-action-pypi-publish@release/v1
+
+  homebrew:
+    name: Update the Homebrew tap
+    needs: publish
+    runs-on: ubuntu-latest
+    env:
+      # A fine-grained token that can write to habitat-ai-labs/homebrew-tap.
+      TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Formula for this release
+        run: |
+          curl -fsSL -o SHA256SUMS \
+            "https://github.com/${{ github.repository }}/releases/download/$GITHUB_REF_NAME/SHA256SUMS"
+          packaging/homebrew/formula.sh "${GITHUB_REF_NAME#v}" SHA256SUMS > habitat.rb
+          cat habitat.rb
+      - uses: actions/checkout@v4
+        if: env.TAP_TOKEN != ''
+        with:
+          repository: habitat-ai-labs/homebrew-tap
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          path: tap
+      - name: Commit it to the tap
+        if: env.TAP_TOKEN != ''
+        run: |
+          mkdir -p tap/Formula
+          cp habitat.rb tap/Formula/habitat.rb
+          cd tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/habitat.rb
+          git diff --cached --quiet || git commit -m "habitat ${GITHUB_REF_NAME#v}"
+          git push
+      - name: No token
+        if: env.TAP_TOKEN == ''
+        run: echo "::warning::HOMEBREW_TAP_TOKEN is not set; the Homebrew tap was not updated."
