@@ -43,7 +43,7 @@ dependencies = [
  "rust-embed",
  "salsa20",
  "scrypt",
- "sha2 0.11.0",
+ "sha2",
  "sha3",
  "subtle",
  "x25519-dalek",
@@ -66,7 +66,7 @@ dependencies = [
  "nom",
  "rand 0.10.4",
  "secrecy",
- "sha2 0.11.0",
+ "sha2",
 ]
 
 [[package]]
@@ -841,7 +841,7 @@ dependencies = [
  "habitat-broker",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2",
  "tar",
  "tempfile",
  "thiserror 2.0.21",
@@ -868,7 +868,7 @@ dependencies = [
  "flate2",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2",
  "tar",
  "tempfile",
  "thiserror 2.0.21",
@@ -903,7 +903,7 @@ dependencies = [
  "habitat-minds",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2",
  "tempfile",
  "thiserror 2.0.21",
  "tungstenite",
@@ -956,7 +956,7 @@ dependencies = [
  "p384",
  "p521",
  "rand_core 0.10.1",
- "sha2 0.11.0",
+ "sha2",
  "sha3",
  "shake",
  "subtle",
@@ -1726,7 +1726,7 @@ version = "8.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "915e33dccbe7deb2b8a342dc4c517503fe85e0230ddbae40a4fb0220493dad9b"
 dependencies = [
- "sha2 0.11.0",
+ "sha2",
  "walkdir",
 ]
 
@@ -1833,7 +1833,7 @@ dependencies = [
  "cfg-if",
  "pbkdf2",
  "salsa20",
- "sha2 0.11.0",
+ "sha2",
 ]
 
 [[package]]
@@ -1919,17 +1919,6 @@ name = "sha1"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a978451301f4db1d02937a4ab3ccce137717b81826e79b7d49ffe3244a13c3b8"
-dependencies = [
- "cfg-if",
- "cpufeatures 0.2.17",
- "digest 0.10.7",
-]
-
-[[package]]
-name = "sha2"
-version = "0.10.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.2.17",
