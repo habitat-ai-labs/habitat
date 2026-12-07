@@ -124,6 +124,11 @@ in its own VM, started with QEMU:
 - **No network card** (`-nic none`). With allowed domains or secrets, a
   virtio-serial port (`habitat.net`) carries a tunnel to the broker, the
   VM's only way out ([Broker](broker.md)).
+- **Home is the workspace:** commands run in `/workspace` with `HOME` set to
+  it, so `~` is the workspace too and what an agent keeps there comes back.
+  Files elsewhere in the VM are lost when it stops.
+- **The host's clock:** at boot the host sets the VM's date (`set_clock`);
+  ARM64 VMs have no working clock of their own, and HTTPS needs the date.
 - **Only the workspace:** before each command the host workspace is copied
   into the VM, after it the VM's workspace is copied back, deletions
   included. File tools on the host and commands in the VM see the same files.

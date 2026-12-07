@@ -5,7 +5,7 @@
 | Where | Its own Linux VM | Your computer, as you |
 | Sees | Only its workspace | What you grant |
 | Network | Only through the broker, to `allow_domains`; none if empty | `shell` reaches whatever you can |
-| `shell` | Always, isolated (Ubuntu with Python, curl, git) | Only with your grant |
+| `shell` | Always, isolated (Ubuntu with Python and its standard library, curl, git) | Only with your grant |
 | Good for | Browsing, long tasks, code you do not trust | Automating your own work on your files |
 
 ```bash
