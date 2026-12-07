@@ -106,12 +106,29 @@ impl Message {
 /// A tool the model may ask for.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolSpec {
-    /// Name, for example `web.fetch`. Use letters, digits, `_`, `-` and `.`.
+    /// Name, for example `web.fetch`. Use letters, digits, `_`, `-` and `.`;
+    /// dots are sent as `__` (see [`to_wire`]).
     pub name: String,
     /// What it does and when to use it, for the model.
     pub description: String,
     /// JSON Schema of the input.
     pub input_schema: Value,
+}
+
+/// A tool's name as providers accept it. Anthropic and OpenAI allow only
+/// letters, digits, `_` and `-` in tool names, so `web.fetch` travels as
+/// `web__fetch` and [`from_wire`] turns it back.
+pub fn to_wire(name: &str) -> String {
+    name.replace('.', "__")
+}
+
+/// The tool in `tools` whose wire name is `wire`, or `wire` itself.
+pub fn from_wire(wire: &str, tools: &[ToolSpec]) -> String {
+    tools
+        .iter()
+        .find(|t| to_wire(&t.name) == wire || t.name == wire)
+        .map(|t| t.name.clone())
+        .unwrap_or_else(|| wire.to_owned())
 }
 
 /// A tool the model asked for in its answer.
@@ -498,7 +515,7 @@ impl HttpMind {
                     .map(|part| match part {
                         Part::Text { text } => json!({"type": "text", "text": text}),
                         Part::ToolUse { id, name, input } => {
-                            json!({"type": "tool_use", "id": id, "name": name, "input": input})
+                            json!({"type": "tool_use", "id": id, "name": to_wire(name), "input": input})
                         }
                         Part::ToolResult {
                             tool_use_id,
@@ -528,7 +545,7 @@ impl HttpMind {
             body["tools"] = request
                 .tools
                 .iter()
-                .map(|t| json!({"name": t.name, "description": t.description, "input_schema": t.input_schema}))
+                .map(|t| json!({"name": to_wire(&t.name), "description": t.description, "input_schema": t.input_schema}))
                 .collect();
         }
         let key = self.api_key.clone().unwrap_or_default();
@@ -554,7 +571,7 @@ impl HttpMind {
             .filter(|block| block["type"] == "tool_use")
             .map(|block| ToolCall {
                 id: block["id"].as_str().unwrap_or_default().to_owned(),
-                name: block["name"].as_str().unwrap_or_default().to_owned(),
+                name: from_wire(block["name"].as_str().unwrap_or_default(), &request.tools),
                 input: block["input"].clone(),
             })
             .collect();
@@ -587,7 +604,7 @@ impl HttpMind {
                     Part::ToolUse { id, name, input } => Some(json!({
                         "id": id,
                         "type": "function",
-                        "function": {"name": name, "arguments": input.to_string()},
+                        "function": {"name": to_wire(name), "arguments": input.to_string()},
                     })),
                     _ => None,
                 })
@@ -633,7 +650,7 @@ impl HttpMind {
             body["tools"] = request
                 .tools
                 .iter()
-                .map(|t| json!({"type": "function", "function": {"name": t.name, "description": t.description, "parameters": t.input_schema}}))
+                .map(|t| json!({"type": "function", "function": {"name": to_wire(&t.name), "description": t.description, "parameters": t.input_schema}}))
                 .collect();
         }
         if let Some(effort) = &self.reasoning_effort {
@@ -677,10 +694,10 @@ impl HttpMind {
                                 .as_str()
                                 .map(str::to_owned)
                                 .unwrap_or_else(|| format!("call_{i}")),
-                            name: call["function"]["name"]
-                                .as_str()
-                                .unwrap_or_default()
-                                .to_owned(),
+                            name: from_wire(
+                                call["function"]["name"].as_str().unwrap_or_default(),
+                                &request.tools,
+                            ),
                             input,
                         }
                     })
@@ -1016,6 +1033,28 @@ mod tests {
     }
 
     #[test]
+    fn dotted_tool_names_travel_with_underscores() {
+        let tools = [ToolSpec {
+            name: "mcp.github.create_issue".into(),
+            description: String::new(),
+            input_schema: json!({}),
+        }];
+        assert_eq!(
+            to_wire("mcp.github.create_issue"),
+            "mcp__github__create_issue"
+        );
+        assert_eq!(
+            from_wire("mcp__github__create_issue", &tools),
+            "mcp.github.create_issue"
+        );
+        assert_eq!(
+            from_wire("mcp.github.create_issue", &tools),
+            "mcp.github.create_issue"
+        );
+        assert_eq!(from_wire("unknown__tool", &tools), "unknown__tool");
+    }
+
+    #[test]
     fn openai_tool_use_round_trip() {
         let (url, server) = fake_server(
             200,
@@ -1043,6 +1082,7 @@ mod tests {
         assert_eq!(answer.text, "");
         assert_eq!(answer.tool_calls[0].id, "c9");
         assert_eq!(answer.tool_calls[0].input["summary"], "ok");
+        assert_eq!(answer.tool_calls[0].name, "finish");
 
         let sent = server.join().unwrap();
         let body: Value = serde_json::from_str(
@@ -1060,8 +1100,8 @@ mod tests {
             .collect();
         assert_eq!(roles, ["system", "user", "assistant", "tool"]);
         assert_eq!(
-            body["messages"][2]["tool_calls"][0]["function"]["name"],
-            "web.fetch"
+            body["messages"][2]["tool_calls"][0]["function"]["name"], "web__fetch",
+            "providers only accept letters, digits, _ and - in tool names"
         );
         assert_eq!(body["messages"][3]["tool_call_id"], "t1");
         assert_eq!(body["tools"][0]["type"], "function");
