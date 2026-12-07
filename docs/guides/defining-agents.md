@@ -36,7 +36,7 @@ Flags given to `create` win over the file.
 | `mind` | Default model, for example `openrouter/<vendor>/<model>` |
 | `goal`, `done_when` | What to achieve, and how you will check it. Fixed at creation; change them with `mutate` |
 | `budget_usd`, `ttl_days` | Spend limit (default 10) and lifetime (default 30) |
-| `tools` | Tools it may use; all if omitted. `finish` is always available |
+| `tools` | Tools it may use; all if omitted. `finish` is always available. `mcp.SERVER` allows all of a granted [MCP server](mcp.md)'s tools |
 | `allow_domains` | Domains `web.fetch` may reach; `*` or omitted means any |
 | `body` | `vm` (default) or `host` |
 | `browser` | `lightpanda` (in its VM) or `cdp:wss://...`; see [Browsers](browsers.md) |

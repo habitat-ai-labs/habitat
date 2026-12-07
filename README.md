@@ -100,6 +100,8 @@ Built:
 - [x] Egress broker: allowed domains, secrets filled in without the agent seeing them, a log of every request
 - [x] Pluggable browsers over CDP: Lightpanda in the VM, or any remote browser (Kernel, Browserbase, your Chromium)
 - [x] Installers: PowerShell and shell scripts, Homebrew, pip; `habitat setup` installs QEMU and the VM image
+- [x] Move an agent to another machine over SSH in one command
+- [x] MCP servers: local or remote, imported from Claude Code's `.mcp.json`, granted per agent
 
 Next:
 

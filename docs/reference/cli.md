@@ -261,7 +261,7 @@ Options:
 ### `habitat grant`
 
 ```text
-Let an agent reach beyond its workspace on this machine, as you: run a shell, open pages in your browser, read or write a folder. Recorded in its log; dropped when it moves away or retires
+Let an agent reach beyond its workspace on this machine, as you: run a shell, open pages in your browser, read or write a folder, use secrets and MCP servers. Recorded in its log; dropped when it moves away or retires
 
 Usage: habitat grant [OPTIONS] <NAME>
 
@@ -274,6 +274,7 @@ Options:
       --read <DIR>     Read files in this folder. Repeat for several
       --write <DIR>    Read and write files in this folder. Repeat for several
       --secret <NAME>  Let the broker use this secret from `habitat secret` in the agent's requests to the secret's domains. Repeat for several
+      --mcp <NAME>     Let it use the tools of this MCP server from `habitat mcp`. The server runs on this machine, as you. Repeat for several
 ```
 
 ### `habitat revoke`
@@ -292,6 +293,7 @@ Options:
       --read <DIR>     A folder given with --read
       --write <DIR>    A folder given with --write
       --secret <NAME>  A secret given with --secret
+      --mcp <NAME>     An MCP server given with --mcp
 ```
 
 ### `habitat secret set`
@@ -328,6 +330,74 @@ Usage: habitat secret remove [OPTIONS] <NAME>
 
 Arguments:
   <NAME>  Name of the secret
+
+Options:
+```
+
+## MCP servers
+
+### `habitat mcp add`
+
+```text
+Add or replace a server: a local program after `--`, or a remote one with --url. `${VAR}` in values is read from the environment when an agent runs
+
+Usage: habitat mcp add [OPTIONS] <NAME> [-- <COMMAND>...]
+
+Arguments:
+  <NAME>        Name agents and grants use, for example `github`
+  [COMMAND]...  The program and its arguments, after `--`
+
+Options:
+      --url <URL>             A remote server's URL (Streamable HTTP)
+      --header <NAME: VALUE>  A header for a remote server, such as `Authorization: Bearer ${TOKEN}`. Repeat for several
+      --env <VAR=VALUE>       An environment variable for a local program. Repeat for several
+```
+
+### `habitat mcp import`
+
+```text
+Copy servers from a Claude Code `.mcp.json` (or `~/.claude.json`)
+
+Usage: habitat mcp import [OPTIONS] <FILE>
+
+Arguments:
+  <FILE>  The file
+
+Options:
+```
+
+### `habitat mcp list`
+
+```text
+List the servers
+
+Usage: habitat mcp list [OPTIONS]
+
+Options:
+```
+
+### `habitat mcp tools`
+
+```text
+Start a server and list its tools, to check that it works
+
+Usage: habitat mcp tools [OPTIONS] <NAME>
+
+Arguments:
+  <NAME>  Name of the server
+
+Options:
+```
+
+### `habitat mcp remove`
+
+```text
+Remove a server. Agents granted it can no longer use it
+
+Usage: habitat mcp remove [OPTIONS] <NAME>
+
+Arguments:
+  <NAME>  Name of the server
 
 Options:
 ```

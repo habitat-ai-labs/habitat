@@ -62,6 +62,7 @@ nav:
       - Moving agents: guides/moving.md
       - Network and secrets: guides/network.md
       - Browsers: guides/browsers.md
+      - MCP servers: guides/mcp.md
       - Troubleshooting: troubleshooting.md
   - Reference:
       - Commands: reference/cli.md
