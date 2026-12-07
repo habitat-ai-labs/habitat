@@ -198,7 +198,7 @@ jobs:
         run: |
           curl -fsSL -o SHA256SUMS \
             "https://github.com/${{ github.repository }}/releases/download/$GITHUB_REF_NAME/SHA256SUMS"
-          packaging/homebrew/formula.sh "${GITHUB_REF_NAME#v}" SHA256SUMS > habitat.rb
+          bash packaging/homebrew/formula.sh "${GITHUB_REF_NAME#v}" SHA256SUMS > habitat.rb
           cat habitat.rb
       - uses: actions/checkout@v4
         if: env.TAP_TOKEN != ''
