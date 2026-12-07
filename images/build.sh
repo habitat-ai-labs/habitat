@@ -6,7 +6,7 @@
 #                 step that mounts the system disk with a writable layer in
 #                 memory over it, then switches to it
 #   rootfs.img    the system as a read-only squashfs disk: a minimal Ubuntu
-#                 (Python, curl, git, CA certificates), habitat-guest and,
+#                 (Python with its standard library, curl, git, CA certificates), habitat-guest and,
 #                 when given, the Lightpanda browser
 #
 # The system is read from the disk as needed instead of being unpacked into
@@ -52,7 +52,7 @@ fi
 # /sbin/habitat-init starts habitat-guest and nothing else.
 root="$work/root"
 debootstrap --variant=minbase --arch="$deb_arch" \
-    --include=python3-minimal,curl,git,ca-certificates,busybox-static \
+    --include=python3,curl,git,ca-certificates,busybox-static \
     noble "$root" "$mirror" >/dev/null
 for dir in var/cache/apt/archives var/lib/apt/lists usr/share/doc usr/share/man \
     usr/share/info usr/share/locale usr/share/i18n; do

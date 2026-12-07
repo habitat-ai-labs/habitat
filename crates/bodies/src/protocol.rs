@@ -22,7 +22,8 @@ pub const READY: &str = "habitat-guest ready";
 ///
 /// - 1: serial ports.
 /// - 2: virtio-serial ports; `network` takes a port that is not a terminal.
-pub const PROTOCOL: u32 = 2;
+/// - 3: `set_clock`; commands run with `HOME` set to the workspace.
+pub const PROTOCOL: u32 = 3;
 
 /// A request from the host.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,6 +82,12 @@ pub enum Op {
         /// Proxy for its requests, such as `http://127.0.0.1:3128`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         proxy: Option<String>,
+    },
+    /// Sets the VM's clock to the host's. A VM may boot without a working
+    /// clock (ARM64's starts in 1970), and HTTPS fails with a wrong date.
+    SetClock {
+        /// Seconds since 1970-01-01 UTC.
+        unix_seconds: u64,
     },
     /// Powers the VM off.
     Shutdown,

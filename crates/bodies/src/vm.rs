@@ -525,6 +525,16 @@ impl VmBody {
                 }
             )));
         }
+        // The host's time: certificates are checked against it.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        self.call(
+            &mut running,
+            Op::SetClock { unix_seconds: now },
+            Duration::from_secs(10),
+        )?;
         if let (Some(broker), Some(net)) = (self.config.network, net_stream) {
             net.set_nonblocking(false)?;
             self.call(
@@ -910,6 +920,21 @@ mod tests {
         assert!(
             tools.contains("42") && tools.contains("git version") && tools.contains("curl"),
             "{tools}"
+        );
+        // Python's whole standard library, home in the workspace, and the
+        // host's date (ARM VMs boot in 1970 without it).
+        let env = body
+            .exec(&body.shell(
+                "python3 -c 'import json, sqlite3, urllib.request; print(json.dumps(7))' && echo $HOME && date +%Y",
+            ))
+            .unwrap();
+        let env = String::from_utf8_lossy(&env.stdout);
+        let lines: Vec<&str> = env.lines().collect();
+        assert_eq!(lines.first(), Some(&"7"), "{env}");
+        assert_eq!(lines.get(1), Some(&"/workspace"), "{env}");
+        assert!(
+            lines.get(2).and_then(|y| y.parse::<u32>().ok()) >= Some(2026),
+            "the VM has the host's date: {env}"
         );
         let net = body.exec(&body.shell("ls /sys/class/net")).unwrap();
         assert_eq!(

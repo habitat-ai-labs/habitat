@@ -106,6 +106,19 @@ fn start_browser(port: u16, proxy: Option<&str>) -> std::io::Result<()> {
 }
 
 /// Opens the serial port in raw mode and serves the proxy tunnel on it.
+/// Sets the system clock with `date`, which every image has.
+fn set_clock(unix_seconds: u64) -> std::io::Result<()> {
+    let status = std::process::Command::new("date")
+        .args(["-u", "-s", &format!("@{unix_seconds}")])
+        .stdout(std::process::Stdio::null())
+        .status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(format!("date exited with {status}")))
+    }
+}
+
 fn start_network(port: &str, listen: &str) -> std::io::Result<()> {
     // A serial line echoes and edits what passes through it; a virtio port
     // carries bytes as they are.
@@ -149,6 +162,14 @@ fn handle(body: &HostBody, workspace: &Path, request: Request) -> Response {
             ok: true,
             ..Response::default()
         },
+        Op::SetClock { unix_seconds } => match set_clock(unix_seconds) {
+            Ok(()) => Response {
+                id,
+                ok: true,
+                ..Response::default()
+            },
+            Err(e) => fail(format!("cannot set the clock: {e}")),
+        },
         Op::Exec {
             program,
             args,
@@ -161,6 +182,12 @@ fn handle(body: &HostBody, workspace: &Path, request: Request) -> Response {
                 Ok(stdin) => stdin,
                 Err(e) => return fail(e),
             };
+            // Home is the workspace: what the agent keeps there comes back to
+            // the host, and `~` is where agents tend to put things.
+            let mut env = env;
+            if !env.iter().any(|(k, _)| k == "HOME") {
+                env.insert(0, ("HOME".into(), workspace.display().to_string()));
+            }
             let exec = Exec {
                 program,
                 args,
