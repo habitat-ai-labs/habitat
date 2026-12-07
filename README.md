@@ -34,6 +34,7 @@ irm https://habitat-ai-labs.github.io/habitat/install.ps1 | iex       # Windows
 ```
 
 ```bash
+brew install habitat-ai-labs/tap/habitat && habitat setup             # macOS (Homebrew)
 curl -fsSL https://habitat-ai-labs.github.io/habitat/install.sh | sh  # macOS, Linux
 pipx install habitat-ai && habitat setup                              # or with Python
 ```

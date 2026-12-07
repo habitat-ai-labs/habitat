@@ -15,6 +15,16 @@
 
 === "macOS"
 
+    With [Homebrew](https://brew.sh):
+
+    ```bash
+    brew install habitat-ai-labs/tap/habitat
+    habitat setup
+    ```
+
+    `habitat setup` installs QEMU with Homebrew and downloads the VM image.
+    Without Homebrew:
+
     ```bash
     curl -fsSL https://habitat-ai-labs.github.io/habitat/install.sh | sh
     ```
