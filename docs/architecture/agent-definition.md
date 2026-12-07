@@ -4,7 +4,6 @@ Habitat runs agents; it does not write them. An agent is defined by its
 author in one Markdown file: a frontmatter with the settings Habitat
 enforces, and a body with the author's prompt, used verbatim.
 Code: [`crates/core/src/definition.rs`](https://github.com/habitat-ai-labs/habitat/blob/main/crates/core/src/definition.rs).
-Decision: [0007: Agents are defined by their authors](../decisions/0007-agent-definition.md).
 
 ## The file
 

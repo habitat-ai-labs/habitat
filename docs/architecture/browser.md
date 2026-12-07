@@ -3,7 +3,7 @@
 Browsers are pluggable: Habitat drives any browser that speaks the Chrome
 DevTools Protocol. Code: [`cdp.rs`](https://github.com/habitat-ai-labs/habitat/blob/main/crates/bodies/src/cdp.rs)
 (the client) and [`browser.rs`](https://github.com/habitat-ai-labs/habitat/blob/main/crates/runtime/src/browser.rs)
-(the tools). Decision: [0012](../decisions/0012-browser.md).
+(the tools).
 
 ## How a page is opened
 

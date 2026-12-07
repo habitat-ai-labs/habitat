@@ -5,7 +5,6 @@ model on every step: the cost grows with every step and eventually the model's
 context is full. Habitat gives agents two layers of memory, both kept in the
 log so they move with the agent.
 Code: [`crates/runtime/src/memory.rs`](https://github.com/habitat-ai-labs/habitat/blob/main/crates/runtime/src/memory.rs).
-Decision: [0006: Memory](../decisions/0006-memory.md).
 
 ## Working memory
 

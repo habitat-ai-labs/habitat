@@ -124,7 +124,7 @@ crates/
   guest/     the program Habitat runs inside each VM
 images/      builds the VMs' Linux image
 examples/    agent definitions you can run
-docs/        documentation, the history format spec (docs/spec) and decisions
+docs/        documentation and the history format spec (docs/spec)
 packages/    PyPI (and, later, npm) packages
 packaging/   the Homebrew formula generator
 ```

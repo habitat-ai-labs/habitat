@@ -2,7 +2,6 @@
 
 The runner executes an agent's steps and lets a new body continue after the
 old one dies. Code: [`crates/runtime/src/lib.rs`](https://github.com/habitat-ai-labs/habitat/blob/main/crates/runtime/src/lib.rs).
-Decision: [0003: Resume semantics](../decisions/0003-resume-semantics.md).
 
 ## The rule
 

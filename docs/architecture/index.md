@@ -17,5 +17,4 @@ the docs are wrong, so please open an issue.
 | [Browser](browser.md) | Pluggable browsers over CDP: Lightpanda in the VM or remote |
 | [Broker](broker.md) | The VM's only way out: allowed domains, secrets and the egress log |
 
-Why things are the way they are: [Decisions](../decisions/README.md).
 The on-disk contract: [History format v0](../spec/history-v0.md).

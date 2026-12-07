@@ -1,8 +1,7 @@
 # Bodies
 
 A body is where an agent executes. Bodies are disposable; the history is the
-agent. Code: [`crates/bodies`](https://github.com/habitat-ai-labs/habitat/tree/main/crates/bodies). Decision:
-[0010](../decisions/0010-bodies.md).
+agent. Code: [`crates/bodies`](https://github.com/habitat-ai-labs/habitat/tree/main/crates/bodies).
 
 ## Two kinds
 

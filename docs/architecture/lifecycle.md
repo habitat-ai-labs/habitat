@@ -6,7 +6,6 @@ record in its log.
 Code: [`crates/core/src/history.rs`](https://github.com/habitat-ai-labs/habitat/blob/main/crates/core/src/history.rs),
 [`crates/core/src/bundle.rs`](https://github.com/habitat-ai-labs/habitat/blob/main/crates/core/src/bundle.rs),
 [`crates/runtime/src/lifecycle.rs`](https://github.com/habitat-ai-labs/habitat/blob/main/crates/runtime/src/lifecycle.rs).
-Decision: [0008: Lifecycle](../decisions/0008-lifecycle.md).
 
 ```mermaid
 stateDiagram-v2
