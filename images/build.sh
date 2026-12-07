@@ -13,7 +13,8 @@
 # memory, so VMs need little memory. Habitat adds its own habitat-guest to
 # the boot initramfs when it has one, replacing the image's.
 #
-# Runs on Linux as root (or with sudo), for example in CI or WSL.
+# Runs on Linux as root (or with sudo), for example in CI or WSL, and builds
+# for the machine it runs on: x86-64 or ARM64.
 #
 # Usage: images/build.sh OUT_DIR
 #   OUT_DIR  where the files are written, usually ~/.habitat/images/x86_64
@@ -30,11 +31,17 @@ mkdir -p "$out"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
+case "$(uname -m)" in
+    x86_64 | amd64) arch=x86_64 deb_arch=amd64 mirror=http://archive.ubuntu.com/ubuntu ;;
+    aarch64 | arm64) arch=aarch64 deb_arch=arm64 mirror=http://ports.ubuntu.com/ubuntu-ports ;;
+    *) echo "images/build.sh: unsupported machine $(uname -m)" >&2; exit 1 ;;
+esac
+
 # The guest agent. A static (musl) build when that target is installed.
 target=${CARGO_TARGET_DIR:-$here/target}
-if rustup target list --installed 2>/dev/null | grep -q x86_64-unknown-linux-musl; then
-    (cd "$here" && cargo build --release -p habitat-guest --target x86_64-unknown-linux-musl)
-    guest="$target/x86_64-unknown-linux-musl/release/habitat-guest"
+if rustup target list --installed 2>/dev/null | grep -q "$arch-unknown-linux-musl"; then
+    (cd "$here" && cargo build --release -p habitat-guest --target "$arch-unknown-linux-musl")
+    guest="$target/$arch-unknown-linux-musl/release/habitat-guest"
 else
     (cd "$here" && cargo build --release -p habitat-guest)
     guest="$target/release/habitat-guest"
@@ -44,9 +51,9 @@ fi
 # the tools agents use most. No network card, no init system: our
 # /sbin/habitat-init starts habitat-guest and nothing else.
 root="$work/root"
-debootstrap --variant=minbase \
+debootstrap --variant=minbase --arch="$deb_arch" \
     --include=python3-minimal,curl,git,ca-certificates,busybox-static \
-    noble "$root" http://archive.ubuntu.com/ubuntu >/dev/null
+    noble "$root" "$mirror" >/dev/null
 for dir in var/cache/apt/archives var/lib/apt/lists usr/share/doc usr/share/man \
     usr/share/info usr/share/locale usr/share/i18n; do
     rm -rf "${root:?}/$dir"
@@ -76,9 +83,18 @@ mount -t sysfs sys /sys
 mount -t devtmpfs dev /dev
 mount -t tmpfs tmp /tmp
 busybox ip link set lo up 2>/dev/null
-stty -F /dev/ttyS1 raw -echo
+# The host's channels are virtio-serial ports; without udev, name them here.
+mkdir -p /dev/virtio-ports
+i=0
+until grep -qs habitat.control /sys/class/virtio-ports/*/name || [ $i -ge 50 ]; do
+    sleep 0.1
+    i=$((i + 1))
+done
+for port in /sys/class/virtio-ports/*; do
+    [ -r "$port/name" ] && ln -sf "/dev/${port##*/}" "/dev/virtio-ports/$(cat "$port/name")"
+done
 cd /workspace
-habitat-guest /dev/ttyS1 /workspace
+habitat-guest /dev/virtio-ports/habitat.control /workspace
 busybox poweroff -f
 INIT
 chmod +x "$root/sbin/habitat-init"
@@ -89,7 +105,25 @@ pkg=$(apt-cache depends linux-image-virtual | grep -o 'linux-image-[0-9][^ ]*' |
 version=${pkg#linux-image-}
 (cd "$work" && apt-get download "$pkg" "linux-modules-$version" >/dev/null)
 for deb in "$work"/*.deb; do dpkg-deb -x "$deb" "$work/k"; done
-cp "$work"/k/boot/vmlinuz-* "$out/vmlinuz"
+if [ "$arch" = aarch64 ]; then
+    # QEMU boots a plain ARM64 Image; Ubuntu ships it compressed, sometimes
+    # wrapped in an EFI "zboot" header.
+    python3 - "$work"/k/boot/vmlinuz-* "$out/vmlinuz" <<'PY'
+import gzip, struct, subprocess, sys
+data = open(sys.argv[1], "rb").read()
+if data[:2] == b"\x1f\x8b":
+    data = gzip.decompress(data)
+elif data[:2] == b"MZ" and data[4:8] == b"zimg":
+    offset, size = struct.unpack("<II", data[8:16])
+    kind = data[24:32].rstrip(b"\0").decode()
+    payload = data[offset:offset + size]
+    data = gzip.decompress(payload) if kind == "gzip" else subprocess.run(
+        ["zstd", "-dc"], input=payload, capture_output=True, check=True).stdout
+open(sys.argv[2], "wb").write(data)
+PY
+else
+    cp "$work"/k/boot/vmlinuz-* "$out/vmlinuz"
+fi
 
 # First stage: mount the disk with a writable layer in memory over it.
 boot="$work/boot"
@@ -129,4 +163,4 @@ chmod +x "$boot/init"
 
 mksquashfs "$root" "$out/rootfs.img" -comp zstd -Xcompression-level 19 -noappend -quiet -no-progress
 rm -f "$out/initramfs.cpio.gz"
-echo "VM image written to $out (rootfs $(du -h "$out/rootfs.img" | cut -f1), boot $(du -h "$out/boot.cpio.gz" | cut -f1))"
+echo "$arch VM image written to $out (rootfs $(du -h "$out/rootfs.img" | cut -f1), boot $(du -h "$out/boot.cpio.gz" | cut -f1))"

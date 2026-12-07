@@ -1,9 +1,10 @@
 //! The Linux image VM bodies boot, downloaded on first use.
 //!
-//! Images are published as GitHub release assets (`vmlinuz`, `boot.cpio.gz`,
-//! `rootfs.img`, `SHA256SUMS`) by the `VM image` workflow, under a tag such as
-//! `image-v0.3.0`. Each file is checked against `SHA256SUMS` before it
-//! is used. A `VERSION` file next to them records which release they came
+//! Images are published as GitHub release assets by the `VM image` workflow,
+//! under a tag such as `image-v0.4.0`: for each architecture, `<arch>-vmlinuz`,
+//! `<arch>-boot.cpio.gz` and `<arch>-rootfs.img` (`x86_64-vmlinuz`,
+//! `aarch64-vmlinuz`...), with one `SHA256SUMS`. They are saved without the
+//! prefix, and each file is checked against `SHA256SUMS` before it is used. A `VERSION` file next to them records which release they came
 //! from; an image without one was built by hand (`images/build.sh`) and is
 //! never replaced.
 
@@ -15,7 +16,7 @@ use std::path::Path;
 use std::time::Duration;
 
 /// The image release this build of Habitat uses.
-pub const IMAGE_VERSION: &str = "image-v0.3.0";
+pub const IMAGE_VERSION: &str = "image-v0.4.0";
 
 /// Where releases are downloaded from.
 pub const RELEASES: &str = "https://github.com/habitat-ai-labs/habitat/releases/download";
@@ -39,21 +40,32 @@ pub enum ImageState {
 /// Makes sure `dir` holds an image: keeps a hand-built one, keeps the
 /// current release, and otherwise downloads [`IMAGE_VERSION`].
 pub fn ensure(dir: &Path, progress: impl Fn(&str)) -> Result<ImageState, BodyError> {
-    let present = FILES.iter().all(|f| dir.join(f).exists())
-        || (dir.join("vmlinuz").exists() && dir.join(OLD_INITRD).exists());
+    // An image from before 0.3.0 (the whole system in `initramfs.cpio.gz`)
+    // cannot boot with this Habitat, so it counts as missing.
+    let present = FILES.iter().all(|f| dir.join(f).exists());
     let version = fs::read_to_string(dir.join("VERSION")).ok();
     match (present, version.as_deref().map(str::trim)) {
         (true, None) => return Ok(ImageState::Custom),
         (true, Some(v)) if v == IMAGE_VERSION => return Ok(ImageState::Current),
         _ => {}
     }
-    download(dir, &format!("{RELEASES}/{IMAGE_VERSION}"), progress)?;
+    download(
+        dir,
+        &format!("{RELEASES}/{IMAGE_VERSION}"),
+        crate::vm::Arch::for_this_machine().name(),
+        progress,
+    )?;
     Ok(ImageState::Downloaded)
 }
 
-/// Downloads the files from `base`, checks them and moves them into `dir`.
-/// Nothing in `dir` changes unless every file arrived and matched.
-pub fn download(dir: &Path, base: &str, progress: impl Fn(&str)) -> Result<(), BodyError> {
+/// Downloads the files for `arch` from `base`, checks them and moves them
+/// into `dir`. Nothing in `dir` changes unless every file arrived and matched.
+pub fn download(
+    dir: &Path,
+    base: &str,
+    arch: &str,
+    progress: impl Fn(&str),
+) -> Result<(), BodyError> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(600)))
         .build()
@@ -82,9 +94,11 @@ pub fn download(dir: &Path, base: &str, progress: impl Fn(&str)) -> Result<(), B
     fs::create_dir_all(&staging)?;
     for name in FILES {
         progress(&format!("Downloading the VM image: {name}..."));
-        let bytes = fetch(name)?;
-        let expected = expected_sum(&sums, name)
-            .ok_or_else(|| BodyError::Unavailable(format!("SHA256SUMS has no entry for {name}")))?;
+        let remote = format!("{arch}-{name}");
+        let bytes = fetch(&remote)?;
+        let expected = expected_sum(&sums, &remote).ok_or_else(|| {
+            BodyError::Unavailable(format!("SHA256SUMS has no entry for {remote}"))
+        })?;
         let actual = hex(&Sha256::digest(&bytes));
         if actual != expected {
             let _ = fs::remove_dir_all(&staging);
@@ -168,20 +182,21 @@ mod tests {
             (
                 "SHA256SUMS",
                 sums(&[
-                    ("vmlinuz", &kernel),
-                    ("boot.cpio.gz", &boot),
-                    ("rootfs.img", &rootfs),
+                    ("aarch64-vmlinuz", &kernel),
+                    ("aarch64-boot.cpio.gz", &boot),
+                    ("aarch64-rootfs.img", &rootfs),
+                    ("x86_64-vmlinuz", b"another kernel"),
                 ]),
             ),
-            ("vmlinuz", kernel.clone()),
-            ("boot.cpio.gz", boot.clone()),
-            ("rootfs.img", rootfs.clone()),
+            ("aarch64-vmlinuz", kernel.clone()),
+            ("aarch64-boot.cpio.gz", boot.clone()),
+            ("aarch64-rootfs.img", rootfs.clone()),
         ]);
         let dir = tempfile::tempdir().unwrap();
         // An older release, replaced by this one.
         fs::write(dir.path().join(OLD_INITRD), "old").unwrap();
         fs::write(dir.path().join("VERSION"), "image-v0.2.0\n").unwrap();
-        download(dir.path(), &base, |_| {}).unwrap();
+        download(dir.path(), &base, "aarch64", |_| {}).unwrap();
         assert_eq!(fs::read(dir.path().join("vmlinuz")).unwrap(), kernel);
         assert_eq!(fs::read(dir.path().join("rootfs.img")).unwrap(), rootfs);
         assert!(!dir.path().join(OLD_INITRD).exists());
@@ -200,17 +215,17 @@ mod tests {
             (
                 "SHA256SUMS",
                 sums(&[
-                    ("vmlinuz", b"good"),
-                    ("boot.cpio.gz", b"x"),
-                    ("rootfs.img", b"y"),
+                    ("x86_64-vmlinuz", b"good"),
+                    ("x86_64-boot.cpio.gz", b"x"),
+                    ("x86_64-rootfs.img", b"y"),
                 ]),
             ),
-            ("vmlinuz", b"tampered".to_vec()),
-            ("boot.cpio.gz", b"x".to_vec()),
-            ("rootfs.img", b"y".to_vec()),
+            ("x86_64-vmlinuz", b"tampered".to_vec()),
+            ("x86_64-boot.cpio.gz", b"x".to_vec()),
+            ("x86_64-rootfs.img", b"y".to_vec()),
         ]);
         let dir = tempfile::tempdir().unwrap();
-        let err = download(dir.path(), &base, |_| {}).unwrap_err();
+        let err = download(dir.path(), &base, "x86_64", |_| {}).unwrap_err();
         assert!(err.to_string().contains("checksum"), "{err}");
         assert!(!dir.path().join("vmlinuz").exists());
         assert!(!dir.path().join("VERSION").exists());
@@ -227,10 +242,5 @@ mod tests {
             fs::read_to_string(dir.path().join("vmlinuz")).unwrap(),
             "mine"
         );
-        // So is an older hand-built one, with the whole system in its initramfs.
-        let old = tempfile::tempdir().unwrap();
-        fs::write(old.path().join("vmlinuz"), "mine").unwrap();
-        fs::write(old.path().join(OLD_INITRD), "mine").unwrap();
-        assert_eq!(ensure(old.path(), |_| {}).unwrap(), ImageState::Custom);
     }
 }

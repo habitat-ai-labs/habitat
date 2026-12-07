@@ -82,11 +82,8 @@ pub struct Facts {
 pub fn facts() -> Facts {
     let probe = Probe::system();
     let program_files = PathBuf::from(r"C:\Program Files\qemu");
-    let qemu_names: &[&str] = if cfg!(windows) {
-        &["qemu-system-x86_64.exe"]
-    } else {
-        &["qemu-system-x86_64"]
-    };
+    let qemu_name = crate::vm::Arch::for_this_machine().qemu();
+    let qemu_names = [qemu_name.as_str()];
     let installers = ["winget", "brew", "apt-get", "dnf", "pacman", "zypper"]
         .into_iter()
         .filter(|name| {
@@ -95,7 +92,7 @@ pub fn facts() -> Facts {
         })
         .collect();
     Facts {
-        qemu: probe.find(qemu_names, &[program_files]),
+        qemu: probe.find(&qemu_names, &[program_files]),
         windows_hypervisor: cfg!(windows)
             && (probe.exists)(&probe.system_root.join(r"System32\WinHvPlatform.dll")),
         kvm_problem: if cfg!(target_os = "linux") {
@@ -192,12 +189,15 @@ fn qemu_unix(probe: &Probe, accel: &str, accel_ok: bool) -> BackendStatus {
         return BackendStatus {
             backend: Backend::Qemu,
             ready: false,
-            detail: "VMs on ARM computers come in a later release".into(),
+            detail: format!(
+                "VMs on {} processors are not supported",
+                std::env::consts::ARCH
+            ),
             fix: Some("run agents on this computer with --body host".into()),
         };
     }
-    let names = ["qemu-system-x86_64", "qemu-system-aarch64"];
-    let found = probe.find(&names, &[]);
+    let name = crate::vm::Arch::for_this_machine().qemu();
+    let found = probe.find(&[name.as_str()], &[]);
     BackendStatus {
         backend: Backend::Qemu,
         // Without its accelerator QEMU still runs, in software: slowly.

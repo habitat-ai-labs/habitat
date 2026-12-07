@@ -19,7 +19,10 @@ pub const READY: &str = "habitat-guest ready";
 /// [`Op::Ping`]; the host refuses a guest that speaks another one. A guest
 /// that reports none speaks version 1. Raise it when a change breaks either
 /// side.
-pub const PROTOCOL: u32 = 1;
+///
+/// - 1: serial ports.
+/// - 2: virtio-serial ports; `network` takes a port that is not a terminal.
+pub const PROTOCOL: u32 = 2;
 
 /// A request from the host.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

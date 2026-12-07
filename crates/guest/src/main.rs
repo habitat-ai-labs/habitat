@@ -1,7 +1,7 @@
 //! `habitat-guest`: the small program that runs inside a Habitat VM.
 //!
-//! It is started by the VM's `/init`, talks to the host over a serial port
-//! (`/dev/ttyS1` by default) with the protocol in
+//! It is started by the VM's init, talks to the host over a virtio-serial
+//! port (`/dev/virtio-ports/habitat.control` by default) with the protocol in
 //! `habitat_bodies::protocol`, runs commands in `/workspace` and mirrors that
 //! folder to and from the host. It never reaches the network: the VM has no
 //! network card unless the host gives it one.
@@ -19,7 +19,9 @@ use std::time::Duration;
 
 fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
-    let port = args.next().unwrap_or_else(|| "/dev/ttyS1".into());
+    let port = args
+        .next()
+        .unwrap_or_else(|| "/dev/virtio-ports/habitat.control".into());
     let workspace = PathBuf::from(args.next().unwrap_or_else(|| "/workspace".into()));
     let result = if port == "-" {
         serve(
@@ -105,11 +107,15 @@ fn start_browser(port: u16, proxy: Option<&str>) -> std::io::Result<()> {
 
 /// Opens the serial port in raw mode and serves the proxy tunnel on it.
 fn start_network(port: &str, listen: &str) -> std::io::Result<()> {
-    let status = std::process::Command::new("stty")
-        .args(["-F", port, "raw", "-echo"])
-        .status()?;
-    if !status.success() {
-        return Err(std::io::Error::other(format!("stty failed on {port}")));
+    // A serial line echoes and edits what passes through it; a virtio port
+    // carries bytes as they are.
+    if port.starts_with("/dev/tty") {
+        let status = std::process::Command::new("stty")
+            .args(["-F", port, "raw", "-echo"])
+            .status()?;
+        if !status.success() {
+            return Err(std::io::Error::other(format!("stty failed on {port}")));
+        }
     }
     let serial = OpenOptions::new().read(true).write(true).open(port)?;
     let serial_in = serial.try_clone()?;

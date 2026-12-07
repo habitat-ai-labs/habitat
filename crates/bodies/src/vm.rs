@@ -7,9 +7,11 @@
 //! is read from disk as needed instead of being unpacked into memory.
 //! `habitat-guest` comes from this build of Habitat when it can be found
 //! ([`find_guest`]), added to the boot initramfs; otherwise the image's own
-//! is used. The host talks to `habitat-guest` over the
-//! second serial port, connected to a local TCP socket; the first serial port
-//! is the kernel console, written to a log file.
+//! is used. The host talks to `habitat-guest` over a virtio-serial port
+//! (`habitat.control`) connected to a local TCP socket, and tunnels the
+//! VM's network over a second one (`habitat.net`); the serial port is the
+//! kernel console, written to a log file. virtio-serial works the same on
+//! x86-64 and ARM64, whose `virt` machine has a single serial port.
 //!
 //! Before each command the host workspace is copied in; after it, the guest
 //! workspace is copied back, so file tools on the host and commands in the VM
@@ -72,13 +74,74 @@ impl Accel {
     }
 }
 
-/// Whether VMs run on this processor. The image is x86-64 only for now.
-pub const ARCH_SUPPORTED: bool = cfg!(target_arch = "x86_64");
+/// Whether VMs run on this processor: x86-64 and ARM64. The VM has the
+/// host's architecture, so the hypervisor runs it natively.
+pub const ARCH_SUPPORTED: bool = cfg!(any(target_arch = "x86_64", target_arch = "aarch64"));
+
+/// A VM's processor architecture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Arch {
+    /// x86-64: QEMU's default PC machine.
+    X86_64,
+    /// ARM64: QEMU's `virt` machine.
+    Aarch64,
+}
+
+impl Arch {
+    /// This machine's.
+    pub fn for_this_machine() -> Self {
+        if cfg!(target_arch = "aarch64") {
+            Arch::Aarch64
+        } else {
+            Arch::X86_64
+        }
+    }
+
+    /// The name used for images and targets: `x86_64` or `aarch64`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Arch::X86_64 => "x86_64",
+            Arch::Aarch64 => "aarch64",
+        }
+    }
+
+    /// The QEMU program that emulates it.
+    pub fn qemu(self) -> String {
+        format!(
+            "qemu-system-{}{}",
+            self.name(),
+            std::env::consts::EXE_SUFFIX
+        )
+    }
+
+    /// The kernel's name for the serial console.
+    fn console(self) -> &'static str {
+        match self {
+            Arch::X86_64 => "ttyS0",
+            Arch::Aarch64 => "ttyAMA0",
+        }
+    }
+
+    /// Machine and CPU arguments for this accelerator.
+    fn machine(self, accel: Accel) -> Vec<String> {
+        match self {
+            Arch::X86_64 => vec![],
+            Arch::Aarch64 => vec![
+                "-machine".into(),
+                "virt".into(),
+                "-cpu".into(),
+                // A hypervisor passes the host's CPU through; emulation
+                // offers every feature it knows.
+                if accel == Accel::Tcg { "max" } else { "host" }.into(),
+            ],
+        }
+    }
+}
 
 /// The Rust target the guest is built for on this processor, such as
 /// `x86_64-unknown-linux-musl`.
 pub fn guest_target() -> String {
-    format!("{}-unknown-linux-musl", std::env::consts::ARCH)
+    format!("{}-unknown-linux-musl", Arch::for_this_machine().name())
 }
 
 /// The `habitat-guest` built with this Habitat, to put in VMs so the two
@@ -161,15 +224,16 @@ pub fn with_guest(boot: &[u8], guest: &[u8]) -> Vec<u8> {
 /// How to start the VM.
 #[derive(Debug, Clone)]
 pub struct VmConfig {
-    /// `qemu-system-x86_64`.
+    /// `qemu-system-x86_64` or `qemu-system-aarch64`.
     pub qemu: PathBuf,
+    /// The VM's architecture: the host's.
+    pub arch: Arch,
     /// Linux kernel.
     pub kernel: PathBuf,
     /// Boot initramfs: busybox and the step that mounts the system disk.
-    /// In an older or hand-built image, the whole system.
     pub initrd: PathBuf,
-    /// The system as a read-only disk (`rootfs.img`), when the image has one.
-    pub rootfs: Option<PathBuf>,
+    /// The system as a read-only disk.
+    pub rootfs: PathBuf,
     /// A `habitat-guest` to use instead of the image's own.
     pub guest: Option<PathBuf>,
     /// Hypervisor.
@@ -188,21 +252,21 @@ pub struct VmConfig {
 }
 
 impl VmConfig {
-    /// The image in `images` (`vmlinuz`, `boot.cpio.gz` and `rootfs.img`,
-    /// or an older `initramfs.cpio.gz`), the guest from [`find_guest`], and
-    /// QEMU from `PATH` or its usual install folder.
+    /// The image in `images` (`vmlinuz`, `boot.cpio.gz`, `rootfs.img`), the
+    /// guest from [`find_guest`], and QEMU from `PATH` or its usual install
+    /// folder.
     pub fn find(images: &Path, log_dir: &Path) -> Result<Self, BodyError> {
         let kernel = images.join("vmlinuz");
-        let boot = images.join("boot.cpio.gz");
+        let initrd = images.join("boot.cpio.gz");
         let rootfs = images.join("rootfs.img");
-        let (initrd, rootfs) = if boot.exists() && rootfs.exists() {
-            (boot, Some(rootfs))
-        } else {
-            (images.join("initramfs.cpio.gz"), None)
-        };
-        // An older image's init cannot take a guest from outside.
-        let guest = rootfs.as_ref().and_then(|_| find_guest());
-        for file in [&kernel, &initrd] {
+        if !rootfs.exists() && images.join("initramfs.cpio.gz").exists() {
+            return Err(BodyError::Unavailable(format!(
+                "the VM image in {} is older than this Habitat: delete that folder and the \
+                 current one is downloaded on the next run",
+                images.display()
+            )));
+        }
+        for file in [&kernel, &initrd, &rootfs] {
             if !file.exists() {
                 return Err(BodyError::Unavailable(format!(
                     "VM image missing: {} (build it with images/build.sh)",
@@ -210,19 +274,20 @@ impl VmConfig {
                 )));
             }
         }
-        let qemu = find_qemu().ok_or_else(|| {
-            BodyError::Unavailable(if cfg!(windows) {
-                "QEMU not found: winget install SoftwareFreedomConservancy.QEMU".into()
-            } else {
-                "QEMU not found: install it from your package manager".into()
-            })
+        let arch = Arch::for_this_machine();
+        let qemu = find_qemu(arch).ok_or_else(|| {
+            BodyError::Unavailable(format!(
+                "{} not found: `habitat setup` installs QEMU",
+                arch.qemu()
+            ))
         })?;
         Ok(Self {
             qemu,
+            arch,
             kernel,
             initrd,
             rootfs,
-            guest,
+            guest: find_guest(),
             accel: Accel::for_this_machine(),
             memory_mib: DEFAULT_MEMORY_MIB,
             cpus: 2,
@@ -233,20 +298,16 @@ impl VmConfig {
     }
 }
 
-/// Finds `qemu-system-x86_64` in `PATH` or `C:\Program Files\qemu`.
-pub fn find_qemu() -> Option<PathBuf> {
-    let name = if cfg!(windows) {
-        "qemu-system-x86_64.exe"
-    } else {
-        "qemu-system-x86_64"
-    };
+/// Finds QEMU for `arch` in `PATH` or `C:\Program Files\qemu`.
+pub fn find_qemu(arch: Arch) -> Option<PathBuf> {
+    let name = arch.qemu();
     let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
         .map(|p| std::env::split_paths(&p).collect())
         .unwrap_or_default();
     if cfg!(windows) {
         dirs.push(PathBuf::from(r"C:\Program Files\qemu"));
     }
-    dirs.into_iter().map(|d| d.join(name)).find(|p| p.exists())
+    dirs.into_iter().map(|d| d.join(&name)).find(|p| p.exists())
 }
 
 struct Running {
@@ -289,58 +350,55 @@ impl VmBody {
     pub fn qemu_args(&self, port: u16, net: Option<u16>) -> Vec<String> {
         let c = &self.config;
         let console = c.log_dir.join("vm-console.log");
-        // The system disk, read-only: every VM shares the same file.
-        let disk = c.rootfs.iter().flat_map(|rootfs| {
-            [
-                "-drive".to_owned(),
-                format!(
-                    "file={},if=virtio,format=raw,readonly=on",
-                    rootfs.display().to_string().replace(',', ",,")
-                ),
-            ]
-        });
-        vec![
-            "-nodefaults".into(),
-            "-no-user-config".into(),
-            "-display".into(),
-            "none".into(),
-            "-no-reboot".into(),
-            "-accel".into(),
-            c.accel.name().into(),
-            "-m".into(),
-            c.memory_mib.to_string(),
-            "-smp".into(),
-            c.cpus.to_string(),
-            "-kernel".into(),
-            c.kernel.display().to_string(),
-            "-initrd".into(),
-            self.initrd().display().to_string(),
-            "-append".into(),
-            "console=ttyS0 quiet panic=-1".into(),
-            // No network card: the agent reaches nothing unless the broker
-            // gives it a way out.
-            "-nic".into(),
-            "none".into(),
-            "-chardev".into(),
-            format!("file,id=console,path={}", console.display()),
-            "-serial".into(),
-            "chardev:console".into(),
-            "-chardev".into(),
-            format!("socket,id=control,host=127.0.0.1,port={port}"),
-            "-serial".into(),
-            "chardev:control".into(),
-        ]
-        .into_iter()
-        .chain(disk)
-        .chain(net.into_iter().flat_map(|net| {
+        let port_for = |id: &str, tcp: u16| {
             [
                 "-chardev".to_owned(),
-                format!("socket,id=net,host=127.0.0.1,port={net}"),
-                "-serial".to_owned(),
-                "chardev:net".to_owned(),
+                format!("socket,id={id},host=127.0.0.1,port={tcp}"),
+                "-device".to_owned(),
+                format!("virtserialport,bus=vs.0,chardev={id},name=habitat.{id}"),
             ]
-        }))
-        .collect()
+        };
+        c.arch
+            .machine(c.accel)
+            .into_iter()
+            .chain([
+                "-nodefaults".into(),
+                "-no-user-config".into(),
+                "-display".into(),
+                "none".into(),
+                "-no-reboot".into(),
+                "-accel".into(),
+                c.accel.name().into(),
+                "-m".into(),
+                c.memory_mib.to_string(),
+                "-smp".into(),
+                c.cpus.to_string(),
+                "-kernel".into(),
+                c.kernel.display().to_string(),
+                "-initrd".into(),
+                self.initrd().display().to_string(),
+                "-append".into(),
+                format!("console={} quiet panic=-1", c.arch.console()),
+                // No network card: the agent reaches nothing unless the broker
+                // gives it a way out.
+                "-nic".into(),
+                "none".into(),
+                "-chardev".into(),
+                format!("file,id=console,path={}", console.display()),
+                "-serial".into(),
+                "chardev:console".into(),
+                // The system disk, read-only: every VM shares the same file.
+                "-drive".into(),
+                format!(
+                    "file={},if=virtio,format=raw,readonly=on",
+                    c.rootfs.display().to_string().replace(',', ",,")
+                ),
+                "-device".into(),
+                "virtio-serial-pci,id=vs".into(),
+            ])
+            .chain(port_for("control", port))
+            .chain(net.into_iter().flat_map(|net| port_for("net", net)))
+            .collect()
     }
 
     fn boot(&self) -> Result<Running, BodyError> {
@@ -472,7 +530,7 @@ impl VmBody {
             self.call(
                 &mut running,
                 Op::Network {
-                    port: "/dev/ttyS2".into(),
+                    port: "/dev/virtio-ports/habitat.net".into(),
                     listen: crate::netmux::GUEST_PROXY.into(),
                 },
                 Duration::from_secs(30),
@@ -519,9 +577,6 @@ pub const BROWSER_MEMORY_MIB: u32 = 1024;
 /// The least memory a VM may have. It boots with less, but leaves agents
 /// too little to work with.
 pub const MIN_MEMORY_MIB: u32 = 256;
-/// Images before 0.3.0 unpack the whole system into memory at boot and
-/// need at least this much.
-pub const OLD_IMAGE_MEMORY_MIB: u32 = 768;
 /// A sanity limit, so a typo does not ask for a terabyte.
 pub const MAX_MEMORY_MIB: u32 = 65536;
 
@@ -700,9 +755,10 @@ mod tests {
     fn config(dir: &Path) -> VmConfig {
         VmConfig {
             qemu: "qemu-system-x86_64".into(),
+            arch: Arch::X86_64,
             kernel: dir.join("vmlinuz"),
             initrd: dir.join("boot.cpio.gz"),
-            rootfs: Some(dir.join("rootfs,1.img")),
+            rootfs: dir.join("rootfs,1.img"),
             guest: None,
             accel: Accel::Whpx,
             memory_mib: 1024,
@@ -714,14 +770,28 @@ mod tests {
     }
 
     #[test]
-    fn the_vm_has_no_network_and_two_serial_ports() {
+    fn the_vm_has_no_network_and_talks_over_virtio_serial() {
         let dir = tempfile::tempdir().unwrap();
         let body = VmBody::new(config(dir.path()), dir.path().join("ws"));
         let args = body.qemu_args(4242, None).join(" ");
         assert!(args.contains("-nic none"));
         assert!(args.contains("-accel whpx"));
-        assert!(args.contains("port=4242"));
-        assert_eq!(args.matches("-serial").count(), 2);
+        assert!(args.contains("console=ttyS0"));
+        assert!(!args.contains("-machine"), "x86-64 keeps QEMU's default PC");
+        assert!(args.contains("socket,id=control,host=127.0.0.1,port=4242"));
+        assert!(args.contains("virtserialport,bus=vs.0,chardev=control,name=habitat.control"));
+        assert!(
+            !args.contains("habitat.net"),
+            "no network port without a broker"
+        );
+        assert_eq!(
+            args.matches("-serial chardev").count(),
+            1,
+            "only the console"
+        );
+        let with_net = body.qemu_args(4242, Some(4343)).join(" ");
+        assert!(with_net.contains("port=4343"));
+        assert!(with_net.contains("name=habitat.net"));
         assert!(
             args.contains("rootfs,,1.img,if=virtio,format=raw,readonly=on"),
             "the system disk is read-only, commas escaped: {args}"
@@ -736,6 +806,29 @@ mod tests {
             body.exec(&Exec::shell("true")),
             Err(BodyError::NotRunning)
         ));
+    }
+
+    #[test]
+    fn arm_vms_use_the_virt_machine() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = config(dir.path());
+        c.arch = Arch::Aarch64;
+        c.accel = Accel::Hvf;
+        let args = VmBody::new(c.clone(), dir.path())
+            .qemu_args(1, None)
+            .join(" ");
+        assert!(args.contains("-machine virt -cpu host"));
+        assert!(args.contains("console=ttyAMA0"));
+        c.accel = Accel::Tcg;
+        let args = VmBody::new(c, dir.path()).qemu_args(1, None).join(" ");
+        assert!(
+            args.contains("-cpu max"),
+            "emulation cannot pass a CPU through"
+        );
+        assert_eq!(
+            Arch::Aarch64.qemu(),
+            format!("qemu-system-aarch64{}", std::env::consts::EXE_SUFFIX)
+        );
     }
 
     #[test]

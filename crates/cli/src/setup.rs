@@ -38,12 +38,11 @@ fn step(what: &str, command: &[&str], after: Option<&'static str>) -> Step {
 pub fn plan(facts: &Facts, os: &str, arch: &str) -> Plan {
     let mut plan = Plan::default();
     let has = |name: &str| facts.installers.contains(&name);
-    if arch != "x86_64" {
-        plan.notes.push(
-            "VMs on ARM computers come in a later release: for now, agents run on this \
-             computer with --body host."
-                .into(),
-        );
+    let arm = arch == "aarch64";
+    if !(arch == "x86_64" || arm) || (os == "windows" && arm) {
+        plan.notes.push(format!(
+            "VMs are not supported on {os} {arch}: agents run on this computer with --body host."
+        ));
         return plan;
     }
     match os {
@@ -99,32 +98,48 @@ pub fn plan(facts: &Facts, os: &str, arch: &str) -> Plan {
         }
         _ => {
             if facts.qemu.is_none() {
-                let install: Option<&[&str]> = if has("apt-get") {
-                    Some(&["sudo", "apt-get", "install", "-y", "qemu-system-x86"])
+                // Debian and Ubuntu put ARM64 QEMU in qemu-system-arm.
+                let (deb, rpm, arch_linux, suse) = if arm {
+                    (
+                        "qemu-system-arm",
+                        "qemu-system-aarch64",
+                        "qemu-system-aarch64",
+                        "qemu-arm",
+                    )
+                } else {
+                    (
+                        "qemu-system-x86",
+                        "qemu-system-x86",
+                        "qemu-system-x86",
+                        "qemu-x86",
+                    )
+                };
+                let install: Option<Vec<&str>> = if has("apt-get") {
+                    Some(vec!["sudo", "apt-get", "install", "-y", deb])
                 } else if has("dnf") {
-                    Some(&["sudo", "dnf", "install", "-y", "qemu-system-x86"])
+                    Some(vec!["sudo", "dnf", "install", "-y", rpm])
                 } else if has("pacman") {
-                    Some(&[
+                    Some(vec![
                         "sudo",
                         "pacman",
                         "-S",
                         "--needed",
                         "--noconfirm",
-                        "qemu-system-x86",
+                        arch_linux,
                     ])
                 } else if has("zypper") {
-                    Some(&["sudo", "zypper", "--non-interactive", "install", "qemu-x86"])
+                    Some(vec!["sudo", "zypper", "--non-interactive", "install", suse])
                 } else {
                     None
                 };
                 match install {
                     Some(command) => {
                         plan.steps
-                            .push(step("Install QEMU, which runs the VMs", command, None))
+                            .push(step("Install QEMU, which runs the VMs", &command, None))
                     }
-                    None => plan.notes.push(
-                        "Install QEMU (qemu-system-x86_64) with your package manager.".into(),
-                    ),
+                    None => plan.notes.push(format!(
+                        "Install QEMU (qemu-system-{arch}) with your package manager."
+                    )),
                 }
             }
             match facts.kvm_problem {
@@ -266,12 +281,14 @@ mod tests {
     }
 
     #[test]
-    fn arm_computers_are_told_to_use_the_host() {
-        for os in ["macos", "linux"] {
-            let plan = plan(&facts(false, &["brew", "apt-get"]), os, "aarch64");
-            assert!(plan.steps.is_empty());
-            assert!(plan.notes[0].contains("--body host"));
-        }
+    fn arm_computers_get_arm_qemu() {
+        let pi = plan(&facts(false, &["apt-get"]), "linux", "aarch64");
+        assert_eq!(pi.steps[0].command[4], "qemu-system-arm");
+        let mac = super::plan(&facts(false, &["brew"]), "macos", "aarch64");
+        assert_eq!(mac.steps[0].command, ["brew", "install", "qemu"]);
+        let windows = super::plan(&facts(false, &["winget"]), "windows", "aarch64");
+        assert!(windows.steps.is_empty());
+        assert!(windows.notes[0].contains("--body host"));
         let intel = super::plan(&facts(false, &["brew"]), "macos", "x86_64");
         assert_eq!(intel.steps[0].command, ["brew", "install", "qemu"]);
     }

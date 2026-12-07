@@ -1269,10 +1269,6 @@ fn run_agent(
         let mut config = config;
         config.network = _proxy.as_ref().map(habitat_broker::Proxy::port);
         config.memory_mib = memory_mib;
-        if config.rootfs.is_none() && memory.is_none() {
-            // A hand-built image from before 0.3.0, with the whole system in memory.
-            config.memory_mib = memory_mib.max(habitat_bodies::vm::OLD_IMAGE_MEMORY_MIB);
-        }
         println!(
             "Starting a VM ({}, {} MiB, {})...",
             config.accel.name(),
@@ -1842,7 +1838,7 @@ fn fill_secrets(url: &str, secrets: &[habitat_broker::Secret]) -> Result<String,
     Ok(out)
 }
 
-/// VM images: `images/x86_64` in the Habitat home.
+/// VM images: `images/<arch>` in the Habitat home, such as `images/x86_64`.
 /// What `habitat bodies` prints.
 fn print_bodies(root: &std::path::Path) {
     use habitat_bodies::Body;
@@ -1893,7 +1889,10 @@ fn print_bodies(root: &std::path::Path) {
 }
 
 fn images_dir(root: &std::path::Path) -> PathBuf {
-    root.parent().unwrap_or(root).join("images").join("x86_64")
+    root.parent()
+        .unwrap_or(root)
+        .join("images")
+        .join(habitat_bodies::vm::Arch::for_this_machine().name())
 }
 
 /// The secret registry: `secrets.json` in the Habitat home.
