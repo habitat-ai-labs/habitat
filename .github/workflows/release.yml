@@ -28,7 +28,7 @@ jobs:
           - os: ubuntu-24.04-arm
             arch: aarch64
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: The tag matches Cargo.toml
         run: |
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
@@ -67,7 +67,7 @@ jobs:
             target: x86_64-apple-darwin
             arch: x86_64
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: rustup target add ${{ matrix.target }}
       - run: cargo build --release -p habitat-ai --target ${{ matrix.target }}
       - uses: actions/download-artifact@v4
@@ -150,7 +150,7 @@ jobs:
             target: x86_64-apple-darwin
             arch: x86_64
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/download-artifact@v4
         with:
           name: guest-${{ matrix.arch }}
@@ -193,14 +193,14 @@ jobs:
       # A fine-grained token that can write to habitat-ai-labs/homebrew-tap.
       TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Formula for this release
         run: |
           curl -fsSL -o SHA256SUMS \
             "https://github.com/${{ github.repository }}/releases/download/$GITHUB_REF_NAME/SHA256SUMS"
           bash packaging/homebrew/formula.sh "${GITHUB_REF_NAME#v}" SHA256SUMS > habitat.rb
           cat habitat.rb
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         if: env.TAP_TOKEN != ''
         with:
           repository: habitat-ai-labs/homebrew-tap
