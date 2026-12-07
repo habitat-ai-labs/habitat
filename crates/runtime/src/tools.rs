@@ -228,13 +228,18 @@ impl Tool for FileWrite {
         ToolSpec {
             name: "file.write".into(),
             description: format!(
-                "Write a text file, replacing it if it exists. Paths are relative to your \
+                "Write a text file, replacing it if it exists, or adding to its end with \
+                 `append`: write long files in several calls. Paths are relative to your \
                  workspace, or absolute inside a folder the owner granted you for writing.{}",
                 granted_folders(self.host.as_ref())
             ),
             input_schema: json!({
                 "type": "object",
-                "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
+                "properties": {
+                    "path": {"type": "string"},
+                    "content": {"type": "string"},
+                    "append": {"type": "boolean", "description": "Add to the end instead of replacing"}
+                },
                 "required": ["path", "content"]
             }),
         }
@@ -242,19 +247,38 @@ impl Tool for FileWrite {
 
     fn effect(&self) -> Effect {
         // Writing the same content twice gives the same file, so a resumed
-        // write is safe to repeat. It is still an effect outside the log.
+        // write is safe to repeat (an append is not; see `call`). It is
+        // still an effect outside the log.
         Effect::External
     }
 
-    fn call(&self, _: &StepContext, input: &Value) -> Result<Value, String> {
+    fn call(&self, ctx: &StepContext, input: &Value) -> Result<Value, String> {
         let rel = input["path"].as_str().ok_or("`path` is required")?;
         let content = input["content"].as_str().ok_or("`content` is required")?;
+        let append = input["append"].as_bool() == Some(true);
         let path = place(&self.workspace, self.host.as_ref(), rel, true)?;
         if let Some(dir) = path.parent() {
             fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         }
-        fs::write(&path, content).map_err(|e| format!("cannot write {rel}: {e}"))?;
-        Ok(json!({"path": rel, "bytes": content.len()}))
+        if append {
+            if ctx.resumed {
+                return Err(format!(
+                    "this append to {rel} was interrupted before its result was recorded, so \
+                     it may or may not have been added. Read the file before writing again."
+                ));
+            }
+            use std::io::Write;
+            fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+                .and_then(|mut f| f.write_all(content.as_bytes()))
+                .map_err(|e| format!("cannot write {rel}: {e}"))?;
+        } else {
+            fs::write(&path, content).map_err(|e| format!("cannot write {rel}: {e}"))?;
+        }
+        let total = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        Ok(json!({"path": rel, "bytes": content.len(), "file_bytes": total}))
     }
 }
 
@@ -479,6 +503,48 @@ mod tests {
         for bad in ["../x", "/etc/passwd", "a/../../b", ""] {
             assert!(read.call(&ctx(), &json!({"path": bad})).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn long_files_are_written_in_parts() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = FileWrite {
+            host: None,
+            workspace: dir.path().into(),
+        };
+        write
+            .call(&ctx(), &json!({"path": "r.html", "content": "<p>"}))
+            .unwrap();
+        let out = write
+            .call(
+                &ctx(),
+                &json!({"path": "r.html", "content": "hi</p>", "append": true}),
+            )
+            .unwrap();
+        assert_eq!(out["file_bytes"], 9);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("r.html")).unwrap(),
+            "<p>hi</p>"
+        );
+        let resumed = StepContext {
+            resumed: true,
+            ..ctx()
+        };
+        assert!(
+            write
+                .call(
+                    &resumed,
+                    &json!({"path": "r.html", "content": "x", "append": true})
+                )
+                .is_err(),
+            "an interrupted append is not repeated blindly"
+        );
+        assert!(
+            write
+                .call(&resumed, &json!({"path": "r.html", "content": "x"}))
+                .is_ok(),
+            "a full write is safe to repeat"
+        );
     }
 
     #[test]

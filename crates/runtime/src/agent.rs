@@ -207,6 +207,21 @@ fn kickoff(chapter: &lifecycle::Chapter) -> String {
 /// Sent when the model answers without calling a tool.
 const NUDGE: &str = "Continue with your tools, or call `finish` if the goal is met.";
 
+/// What to tell the model after an answer without tools. An answer cut at
+/// the output limit loses its tool call, and the model cannot see why.
+fn nudge(answer: &ModelResponse, max_tokens: u32) -> String {
+    let cut = matches!(answer.stop_reason.as_deref(), Some("length" | "max_tokens"));
+    if cut {
+        format!(
+            "Your last answer reached the output limit of {max_tokens} tokens and was cut off, \
+             so the tool call in it was lost. Keep each answer shorter: write long files in \
+             parts with `file.write` and `\"append\": true`."
+        )
+    } else {
+        NUDGE.to_owned()
+    }
+}
+
 /// Runs the loop until the agent finishes, hits the step limit, or fails.
 pub fn run(
     runner: &mut Runner,
@@ -323,7 +338,7 @@ pub fn run(
         step += 1;
 
         if answer.tool_calls.is_empty() {
-            messages.push(Message::user(NUDGE));
+            messages.push(Message::user(nudge(&answer, config.max_tokens)));
             continue;
         }
 
@@ -609,6 +624,25 @@ mod tests {
             vec![("count", json!({})), ("nope", json!({}))],
             vec![(FINISH, json!({"summary": "counted twice"}))],
         ]
+    }
+
+    #[test]
+    fn a_cut_answer_is_explained_to_the_model() {
+        let mut answer = ModelResponse {
+            text: String::new(),
+            model: "m".into(),
+            usage: Default::default(),
+            cost_usd: None,
+            tool_calls: Vec::new(),
+            stop_reason: Some("length".into()),
+            reasoning: None,
+            reasoning_details: None,
+        };
+        assert!(nudge(&answer, 4096).contains("output limit of 4096 tokens"));
+        answer.stop_reason = Some("max_tokens".into());
+        assert!(nudge(&answer, 4096).contains("append"));
+        answer.stop_reason = Some("stop".into());
+        assert_eq!(nudge(&answer, 4096), NUDGE);
     }
 
     #[test]
