@@ -242,8 +242,9 @@ enum Command {
     /// Other machines encrypt bundles to it with `habitat move --recipient`.
     Key,
     /// Let an agent reach beyond its workspace on this machine, as you: run a
-    /// shell, open pages in your browser, read or write a folder. Recorded in its log;
-    /// dropped when it moves away or retires.
+    /// shell, open pages in your browser, read or write a folder, use secrets
+    /// and MCP servers. Recorded in its log; dropped when it moves away or
+    /// retires.
     Grant {
         /// Name of the agent.
         name: String,
@@ -263,6 +264,10 @@ enum Command {
         /// requests to the secret's domains. Repeat for several.
         #[arg(long, value_name = "NAME")]
         secret: Vec<String>,
+        /// Let it use the tools of this MCP server from `habitat mcp`. The
+        /// server runs on this machine, as you. Repeat for several.
+        #[arg(long, value_name = "NAME")]
+        mcp: Vec<String>,
     },
     /// Take permissions back. Without options, takes them all.
     Revoke {
@@ -283,6 +288,15 @@ enum Command {
         /// A secret given with --secret.
         #[arg(long, value_name = "NAME")]
         secret: Vec<String>,
+        /// An MCP server given with --mcp.
+        #[arg(long, value_name = "NAME")]
+        mcp: Vec<String>,
+    },
+    /// Manage this machine's MCP servers (`mcp.json` in the Habitat home, in
+    /// Claude Code's `.mcp.json` format). Agents use the ones you grant them.
+    Mcp {
+        #[command(subcommand)]
+        action: McpAction,
     },
     /// Manage this machine's secrets: where their values come from and which
     /// domains they may be sent to. Values are never stored by Habitat.
@@ -310,6 +324,47 @@ enum Command {
         /// Run every step without asking.
         #[arg(long, short)]
         yes: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum McpAction {
+    /// Add or replace a server: a local program after `--`, or a remote one
+    /// with --url. `${VAR}` in values is read from the environment when an
+    /// agent runs.
+    Add {
+        /// Name agents and grants use, for example `github`.
+        name: String,
+        /// A remote server's URL (Streamable HTTP).
+        #[arg(long, conflicts_with = "command")]
+        url: Option<String>,
+        /// A header for a remote server, such as `Authorization: Bearer ${TOKEN}`.
+        /// Repeat for several.
+        #[arg(long = "header", value_name = "NAME: VALUE", requires = "url")]
+        headers: Vec<String>,
+        /// An environment variable for a local program. Repeat for several.
+        #[arg(long = "env", value_name = "VAR=VALUE", conflicts_with = "url")]
+        env: Vec<String>,
+        /// The program and its arguments, after `--`.
+        #[arg(last = true, value_name = "COMMAND")]
+        command: Vec<String>,
+    },
+    /// Copy servers from a Claude Code `.mcp.json` (or `~/.claude.json`).
+    Import {
+        /// The file.
+        file: PathBuf,
+    },
+    /// List the servers.
+    List,
+    /// Start a server and list its tools, to check that it works.
+    Tools {
+        /// Name of the server.
+        name: String,
+    },
+    /// Remove a server. Agents granted it can no longer use it.
+    Remove {
+        /// Name of the server.
+        name: String,
     },
 }
 
@@ -856,6 +911,7 @@ fn execute(command: Command, root: &std::path::Path) -> Result<ExitCode, Box<dyn
             read,
             write,
             secret,
+            mcp,
         } => {
             let mut history = History::open(root, &name)?;
             let manifest = history.manifest()?;
@@ -871,10 +927,17 @@ fn execute(command: Command, root: &std::path::Path) -> Result<ExitCode, Box<dyn
                 )
                 .into());
             }
-            let wanted = permissions(shell, browser, &read, &write, &secret)?;
+            let servers = habitat_runtime::mcp::McpConfig::load(&mcp_path(root))?;
+            if let Some(unknown) = mcp.iter().find(|m| !servers.servers.contains_key(*m)) {
+                return Err(format!(
+                    "no MCP server `{unknown}` on this machine; add it with `habitat mcp add {unknown} -- COMMAND` or `habitat mcp import .mcp.json`"
+                )
+                .into());
+            }
+            let wanted = permissions(shell, browser, &read, &write, &secret, &mcp)?;
             if wanted.is_empty() {
                 return Err(
-                    "say what to grant: --shell, --browser, --read DIR, --write DIR or --secret NAME".into(),
+                    "say what to grant: --shell, --browser, --read DIR, --write DIR, --secret NAME or --mcp NAME".into(),
                 );
             }
             let mut grants = Grants::open(&grants_path(root))?;
@@ -897,9 +960,10 @@ fn execute(command: Command, root: &std::path::Path) -> Result<ExitCode, Box<dyn
             read,
             write,
             secret,
+            mcp,
         } => {
             let mut history = History::open(root, &name)?;
-            let wanted = permissions(shell, browser, &read, &write, &secret)?;
+            let wanted = permissions(shell, browser, &read, &write, &secret, &mcp)?;
             let mut grants = Grants::open(&grants_path(root))?;
             let which = (!wanted.is_empty()).then_some(wanted.as_slice());
             let removed = grants.revoke(&mut history, which, "revoked by its owner")?;
@@ -910,6 +974,7 @@ fn execute(command: Command, root: &std::path::Path) -> Result<ExitCode, Box<dyn
                 println!("revoked  {permission}");
             }
         }
+        Command::Mcp { action } => mcp_command(root, action)?,
         Command::Secret { action } => {
             let mut registry = Secrets::open(&secrets_path(root))?;
             match action {
@@ -1169,6 +1234,126 @@ fn import_bundle(
             "`habitat run {}` continues it from its last step.",
             manifest.name
         );
+    }
+    Ok(())
+}
+
+/// Whether a definition's `tools:` list allows `name`: listed exactly, or
+/// under a listed prefix (`mcp.github` or `mcp.github.*` for every tool of
+/// that server, `mcp` for all MCP tools).
+fn tool_allowed(list: &[String], name: &str) -> bool {
+    list.iter().any(|entry| {
+        let prefix = entry.trim_end_matches(".*");
+        name == entry
+            || name
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with('.'))
+    })
+}
+
+/// `habitat mcp ...`.
+fn mcp_command(root: &std::path::Path, action: McpAction) -> Result<(), Box<dyn Error>> {
+    use habitat_runtime::mcp::{McpConfig, McpServer, ServerConfig, check_name};
+    let path = mcp_path(root);
+    let mut config = McpConfig::load(&path)?;
+    match action {
+        McpAction::Add {
+            name,
+            url,
+            headers,
+            env,
+            command,
+        } => {
+            check_name(&name)?;
+            let server = match url {
+                Some(url) => ServerConfig::Http {
+                    url,
+                    headers: headers
+                        .iter()
+                        .map(|h| {
+                            h.split_once(':')
+                                .map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned()))
+                                .ok_or_else(|| format!("`{h}` is not `NAME: VALUE`"))
+                        })
+                        .collect::<Result<_, _>>()?,
+                },
+                None => {
+                    let (program, args) = command.split_first().ok_or(
+                        "give the program after `--`, as in `habitat mcp add files -- npx -y @modelcontextprotocol/server-filesystem .`, or a --url",
+                    )?;
+                    ServerConfig::Stdio {
+                        command: program.clone(),
+                        args: args.to_vec(),
+                        env: env
+                            .iter()
+                            .map(|e| {
+                                e.split_once('=')
+                                    .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                                    .ok_or_else(|| format!("`{e}` is not `VAR=VALUE`"))
+                            })
+                            .collect::<Result<_, _>>()?,
+                    }
+                }
+            };
+            println!("MCP server `{name}`: {}", server.describe());
+            config.servers.insert(name.clone(), server);
+            config.save(&path)?;
+            println!(
+                "Check it with `habitat mcp tools {name}`; give it to an agent with `habitat grant <agent> --mcp {name}`."
+            );
+        }
+        McpAction::Import { file } => {
+            let found = McpConfig::load(&file)?;
+            if found.servers.is_empty() {
+                return Err(format!("no `mcpServers` in {}", file.display()).into());
+            }
+            for (name, server) in found.servers {
+                println!("{name:<16} {}", server.describe());
+                config.servers.insert(name, server);
+            }
+            config.save(&path)?;
+            println!("Saved in {}.", path.display());
+        }
+        McpAction::List => {
+            if config.servers.is_empty() {
+                println!(
+                    "No MCP servers. Add one with `habitat mcp add NAME -- COMMAND`, or `habitat mcp import .mcp.json`."
+                );
+            }
+            for (name, server) in &config.servers {
+                println!("{name:<16} {}", server.describe());
+            }
+        }
+        McpAction::Tools { name } => {
+            let server = config
+                .servers
+                .get(&name)
+                .ok_or_else(|| format!("no MCP server `{name}`"))?;
+            let cwd = std::env::current_dir()?;
+            let connected = McpServer::connect(&name, server, &cwd)?;
+            for tool in connected.tool_list() {
+                let read_only = tool["annotations"]["readOnlyHint"].as_bool() == Some(true);
+                println!(
+                    "{:<40} {:<9} {}",
+                    habitat_runtime::mcp::tool_name(&name, tool["name"].as_str().unwrap_or("?")),
+                    if read_only { "read" } else { "external" },
+                    tool["description"]
+                        .as_str()
+                        .unwrap_or("")
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                );
+            }
+        }
+        McpAction::Remove { name } => {
+            if config.servers.remove(&name).is_some() {
+                config.save(&path)?;
+                println!("MCP server `{name}` removed; agents granted it can no longer use it.");
+            } else {
+                println!("no MCP server `{name}`.");
+            }
+        }
     }
     Ok(())
 }
@@ -1485,12 +1670,47 @@ fn run_agent(
         let browser = habitat_runtime::browser::Browser::new(source, browser_egress);
         available.extend(browser.tools());
     }
+    // MCP servers the owner granted, running on this machine.
+    let granted_mcp: Vec<String> = Grants::open(&grants_path(root))?
+        .of(&manifest.agent_id.0)
+        .iter()
+        .filter_map(|g| match &g.permission {
+            Permission::Mcp { name } => Some(name.clone()),
+            _ => None,
+        })
+        .collect();
+    if !granted_mcp.is_empty() {
+        let servers = habitat_runtime::mcp::McpConfig::load(&mcp_path(root))?;
+        let mut reached = Vec::new();
+        for name in granted_mcp {
+            let Some(config) = servers.servers.get(&name) else {
+                eprintln!(
+                    "note: MCP server `{name}` is granted but not in this machine's mcp.json (`habitat mcp add`)."
+                );
+                continue;
+            };
+            match habitat_runtime::mcp::McpServer::connect(&name, config, &workspace) {
+                Ok(server) => {
+                    println!("MCP: `{name}` with {} tools.", server.tool_list().len());
+                    available.extend(server.tools());
+                    reached.push(name);
+                }
+                Err(e) => eprintln!("note: MCP server `{name}` is not available: {e}"),
+            }
+        }
+        if !reached.is_empty() {
+            body_fact.push_str(&format!(
+                " MCP servers the owner granted run on this machine for you: {}; their tools are named mcp.SERVER.TOOL.",
+                reached.join(", ")
+            ));
+        }
+    }
     let tools: Vec<_> = available
         .into_iter()
         .filter(|t| {
             allowed_tools
                 .as_ref()
-                .is_none_or(|list| list.contains(&t.spec().name))
+                .is_none_or(|list| tool_allowed(list, &t.spec().name))
         })
         .collect();
     // AGENTS.md in the workspace is project context, as other agent tools read it.
@@ -1697,7 +1917,9 @@ fn print_event(event: AgentEvent<'_>) {
                 ["url", "path", "key", "until", "summary"]
                     .iter()
                     .find_map(|k| call.input.get(*k).and_then(|v| v.as_str()))
-                    .map(|d| clip(d, 70))
+                    // Otherwise what the tool answered, as MCP tools do.
+                    .or_else(|| value.get("content").and_then(|v| v.as_str()))
+                    .map(|d| clip(&d.replace('\n', " "), 70))
                     .unwrap_or_default()
             };
             // A tool that answered with an error did run, but what matters
@@ -2050,6 +2272,11 @@ fn secrets_path(root: &std::path::Path) -> PathBuf {
     root.parent().unwrap_or(root).join("secrets.json")
 }
 
+/// This machine's MCP servers: `mcp.json` in the Habitat home.
+fn mcp_path(root: &std::path::Path) -> PathBuf {
+    root.parent().unwrap_or(root).join("mcp.json")
+}
+
 /// Grants on this machine: `grants.json` in the Habitat home, next to `agents`.
 fn grants_path(root: &std::path::Path) -> PathBuf {
     root.parent().unwrap_or(root).join("grants.json")
@@ -2068,6 +2295,7 @@ fn permissions(
     read: &[PathBuf],
     write: &[PathBuf],
     secrets: &[String],
+    mcp: &[String],
 ) -> Result<Vec<Permission>, Box<dyn Error>> {
     let mut list = Vec::new();
     if shell {
@@ -2084,6 +2312,9 @@ fn permissions(
     }
     for name in secrets {
         list.push(Permission::Secret { name: name.clone() });
+    }
+    for name in mcp {
+        list.push(Permission::Mcp { name: name.clone() });
     }
     Ok(list)
 }
@@ -2188,6 +2419,21 @@ fn default_root() -> Option<PathBuf> {
 mod tests {
     use super::*;
     use clap::CommandFactory;
+
+    #[test]
+    fn tool_lists_can_name_a_whole_mcp_server() {
+        let list = vec![
+            "web.fetch".to_owned(),
+            "mcp.github".to_owned(),
+            "mcp.slack.*".to_owned(),
+        ];
+        assert!(tool_allowed(&list, "web.fetch"));
+        assert!(tool_allowed(&list, "mcp.github.create_issue"));
+        assert!(tool_allowed(&list, "mcp.slack.post"));
+        assert!(!tool_allowed(&list, "mcp.githubx.anything"));
+        assert!(!tool_allowed(&list, "file.write"));
+        assert!(tool_allowed(&["mcp".to_owned()], "mcp.anything.at_all"));
+    }
 
     #[test]
     fn cli_definition_is_valid() {
@@ -2464,6 +2710,7 @@ mod tests {
             read: Vec::new(),
             write: Vec::new(),
             secret: vec!["github".into()],
+            mcp: Vec::new(),
         };
         let err = run(grant()).unwrap_err();
         assert!(
@@ -2528,6 +2775,7 @@ mod tests {
             read,
             write: Vec::new(),
             secret: Vec::new(),
+            mcp: Vec::new(),
         };
         assert!(run(grant(false, Vec::new())).is_err(), "nothing to grant");
         assert!(run(grant(false, vec![home.path().join("missing")])).is_err());
@@ -2553,6 +2801,7 @@ mod tests {
                 read: Vec::new(),
                 write: Vec::new(),
                 secret: Vec::new(),
+                mcp: Vec::new(),
             })
             .unwrap(),
             ExitCode::SUCCESS

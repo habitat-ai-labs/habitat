@@ -44,6 +44,12 @@ pub enum Permission {
         /// Name in the registry.
         name: String,
     },
+    /// Use the tools of an MCP server from this machine's `mcp.json`. The
+    /// server runs on this machine, as the owner.
+    Mcp {
+        /// Name in `mcp.json`.
+        name: String,
+    },
 }
 
 impl fmt::Display for Permission {
@@ -54,6 +60,7 @@ impl fmt::Display for Permission {
             Permission::Read { path } => write!(f, "read:{}", path.display()),
             Permission::Write { path } => write!(f, "write:{}", path.display()),
             Permission::Secret { name } => write!(f, "secret:{name}"),
+            Permission::Mcp { name } => write!(f, "mcp:{name}"),
         }
     }
 }

@@ -25,6 +25,7 @@ pub mod agent;
 pub mod browser;
 pub mod host_tools;
 pub mod lifecycle;
+pub mod mcp;
 pub mod memory;
 pub mod tools;
 
