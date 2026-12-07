@@ -15,7 +15,7 @@
   grants.json                permissions on this machine
   secrets.json               secret names, sources and domains (never values)
   daemon.log                 what habitat daemon did
-  images/x86_64/             the VM's Linux image
+  images/x86_64/             the VM's Linux image (images/aarch64/ on ARM)
 ```
 
 The format of `agent.json` and the log is a public, versioned

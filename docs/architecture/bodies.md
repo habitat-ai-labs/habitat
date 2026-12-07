@@ -95,7 +95,8 @@ Not yet:
 `habitat run NAME --body vm` (or `body: vm` in the definition) runs the agent
 in its own VM, started with QEMU:
 
-- **Image:** in `images/x86_64` in the Habitat home, three files:
+- **Image:** for the computer's processor, x86-64 or ARM64, in
+  `images/x86_64` or `images/aarch64` in the Habitat home, three files:
   `vmlinuz` (Ubuntu's kernel); `rootfs.img`, the system as a read-only
   squashfs disk (a minimal Ubuntu with Python, curl, git, busybox, the
   Lightpanda browser ([Browser](browser.md)) and
@@ -105,36 +106,40 @@ in its own VM, started with QEMU:
   read from the disk as needed, so a VM boots in 128 MiB; every VM shares
   the same read-only file. The `VM image` workflow builds it with
   [`images/build.sh`](https://github.com/habitat-ai-labs/habitat/blob/main/images/build.sh), boots it once as a test and
-  publishes it as release assets under an `image-v*` tag. Habitat downloads
+  publishes it as release assets under an `image-v*` tag, one set per
+  architecture (`x86_64-rootfs.img`, `aarch64-rootfs.img`...). Habitat downloads
   that release on the first VM run and checks every file against
   `SHA256SUMS`; nothing is used unless all files match. A `VERSION` file
   records the release; an image without one was built by hand and is never
   replaced.
 - **The guest comes with Habitat:** when `habitat-guest` built from the
   same sources can be found (`HABITAT_GUEST`, next to the `habitat`
-  program, or a `x86_64-unknown-linux-musl` build in a source checkout's
+  program, or a `<arch>-unknown-linux-musl` build in a source checkout's
   `target`), it is appended to the boot initramfs as a second archive and
   replaces the image's own, so the two sides always match and a change to
   the guest needs no new image. `habitat bodies` shows which one is used.
   At boot, the host checks the guest's protocol version (`ping`) and refuses
   one that speaks another.
 - **Memory:** 384 MiB by default, 1024 MiB with Lightpanda, set with
-  `memory:` or `--memory` (256 to 65536). Images before 0.3.0 hold the
-  whole system in memory and get at least 768 MiB.
+  `memory:` or `--memory` (256 to 65536).
 - **No network card** (`-nic none`). With allowed domains or secrets, a
-  third serial port carries a tunnel to the broker, the VM's only way out
-  ([Broker](broker.md)).
+  virtio-serial port (`habitat.net`) carries a tunnel to the broker, the
+  VM's only way out ([Broker](broker.md)).
 - **Only the workspace:** before each command the host workspace is copied
   into the VM, after it the VM's workspace is copied back, deletions
   included. File tools on the host and commands in the VM see the same files.
-- **Protocol:** `habitat-guest` reads one JSON request per line on the second
-  serial port and answers with one line (`ping`, `exec`, `put`, `get`,
-  `shutdown`); bytes travel as base64 and the workspace as tar
-  ([`protocol.rs`](https://github.com/habitat-ai-labs/habitat/blob/main/crates/bodies/src/protocol.rs)). The first serial
-  port is the kernel console, written to `vm-console.log` in the agent's
-  folder, next to `vm-qemu.log`.
-- **Accelerator:** WHPX on Windows, KVM on Linux, HVF on macOS; on Linux
-  without KVM, software emulation (slow, but it works).
+- **Protocol:** `habitat-guest` reads one JSON request per line on a
+  virtio-serial port (`habitat.control`) and answers with one line (`ping`,
+  `exec`, `put`, `get`, `network`, `browser`, `shutdown`); bytes travel as
+  base64 and the workspace as tar
+  ([`protocol.rs`](https://github.com/habitat-ai-labs/habitat/blob/main/crates/bodies/src/protocol.rs)).
+  virtio-serial works the same on both architectures (ARM's `virt` machine
+  has a single serial port). The serial port is the kernel console, written
+  to `vm-console.log` in the agent's folder, next to `vm-qemu.log`.
+- **Accelerator:** WHPX on Windows, KVM on Linux (a Raspberry Pi 4 or 5
+  with a 64-bit system has it), HVF on macOS (Intel and Apple silicon); on
+  Linux without KVM, software emulation (slow, but it works). x86-64 VMs
+  use QEMU's default PC machine; ARM64 VMs its `virt` machine.
 - **`shell` needs no grant** in a VM: it is isolated. It runs `sh -c` with
   Ubuntu tools.
 - The VM is thrown away when the run ends; only the history and the

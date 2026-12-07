@@ -49,3 +49,4 @@ What gets easier, what gets harder, and when we would revisit this.
 | [0011](0011-broker.md) | Network and secrets through a broker: serial tunnel, allowed domains, placeholders | Proposed |
 | [0012](0012-browser.md) | Pluggable browsers over CDP: Lightpanda in the VM or any CDP endpoint | Proposed |
 | [0013](0013-vm-image.md) | The VM's system on a read-only disk; the guest comes with Habitat | Proposed |
+| [0014](0014-arm-vms.md) | VMs on ARM64; host and guest talk over virtio-serial | Proposed |

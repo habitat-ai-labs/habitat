@@ -42,9 +42,8 @@
     The package holds the `habitat` program for your platform and its guest;
     `habitat setup` installs QEMU and downloads the VM image.
 
-VMs need an x86-64 processor for now. On ARM computers (Apple silicon Macs,
-Raspberry Pi) Habitat runs and agents run on the computer itself
-(`--body host`); VMs on ARM come in a later release.
+VMs run on x86-64 and on ARM64: Apple silicon Macs, and a Raspberry Pi 4 or
+5 with a 64-bit system (8 GB holds several agents at 384 MiB each).
 
 Run the same command again to update. Every download is checked against the
 release's `SHA256SUMS`. To pin a version, set `HABITAT_VERSION=v0.2.0` first.
@@ -61,7 +60,7 @@ You need [Rust](https://rustup.rs) and Git:
 git clone https://github.com/habitat-ai-labs/habitat
 cd habitat
 cargo install --path crates/cli
-rustup target add x86_64-unknown-linux-musl
+rustup target add x86_64-unknown-linux-musl      # aarch64-unknown-linux-musl on ARM
 cargo build --release -p habitat-guest --target x86_64-unknown-linux-musl
 ```
 
@@ -112,7 +111,8 @@ habitat bodies
 ```
 
 To build the VM image yourself, on Linux or WSL:
-`sudo images/build.sh ~/.habitat/images/x86_64`.
+`sudo images/build.sh ~/.habitat/images/x86_64` (`images/aarch64` on ARM;
+it builds for the machine it runs on).
 
 You can skip the VM and run agents on your computer with `--body host`; see
 [Bodies](../guides/bodies.md).

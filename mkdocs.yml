@@ -94,6 +94,7 @@ nav:
       - "0011 Broker": decisions/0011-broker.md
       - "0012 Browser": decisions/0012-browser.md
       - "0013 VM image": decisions/0013-vm-image.md
+      - "0014 ARM VMs": decisions/0014-arm-vms.md
 
 validation:
   nav:

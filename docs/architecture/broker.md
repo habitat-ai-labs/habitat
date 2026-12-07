@@ -14,7 +14,7 @@ flowchart LR
     subgraph VM[Agent VM, no network card]
         P[program: curl, wget, pip...] -->|HTTP_PROXY| G[habitat-guest<br/>127.0.0.1:3128]
     end
-    G -->|streams over serial port 3| M[netmux on the host]
+    G -->|streams over the habitat.net port| M[netmux on the host]
     M --> B[Broker proxy<br/>127.0.0.1:random]
     B -->|allowed domains only| I[(Internet)]
     B -.-> L[egress.jsonl]
@@ -23,7 +23,8 @@ flowchart LR
 1. The VM has **no network card**. Inside it, `habitat-guest` listens on
    `127.0.0.1:3128`, and `HTTP_PROXY`, `HTTPS_PROXY` (and their lowercase
    forms) point every command there.
-2. Each connection becomes a numbered stream on the VM's third serial port.
+2. Each connection becomes a numbered stream on the VM's `habitat.net`
+   virtio-serial port.
    On the host, each stream is connected to the broker. Nothing else inside
    the VM can reach the network: there is no route to take.
 3. The broker answers like any HTTP proxy:
