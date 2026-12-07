@@ -6,6 +6,7 @@
 //! Bodies (microVMs) are not built yet: tools run in this process.
 
 mod demo;
+mod remote;
 mod setup;
 
 use habitat_broker::EgressPolicy;
@@ -205,14 +206,20 @@ enum Command {
         #[arg(long)]
         reason: Option<String>,
     },
-    /// Move an agent out to a bundle file. It stops living here; `habitat import`
-    /// brings it to life on another machine, where it resumes from its last step.
+    /// Move an agent to another machine. It stops living here and resumes there
+    /// from its last step: over SSH in one command (`--to ssh://user@host`), or
+    /// through a bundle file that `habitat import` brings in on the other side.
     Move {
         /// Name of the agent.
         name: String,
-        /// Bundle file to write, for example `agent.habitat`.
-        #[arg(long, value_name = "FILE")]
-        to: PathBuf,
+        /// Where to: `ssh://[user@]host[:port]` (encrypted to that machine's
+        /// key and imported there), or a bundle file to write, such as
+        /// `agent.habitat`.
+        #[arg(long, value_name = "ssh://HOST|FILE")]
+        to: String,
+        /// Over SSH: install Habitat on the other machine first if it is missing.
+        #[arg(long)]
+        install: bool,
         /// Encrypt to this public key (`age1pq1...`, from `habitat key` on the
         /// receiving machine) or to the keys in this file. Repeat for several.
         /// Without it, the bundle is locked with a passphrase.
@@ -224,7 +231,7 @@ enum Command {
     },
     /// Bring an agent in from a bundle file made by `habitat move`.
     Import {
-        /// The bundle file.
+        /// The bundle file, or `-` to read it from standard input.
         file: PathBuf,
         /// Identity file to open bundles encrypted to a key. Defaults to this
         /// machine's key (see `habitat key`).
@@ -788,9 +795,20 @@ fn execute(command: Command, root: &std::path::Path) -> Result<ExitCode, Box<dyn
         Command::Move {
             name,
             to,
+            install,
             recipients,
             no_encrypt,
         } => {
+            if let Some(target) = remote::SshTarget::parse(&to) {
+                if no_encrypt || !recipients.is_empty() {
+                    return Err("over SSH the agent is always sealed to the keys of both machines; drop --recipient and --no-encrypt".into());
+                }
+                return move_over_ssh(root, &name, &target?, install);
+            }
+            if install {
+                return Err("--install is for moves over SSH (--to ssh://host)".into());
+            }
+            let to = PathBuf::from(to);
             let mut history = History::open(root, &name)?;
             history.manifest()?;
             let (seal, how) = if no_encrypt {
@@ -980,47 +998,179 @@ fn execute(command: Command, root: &std::path::Path) -> Result<ExitCode, Box<dyn
             println!("{}", keys::public_key(&identity));
         }
         Command::Import { file, identity } => {
-            let unlock = match bundle::sealing(&file)? {
-                bundle::Sealing::Plain => {
-                    eprintln!("note: this bundle is not encrypted.");
-                    bundle::Unlock::default()
-                }
-                bundle::Sealing::Passphrase => bundle::Unlock {
-                    passphrase: Some(read_passphrase(false)?),
-                    ..bundle::Unlock::default()
-                },
-                bundle::Sealing::Recipients => {
-                    let path = identity.unwrap_or_else(|| identity_path(root));
-                    let key = keys::load(&path)?.ok_or_else(|| {
-                        format!(
-                            "this bundle is encrypted to a public key, and there is no key at {}. Pass --identity, or run `habitat key` here and have the sender encrypt to it",
-                            path.display()
-                        )
-                    })?;
-                    bundle::Unlock {
-                        identities: vec![key],
-                        ..bundle::Unlock::default()
-                    }
-                }
+            // A bundle sent over SSH arrives on standard input.
+            let piped = file.as_os_str() == "-";
+            let file = if piped {
+                let path = root
+                    .parent()
+                    .unwrap_or(root)
+                    .join("inbox")
+                    .join("ssh.habitat");
+                std::fs::create_dir_all(path.parent().ok_or("no inbox folder")?)?;
+                let mut out = std::fs::File::create(&path)?;
+                std::io::copy(&mut std::io::stdin().lock(), &mut out)?;
+                path
+            } else {
+                file
             };
-            let history = bundle::move_in(root, &file, &body_label(), &unlock)?;
-            let manifest = history.manifest()?;
-            println!(
-                "`{}` ({}) arrived, {:?}. History: {}",
-                manifest.name,
-                manifest.agent_id,
-                manifest.state,
-                history.dir().display()
-            );
-            if manifest.state != LifecycleState::Retired {
-                println!(
-                    "`habitat run {}` continues it from its last step.",
-                    manifest.name
-                );
+            let imported = import_bundle(root, &file, identity);
+            // Done with it: a piped bundle, or one a failed move left in the outbox.
+            let outbox = root.parent().unwrap_or(root).join("outbox");
+            let leftover =
+                file.parent().and_then(|d| d.canonicalize().ok()) == outbox.canonicalize().ok();
+            if piped || (imported.is_ok() && leftover) {
+                let _ = std::fs::remove_file(&file);
             }
+            imported?;
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// `habitat move NAME --to ssh://HOST`: makes sure Habitat runs there, seals
+/// the agent to that machine's key and this one's, sends it over SSH and
+/// imports it there. If sending fails, the bundle stays in `outbox/`, and
+/// `habitat import` brings the agent back here (it is sealed to this machine
+/// too) or anywhere it is copied to.
+fn move_over_ssh(
+    root: &std::path::Path,
+    name: &str,
+    target: &remote::SshTarget,
+    install: bool,
+) -> Result<ExitCode, Box<dyn Error>> {
+    let mut history = History::open(root, name)?;
+    history.manifest()?;
+    let place = target.label();
+
+    eprintln!("Checking Habitat on {place}...");
+    let version = match target.version()? {
+        Some(version) => version,
+        None if install => {
+            eprintln!("Installing Habitat on {place}...");
+            let status = target.shell(remote::INSTALL).status()?;
+            if !status.success() {
+                return Err(format!("installing Habitat on {place} failed").into());
+            }
+            target
+                .version()?
+                .ok_or_else(|| format!("Habitat is still not found on {place} after installing"))?
+        }
+        None => {
+            return Err(format!(
+                "Habitat is not installed on {place}. Install it there and try again, or add --install:\n  ssh {}{} '{}'",
+                target.port.map(|p| format!("-p {p} ")).unwrap_or_default(),
+                target.dest,
+                remote::INSTALL
+            )
+            .into());
+        }
+    };
+    let here = env!("CARGO_PKG_VERSION");
+    if version != here {
+        eprintln!("note: {place} has Habitat {version} and this machine {here}.");
+    }
+
+    // Sealed to both machines: there it is opened with that machine's key,
+    // and if sending fails it can still be imported back here.
+    let theirs = target.public_key()?;
+    let (ours, _) = keys::load_or_create(&identity_path(root))?;
+    let mut recipients = parse_recipients(&[theirs])?;
+    recipients.push(keys::parse_recipient(&keys::public_key(&ours))?);
+
+    let outbox = root.parent().unwrap_or(root).join("outbox");
+    std::fs::create_dir_all(&outbox)?;
+    let file = outbox.join(format!("{name}.habitat"));
+    if file.exists() {
+        return Err(format!(
+            "{} is left from an earlier move. Import it (`habitat import {}`) or delete it first",
+            file.display(),
+            file.display()
+        )
+        .into());
+    }
+    let dropped = Grants::open(&grants_path(root))?.revoke(
+        &mut history,
+        None,
+        "moved away: permissions stay with the machine",
+    )?;
+    bundle::move_out(
+        &mut history,
+        &file,
+        &body_label(),
+        &bundle::Seal::Recipients(recipients),
+    )?;
+
+    eprintln!("Sending `{name}` to {place}...");
+    let sent = target
+        .habitat(&["import", "-"])
+        .stdin(std::fs::File::open(&file)?)
+        .status();
+    match sent {
+        Ok(status) if status.success() => {
+            let _ = std::fs::remove_file(&file);
+            if !dropped.is_empty() {
+                println!(
+                    "Its {} permission(s) on this machine were dropped; grant them again there.",
+                    dropped.len()
+                );
+            }
+            println!("`{name}` now lives on {place} and no longer runs here.");
+            Ok(ExitCode::SUCCESS)
+        }
+        _ => Err(format!(
+            "sending `{name}` to {place} failed. It is not running anywhere; it waits in {}.\nBring it back here with `habitat import {}`, or copy that file there and run `habitat import` on that machine",
+            file.display(),
+            file.display()
+        )
+        .into()),
+    }
+}
+
+/// Imports the bundle in `file`, opened with `identity` or this machine's key.
+fn import_bundle(
+    root: &std::path::Path,
+    file: &std::path::Path,
+    identity: Option<PathBuf>,
+) -> Result<(), Box<dyn Error>> {
+    let unlock = match bundle::sealing(file)? {
+        bundle::Sealing::Plain => {
+            eprintln!("note: this bundle is not encrypted.");
+            bundle::Unlock::default()
+        }
+        bundle::Sealing::Passphrase => bundle::Unlock {
+            passphrase: Some(read_passphrase(false)?),
+            ..bundle::Unlock::default()
+        },
+        bundle::Sealing::Recipients => {
+            let path = identity.unwrap_or_else(|| identity_path(root));
+            let key = keys::load(&path)?.ok_or_else(|| {
+                format!(
+                    "this bundle is encrypted to a public key, and there is no key at {}. Pass --identity, or run `habitat key` here and have the sender encrypt to it",
+                    path.display()
+                )
+            })?;
+            bundle::Unlock {
+                identities: vec![key],
+                ..bundle::Unlock::default()
+            }
+        }
+    };
+    let history = bundle::move_in(root, file, &body_label(), &unlock)?;
+    let manifest = history.manifest()?;
+    println!(
+        "`{}` ({}) arrived, {:?}. History: {}",
+        manifest.name,
+        manifest.agent_id,
+        manifest.state,
+        history.dir().display()
+    );
+    if manifest.state != LifecycleState::Retired {
+        println!(
+            "`habitat run {}` continues it from its last step.",
+            manifest.name
+        );
+    }
+    Ok(())
 }
 
 /// Limits for one run of the agent loop.
@@ -2414,7 +2564,8 @@ mod tests {
         assert_eq!(
             run(Command::Move {
                 name: "pa".into(),
-                to: home.path().join("pa.habitat"),
+                to: home.path().join("pa.habitat").display().to_string(),
+                install: false,
                 recipients: Vec::new(),
                 no_encrypt: true,
             })
@@ -2527,7 +2678,8 @@ mod tests {
             execute(
                 Command::Move {
                     name: "life".into(),
-                    to: root.path().join("x.habitat"),
+                    to: root.path().join("x.habitat").display().to_string(),
+                    install: false,
                     recipients: vec!["age1pq1nope".into()],
                     no_encrypt: false,
                 },
@@ -2539,7 +2691,8 @@ mod tests {
         let bundle = root.path().join("life.habitat");
         ok(Command::Move {
             name: "life".into(),
-            to: bundle.clone(),
+            to: bundle.clone().display().to_string(),
+            install: false,
             recipients: vec![pub_file.display().to_string()],
             no_encrypt: false,
         });
