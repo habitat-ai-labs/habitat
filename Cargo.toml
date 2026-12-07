@@ -20,7 +20,7 @@ default-members = [
 ]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.89"
 license = "Apache-2.0"
@@ -28,11 +28,11 @@ repository = "https://github.com/habitat-ai-labs/habitat"
 authors = ["Habitat AI contributors"]
 
 [workspace.dependencies]
-habitat-core = { path = "crates/core", version = "0.3.0" }
-habitat-runtime = { path = "crates/runtime", version = "0.3.0" }
-habitat-minds = { path = "crates/minds", version = "0.3.0" }
-habitat-broker = { path = "crates/broker", version = "0.3.0" }
-habitat-bodies = { path = "crates/bodies", version = "0.3.0", default-features = false }
+habitat-core = { path = "crates/core", version = "0.4.0" }
+habitat-runtime = { path = "crates/runtime", version = "0.4.0" }
+habitat-minds = { path = "crates/minds", version = "0.4.0" }
+habitat-broker = { path = "crates/broker", version = "0.4.0" }
+habitat-bodies = { path = "crates/bodies", version = "0.4.0", default-features = false }
 base64 = "0.23"
 tungstenite = { version = "0.27", default-features = false, features = ["handshake", "rustls-tls-webpki-roots"] }
 clap = { version = "4", features = ["derive"] }
