@@ -74,8 +74,7 @@ Its whole life:
 ```bash
 habitat sleep hn-digest --until 1d         # or the agent sleeps itself
 habitat mutate hn-digest --goal "..." --done "..."   # a new goal; memory stays
-habitat move hn-digest --to hn.habitat     # encrypted; then on another machine:
-habitat import hn.habitat                  # resumes there, memory intact
+habitat move hn-digest --to ssh://my-server  # encrypted, over SSH; resumes there, memory intact
 habitat retire hn-digest                   # leaves legacy.md
 ```
 

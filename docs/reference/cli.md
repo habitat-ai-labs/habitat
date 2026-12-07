@@ -197,15 +197,16 @@ Options:
 ### `habitat move`
 
 ```text
-Move an agent out to a bundle file. It stops living here; `habitat import` brings it to life on another machine, where it resumes from its last step
+Move an agent to another machine. It stops living here and resumes there from its last step: over SSH in one command (`--to ssh://user@host`), or through a bundle file that `habitat import` brings in on the other side
 
-Usage: habitat move [OPTIONS] --to <FILE> <NAME>
+Usage: habitat move [OPTIONS] --to <ssh://HOST|FILE> <NAME>
 
 Arguments:
   <NAME>  Name of the agent
 
 Options:
-      --to <FILE>             Bundle file to write, for example `agent.habitat`
+      --to <ssh://HOST|FILE>  Where to: `ssh://[user@]host[:port]` (encrypted to that machine's key and imported there), or a bundle file to write, such as `agent.habitat`
+      --install               Over SSH: install Habitat on the other machine first if it is missing
       --recipient <KEY|FILE>  Encrypt to this public key (`age1pq1...`, from `habitat key` on the receiving machine) or to the keys in this file. Repeat for several. Without it, the bundle is locked with a passphrase
       --no-encrypt            Write the bundle without encryption. Anyone with the file can read the agent
 ```
@@ -218,7 +219,7 @@ Bring an agent in from a bundle file made by `habitat move`
 Usage: habitat import [OPTIONS] <FILE>
 
 Arguments:
-  <FILE>  The bundle file
+  <FILE>  The bundle file, or `-` to read it from standard input
 
 Options:
       --identity <FILE>  Identity file to open bundles encrypted to a key. Defaults to this machine's key (see `habitat key`)

@@ -13,7 +13,7 @@ place to live, a history that lasts and limits you control.
 ```bash
 habitat create --from hn-digest.md       # an agent with a goal and a budget
 habitat run hn-digest                    # in its own VM; Ctrl+C and run again: it resumes
-habitat move hn-digest --to hn.habitat   # encrypted; import it on another machine
+habitat move hn-digest --to ssh://my-server   # encrypted; it continues on your server
 ```
 
 <div class="grid cards" markdown>

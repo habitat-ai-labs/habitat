@@ -30,7 +30,8 @@ stateDiagram-v2
 | `habitat mutate NAME --from FILE` or `--goal ... --done ...` `[--add-budget USD] [--ttl-days N]` | New goal; memory and files stay | `mutated`, `state` (and `instructions`, `mind` with `--from`) |
 | `habitat retire NAME [--reason ...]` | Retires it before its goal is met | `legacy`, `state` |
 | `habitat move NAME --to FILE [--recipient KEY\|FILE]... [--no-encrypt]` | Moves it out to an encrypted bundle | `moved`, `state` |
-| `habitat import FILE [--identity FILE]` | Moves it in on this machine | `moved`, `state` |
+| `habitat move NAME --to ssh://HOST [--install]` | Moves it to another machine over SSH: sealed to both machines' keys and imported there | `moved`, `state` |
+| `habitat import FILE\|- [--identity FILE]` | Moves it in on this machine; `-` reads the bundle from standard input | `moved`, `state` |
 | `habitat daemon [--once] [--interval S]` | Wakes due sleepers and runs them; retires agents whose lifetime ended | `state`, `legacy` |
 | `habitat key` | Prints this machine's public key, creating it the first time | nothing |
 | `habitat grant NAME --shell --browser --read DIR --write DIR` / `habitat revoke NAME` | Permissions on this machine beyond the workspace ([bodies.md](bodies.md)) | `granted`, `revoked` |
@@ -109,6 +110,26 @@ rejected. An agent can come back to a machine it left: the old `moving` copy
 with the same id is replaced, but only after the bundle unpacked cleanly, so
 a wrong passphrase or a damaged file never loses the copy that stayed.
 Any other agent with the same name blocks the import.
+
+### Over SSH
+
+`habitat move NAME --to ssh://[user@]host[:port]` does the same in one step,
+through the system's `ssh` (OpenSSH; the user's keys, config and known
+hosts apply):
+
+1. `habitat --version` on the other machine (with `~/.local/bin` in `PATH`);
+   if it is missing, `--install` runs the install script there.
+2. `habitat key` there, which prints its public key (creating it the first
+   time).
+3. The bundle is written to `outbox/NAME.habitat`, sealed to that key and to
+   this machine's, and the move is recorded here.
+4. `habitat import -` there reads it from standard input.
+
+On success the file is deleted. If sending or importing fails, the agent is
+not running anywhere and the file stays in the outbox: being sealed to this
+machine too, `habitat import` brings it back here (the `moving` copy with the
+same id is replaced, as above), or it can be copied over and imported there.
+Importing a bundle from the outbox deletes it.
 
 ### Encryption
 
