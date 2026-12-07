@@ -79,22 +79,6 @@ nav:
       - Bodies: architecture/bodies.md
       - Broker: architecture/broker.md
       - Browser: architecture/browser.md
-  - Decisions:
-      - How we decide: decisions/README.md
-      - "0001 Rust": decisions/0001-rust.md
-      - "0002 JSON Lines log": decisions/0002-jsonl-log.md
-      - "0003 Resume semantics": decisions/0003-resume-semantics.md
-      - "0004 Minds": decisions/0004-minds.md
-      - "0005 Agent loop": decisions/0005-agent-loop.md
-      - "0006 Memory": decisions/0006-memory.md
-      - "0007 Agent definition": decisions/0007-agent-definition.md
-      - "0008 Lifecycle": decisions/0008-lifecycle.md
-      - "0009 Bundle encryption": decisions/0009-bundle-encryption.md
-      - "0010 Bodies": decisions/0010-bodies.md
-      - "0011 Broker": decisions/0011-broker.md
-      - "0012 Browser": decisions/0012-browser.md
-      - "0013 VM image": decisions/0013-vm-image.md
-      - "0014 ARM VMs": decisions/0014-arm-vms.md
 
 validation:
   nav:
