@@ -1,6 +1,6 @@
 # Contributing to Habitat AI
 
-Thanks for your interest. Habitat is pre-alpha, so the most valuable
+Thanks for your interest. Habitat is a developer preview, so the most valuable
 contributions right now are **feedback on the design** and **real use cases**.
 
 ## Ways to help

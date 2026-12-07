@@ -1,6 +1,6 @@
 # Security Policy
 
-Habitat runs agents in isolated microVMs and handles their credentials, so we
+Habitat runs agents in isolated VMs and handles their credentials, so we
 take security reports seriously.
 
 ## Reporting a vulnerability
@@ -19,7 +19,7 @@ disclosure timeline with you.
 
 ## Supported versions
 
-Habitat is pre-alpha. Only the latest commit on `main` receives security fixes.
+Habitat is a developer preview. Only the latest release receives security fixes.
 
 ## Areas of special interest
 
