@@ -545,7 +545,28 @@ enum SecretAction {
     },
 }
 
+/// Stack for the command line. Windows gives the main thread 1 MiB, Linux
+/// and macOS 8 MiB; parsing this many commands can need more than 1 MiB in
+/// a debug build, so every system gets the same 8 MiB thread.
+const STACK_BYTES: usize = 8 * 1024 * 1024;
+
 fn main() -> ExitCode {
+    let cli = std::thread::Builder::new()
+        .name("habitat".into())
+        .stack_size(STACK_BYTES)
+        .spawn(run_cli);
+    match cli {
+        Ok(handle) => handle
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+        Err(e) => {
+            eprintln!("error: cannot start: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_cli() -> ExitCode {
     let cli = Cli::parse();
     let root = match cli
         .home
