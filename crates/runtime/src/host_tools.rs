@@ -217,17 +217,14 @@ impl Tool for BrowserOpen {
     fn call(&self, _: &StepContext, input: &Value) -> Result<Value, String> {
         self.access.require(&Permission::Browser)?;
         let url = input["url"].as_str().ok_or("`url` is required")?.trim();
-        if !(url.starts_with("https://") || url.starts_with("http://")) {
-            return Err("only http and https pages can be opened".into());
+        let host = crate::tools::check_url(url)?;
+        if url.contains('"') {
+            return Err("the url has quotes; encode them as %22".into());
         }
-        if url.chars().any(|c| c.is_whitespace() || c == '"') {
-            return Err("the url has spaces or quotes; encode them".into());
-        }
-        if let Some(policy) = &self.egress {
-            let host = crate::tools::host_of(url).ok_or("the url has no host")?;
-            if !policy.permits(&host) {
-                return Err(format!("not allowed by the domain list: {host}"));
-            }
+        if let Some(policy) = &self.egress
+            && !policy.permits(&host)
+        {
+            return Err(format!("not allowed by the domain list: {host}"));
         }
         open_in_browser(url).map_err(|e| format!("cannot open the browser: {e}"))?;
         Ok(json!({"opened": url}))

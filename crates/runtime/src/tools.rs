@@ -134,8 +134,8 @@ impl Tool for WebFetch {
     }
 
     fn call(&self, _: &StepContext, input: &Value) -> Result<Value, String> {
-        let url = input["url"].as_str().ok_or("`url` is required")?;
-        let host = host_of(url).ok_or("only http:// and https:// URLs are allowed")?;
+        let url = input["url"].as_str().ok_or("`url` is required")?.trim();
+        let host = check_url(url)?;
         if let Some(policy) = &self.egress
             && !policy.permits(&host)
         {
@@ -153,7 +153,7 @@ impl Tool for WebFetch {
                 "HabitatAI/0.0 (+https://github.com/habitat-ai-labs/habitat)",
             )
             .call()
-            .map_err(|e| format!("cannot fetch {url}: {e}"))?;
+            .map_err(|e| fetch_error(url, &host, &e.to_string()))?;
         let status = response.status().as_u16();
         let content_type = response
             .headers()
@@ -329,13 +329,82 @@ fn inside(root: &Path, rel: &str) -> Result<PathBuf, String> {
     Ok(root.join(rel_path))
 }
 
+/// The host of `url`, or why it is not a URL `web.fetch` can use, said so a
+/// model can fix it.
+pub(crate) fn check_url(url: &str) -> Result<String, String> {
+    if url.is_empty() {
+        return Err("`url` is empty".into());
+    }
+    if !url.contains("://") {
+        let looks_like_host = url
+            .split(['/', '?', '#'])
+            .next()
+            .is_some_and(|h| h.contains('.') && !h.contains(' '));
+        return Err(if looks_like_host {
+            format!("`{url}` has no scheme: write `https://{url}`")
+        } else {
+            format!("`{url}` is not a URL: write it like `https://example.com/page`")
+        });
+    }
+    let Some(host) = host_of(url) else {
+        let scheme = url.split("://").next().unwrap_or("");
+        return Err(
+            if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
+                format!("`{url}` has no host: write it like `https://example.com/page`")
+            } else {
+                format!("`{scheme}://` URLs are not fetched; only http:// and https:// are")
+            },
+        );
+    };
+    if let Some(bad) = url.chars().find(|c| c.is_whitespace() || c.is_control()) {
+        let what = if bad == ' ' {
+            "a space".to_owned()
+        } else {
+            format!("{bad:?}")
+        };
+        return Err(format!(
+            "`{url}` has {what} in it; encode spaces as %20 and remove line breaks"
+        ));
+    }
+    let valid_host = host.starts_with('[')
+        || host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || !c.is_ascii());
+    if !valid_host || host.starts_with('.') || host.ends_with("..") {
+        return Err(format!("`{host}` in `{url}` is not a valid host name"));
+    }
+    Ok(host)
+}
+
+/// A failed request in words a model can act on, with the original reason.
+fn fetch_error(url: &str, host: &str, reason: &str) -> String {
+    let lower = reason.to_ascii_lowercase();
+    let hint = if lower.contains("dns") || lower.contains("resolve") || lower.contains("lookup") {
+        format!("{host} was not found: check the spelling, or the site may not exist")
+    } else if lower.contains("timeout") || lower.contains("timed out") {
+        format!("{host} did not answer within 30 seconds; try again later")
+    } else if lower.contains("refused") {
+        format!("{host} refused the connection")
+    } else if lower.contains("certificate") || lower.contains("tls") {
+        format!("{host} has a TLS (https) problem")
+    } else {
+        format!("cannot fetch {url}")
+    };
+    format!("{hint} ({reason})")
+}
+
 pub(crate) fn host_of(url: &str) -> Option<String> {
     let rest = url
         .strip_prefix("https://")
         .or_else(|| url.strip_prefix("http://"))?;
     let authority = rest.split(['/', '?', '#']).next()?;
-    let host = authority.rsplit('@').next()?.split(':').next()?;
-    (!host.is_empty()).then(|| host.to_ascii_lowercase())
+    let hostport = authority.rsplit('@').next()?;
+    let host = match hostport.strip_prefix('[') {
+        // An IPv6 address: `[::1]:8080`.
+        Some(v6) => format!("[{}]", v6.split(']').next()?),
+        None => hostport.split(':').next()?.to_owned(),
+    };
+    (!host.is_empty() && host != "[]").then(|| host.to_ascii_lowercase())
 }
 
 pub(crate) fn cut(text: &str, max: usize) -> (String, bool) {
@@ -563,6 +632,34 @@ mod tests {
         assert_eq!(
             host_of("https://user@Api.Example.com:8443/p?q").as_deref(),
             Some("api.example.com")
+        );
+    }
+
+    #[test]
+    fn bad_urls_are_explained() {
+        let err = |url: &str| check_url(url).unwrap_err();
+        assert!(
+            err("api.open-meteo.com/v1/forecast").contains("write `https://api.open-meteo.com")
+        );
+        assert!(err("weather in Madrid").contains("is not a URL"));
+        assert!(err("https://").contains("has no host"));
+        assert!(err("ftp://example.com/a").contains("only http:// and https://"));
+        assert!(err("https://example.com/a b").contains("a space"));
+        assert!(err("https://exa mple.com/").contains("a space"));
+        assert!(err("https://exa_mple!.com/").contains("not a valid host name"));
+        assert!(err("").contains("empty"));
+        assert_eq!(
+            check_url("https://api.open-meteo.com/v1/forecast?latitude=1&daily=a,b").unwrap(),
+            "api.open-meteo.com"
+        );
+        assert_eq!(check_url("http://[::1]:8080/").unwrap(), "[::1]");
+        assert!(
+            fetch_error(
+                "https://nope.invalid/",
+                "nope.invalid",
+                "io: failed to lookup address"
+            )
+            .starts_with("nope.invalid was not found")
         );
     }
 

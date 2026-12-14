@@ -218,14 +218,11 @@ impl Tool for Navigate {
 
     fn call(&self, _: &StepContext, input: &Value) -> Result<Value, String> {
         let url = input["url"].as_str().ok_or("`url` is required")?.trim();
-        if !(url.starts_with("https://") || url.starts_with("http://")) {
-            return Err("only http and https pages can be opened".into());
-        }
-        if let Some(policy) = &self.0.egress {
-            let host = crate::tools::host_of(url).ok_or("the url has no host")?;
-            if !policy.permits(&host) {
-                return Err(format!("{host} is not in this agent's allowed domains"));
-            }
+        let host = crate::tools::check_url(url)?;
+        if let Some(policy) = &self.0.egress
+            && !policy.permits(&host)
+        {
+            return Err(format!("{host} is not in this agent's allowed domains"));
         }
         self.0.with(|cdp| {
             cdp.navigate(url, LOAD_WAIT)?;
