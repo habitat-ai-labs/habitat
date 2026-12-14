@@ -42,6 +42,39 @@ fn short_name(name: &str) -> String {
     }
 }
 
+/// This computer's memory in MiB, or `None` if it cannot be read: from
+/// `/proc/meminfo` on Linux, `sysctl` on macOS and PowerShell on Windows.
+pub fn total_memory_mib() -> Option<u64> {
+    if let Ok(info) = std::fs::read_to_string("/proc/meminfo") {
+        let kib: u64 = info
+            .lines()
+            .find(|l| l.starts_with("MemTotal:"))?
+            .split_whitespace()
+            .nth(1)?
+            .parse()
+            .ok()?;
+        return Some(kib / 1024);
+    }
+    let output = if cfg!(target_os = "macos") {
+        Command::new("sysctl").args(["-n", "hw.memsize"]).output()
+    } else if cfg!(windows) {
+        Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-Command",
+                "(Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory",
+            ])
+            .output()
+    } else {
+        return None;
+    };
+    let bytes: u64 = String::from_utf8_lossy(&output.ok()?.stdout)
+        .trim()
+        .parse()
+        .ok()?;
+    Some(bytes / 1024 / 1024)
+}
+
 /// Runs the agent on this computer.
 #[derive(Debug, Clone)]
 pub struct HostBody {
@@ -411,6 +444,13 @@ mod tests {
             .unwrap();
         assert!(out.truncated);
         assert_eq!(out.stdout.len(), OUTPUT_LIMIT);
+    }
+
+    #[test]
+    fn this_machine_has_memory() {
+        if cfg!(any(target_os = "linux", target_os = "macos", windows)) {
+            assert!(total_memory_mib().is_some_and(|m| m > 256));
+        }
     }
 
     #[test]

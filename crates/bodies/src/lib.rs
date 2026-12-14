@@ -29,7 +29,7 @@ pub mod protocol;
 pub mod vm;
 
 pub use detect::{Backend, BackendStatus, Facts, detect, facts};
-pub use host::{HostBody, machine_name};
+pub use host::{HostBody, machine_name, total_memory_mib};
 pub use vm::{Accel, VmBody, VmConfig};
 
 use serde::{Deserialize, Serialize};
