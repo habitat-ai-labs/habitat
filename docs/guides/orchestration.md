@@ -208,6 +208,13 @@ habitat retire lead
 `lead-city-2` is running; it stops before its next step (its parent `lead` was retired)
 ```
 
+## Examples
+
+[`examples/orchestration`](https://github.com/habitat-ai-labs/habitat/tree/main/examples/orchestration)
+has both ways, ready to copy: a lead agent whose model spawns one child per
+city and writes a summary, and a Python script that does the same from code,
+with no model deciding the shape.
+
 ## Limits for now
 
 - From the command line, the parent must not be running while you spawn its

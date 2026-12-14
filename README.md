@@ -124,7 +124,7 @@ crates/
   cli/       the `habitat` command (published as `habitat-ai`)
   guest/     the program Habitat runs inside each VM
 images/      builds the VMs' Linux image
-examples/    agent definitions you can run
+examples/    agent definitions you can run, and orchestration recipes
 docs/        documentation and the history format spec (docs/spec)
 packages/    PyPI (and, later, npm) packages
 packaging/   the Homebrew formula generator
