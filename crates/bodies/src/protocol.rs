@@ -174,9 +174,11 @@ pub fn pack(dir: &std::path::Path) -> std::io::Result<Vec<u8>> {
     tar.into_inner()
 }
 
-/// Makes `dir` hold exactly what the archive holds: files are written,
-/// and files and folders missing from it are removed. Entries that are not
-/// plain files or folders, or that leave `dir`, are refused.
+/// Makes `dir` hold exactly what the archive holds: changed and new files
+/// are written with their time (and, on Unix, whether they can be run), files
+/// that did not change are left alone, and files and folders missing from it
+/// are removed. Entries that are not plain files or folders, or that leave
+/// `dir`, are refused.
 pub fn mirror(archive: &[u8], dir: &std::path::Path) -> std::io::Result<()> {
     use std::collections::HashSet;
     use std::path::{Component, PathBuf};
@@ -208,7 +210,8 @@ pub fn mirror(archive: &[u8], dir: &std::path::Path) -> std::io::Result<()> {
                 }
                 let mut bytes = Vec::new();
                 std::io::Read::read_to_end(&mut entry, &mut bytes)?;
-                std::fs::write(&target, bytes)?;
+                let header = entry.header();
+                write_if_changed(&target, &bytes, header.mtime().ok(), header.mode().ok())?;
             }
             _ => continue,
         }
@@ -222,6 +225,45 @@ pub fn mirror(archive: &[u8], dir: &std::path::Path) -> std::io::Result<()> {
         }
     }
     remove_missing(dir, dir, &kept)
+}
+
+/// Writes `bytes` to `path` unless it already holds them, then gives it the
+/// archive's modification time and, on Unix, its execute bits.
+fn write_if_changed(
+    path: &std::path::Path,
+    bytes: &[u8],
+    mtime: Option<u64>,
+    mode: Option<u32>,
+) -> std::io::Result<()> {
+    let same = std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() == bytes.len() as u64)
+        && std::fs::read(path).is_ok_and(|old| old == bytes);
+    if !same {
+        if std::fs::metadata(path).is_ok_and(|m| m.is_dir()) {
+            std::fs::remove_dir_all(path)?;
+        }
+        std::fs::write(path, bytes)?;
+    }
+    // The time is a courtesy: a file open elsewhere or read-only keeps its own.
+    if let Some(secs) = mtime.filter(|s| *s > 0) {
+        let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+        if std::fs::metadata(path)?.modified().ok() != Some(time)
+            && let Ok(file) = std::fs::File::options().write(true).open(path)
+        {
+            let _ = file.set_modified(time);
+        }
+    }
+    #[cfg(unix)]
+    if let Some(mode) = mode {
+        use std::os::unix::fs::PermissionsExt;
+        let current = std::fs::metadata(path)?.permissions().mode();
+        let wanted = (current & !0o111) | (mode & 0o111);
+        if wanted != current {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(wanted))?;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+    Ok(())
 }
 
 fn remove_missing(
@@ -291,5 +333,63 @@ mod tests {
         );
         assert!(!b.path().join("stale.md").exists());
         assert!(!b.path().join("old-dir").exists());
+    }
+
+    #[test]
+    fn unchanged_files_keep_their_time() {
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        std::fs::write(a.path().join("old.md"), "same").unwrap();
+        std::fs::write(a.path().join("new.md"), "v1").unwrap();
+        let then = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        for name in ["old.md", "new.md"] {
+            std::fs::File::options()
+                .write(true)
+                .open(a.path().join(name))
+                .unwrap()
+                .set_modified(then)
+                .unwrap();
+        }
+        mirror(&pack(a.path()).unwrap(), b.path()).unwrap();
+        let time = |p: std::path::PathBuf| std::fs::metadata(p).unwrap().modified().unwrap();
+        assert_eq!(
+            time(b.path().join("old.md")),
+            then,
+            "the archive's time is kept"
+        );
+
+        // Only the file that changed is rewritten.
+        std::fs::write(a.path().join("new.md"), "v2").unwrap();
+        let later = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_800_000_000);
+        std::fs::File::options()
+            .write(true)
+            .open(a.path().join("new.md"))
+            .unwrap()
+            .set_modified(later)
+            .unwrap();
+        mirror(&pack(a.path()).unwrap(), b.path()).unwrap();
+        assert_eq!(time(b.path().join("old.md")), then);
+        assert_eq!(time(b.path().join("new.md")), later);
+        assert_eq!(
+            std::fs::read_to_string(b.path().join("new.md")).unwrap(),
+            "v2"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scripts_stay_runnable() {
+        use std::os::unix::fs::PermissionsExt;
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let script = a.path().join("run.sh");
+        std::fs::write(&script, "echo hi").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        mirror(&pack(a.path()).unwrap(), b.path()).unwrap();
+        let mode = std::fs::metadata(b.path().join("run.sh"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o111, 0o111, "{mode:o}");
     }
 }

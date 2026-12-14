@@ -15,7 +15,8 @@
 //!
 //! Before each command the host workspace is copied in; after it, the guest
 //! workspace is copied back, so file tools on the host and commands in the VM
-//! see the same files. The VM is thrown away on `stop`.
+//! see the same files. Only changed files are written, keeping their time
+//! (see [`protocol::mirror`]). The VM is thrown away on `stop`.
 //!
 //! The accelerator is the platform's hypervisor: WHPX on Windows, KVM on
 //! Linux, HVF on macOS. TCG (software emulation) works anywhere, slowly, and
@@ -935,6 +936,26 @@ mod tests {
         assert!(
             lines.get(2).and_then(|y| y.parse::<u32>().ok()) >= Some(2026),
             "the VM has the host's date: {env}"
+        );
+        // A file the host already had keeps its time, and a script made
+        // runnable in one command still runs in the next.
+        let made_at = std::fs::metadata(workspace.join("from-vm.txt"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        let chmod = body
+            .exec(&body.shell("printf 'echo ran' > run.sh && chmod +x run.sh"))
+            .unwrap();
+        assert!(chmod.success());
+        let ran = body.exec(&body.shell("./run.sh")).unwrap();
+        assert_eq!(String::from_utf8_lossy(&ran.stdout).trim(), "ran");
+        assert_eq!(
+            std::fs::metadata(workspace.join("from-vm.txt"))
+                .unwrap()
+                .modified()
+                .unwrap(),
+            made_at,
+            "unchanged files are not rewritten"
         );
         let net = body.exec(&body.shell("ls /sys/class/net")).unwrap();
         assert_eq!(
