@@ -2810,6 +2810,8 @@ fn print_event(event: AgentEvent<'_>) {
             let error = value.get("error").and_then(|e| e.as_str());
             let detail = if let Some(error) = error {
                 clip(error, 70)
+            } else if call.name.starts_with("agent.") {
+                agent_detail(value)
             } else if let Some(command) = call.input.get("command").and_then(|c| c.as_str()) {
                 // shell: what ran and how it ended.
                 let code = value
@@ -2834,6 +2836,53 @@ fn print_event(event: AgentEvent<'_>) {
             };
             println!("  step {step:<3} {:<16} {how:<9} {detail}", call.name);
         }
+    }
+}
+
+/// One line for an `agent.*` step: who was spawned, waited for or read.
+fn agent_detail(value: &serde_json::Value) -> String {
+    let names = |key: &str| {
+        value[key]
+            .as_array()
+            .map(|list| {
+                list.iter()
+                    .filter_map(|v| v.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default()
+    };
+    if let Some(child) = value["spawned"].as_str() {
+        let budget = value["budget_usd"].as_f64().unwrap_or(0.0);
+        if value["already"].as_bool() == Some(true) {
+            format!("{child} (already spawned)")
+        } else {
+            format!("{child} (${budget:.2})")
+        }
+    } else if value.get("waiting_for").is_some() {
+        format!(
+            "waits for {} of {}",
+            if value["any"].as_bool() == Some(true) {
+                "any"
+            } else {
+                "all"
+            },
+            names("waiting_for")
+        )
+    } else if value.get("already_ended").is_some() {
+        format!("already ended: {}", names("already_ended"))
+    } else if let Some(children) = value["children"].as_array() {
+        let ended = children
+            .iter()
+            .filter(|c| c["ended"].as_bool() == Some(true))
+            .count();
+        let back: f64 = children
+            .iter()
+            .filter_map(|c| c["returned_usd"].as_f64())
+            .fold(0.0, |total, usd| total + usd);
+        format!("{ended} of {} ended; ${back:.2} back", children.len())
+    } else {
+        String::new()
     }
 }
 
@@ -4935,6 +4984,7 @@ mod tests {
 
         let first = tool("agent.spawn").call(&ctx(3), &ask).unwrap();
         assert_eq!(first["spawned"], "lead-child-3");
+        assert_eq!(agent_detail(&first), "lead-child-3 ($0.40)");
         assert!(first[RECORDED].is_array());
         // The parent stopped before recording the step: run again, the same
         // child comes back with its record, and no second child is made.
@@ -4945,6 +4995,7 @@ mod tests {
         record(3, "agent.spawn", &again);
         let third = tool("agent.spawn").call(&ctx(3), &ask).unwrap();
         assert_eq!(third["already"], true);
+        assert_eq!(agent_detail(&third), "lead-child-3 (already spawned)");
         assert!(third.get(RECORDED).is_none());
         let lead_records = || History::open(&root, "lead").unwrap().records().unwrap();
         assert!((set_aside_usd(&lead_records()) - 0.4).abs() < 1e-9);
@@ -4958,6 +5009,7 @@ mod tests {
             .call(&ctx(4), &serde_json::json!({}))
             .unwrap();
         assert_eq!(waiting["waiting_for"], serde_json::json!(["lead-child-3"]));
+        assert_eq!(agent_detail(&waiting), "waits for all of lead-child-3");
         assert!(waiting["until"].is_string());
 
         assert_eq!(
@@ -4976,6 +5028,7 @@ mod tests {
             .call(&ctx(6), &serde_json::json!({}))
             .unwrap();
         assert_eq!(got["children"][0]["returned_usd"], 0.4);
+        assert_eq!(agent_detail(&got), "1 of 1 ended; $0.40 back");
         assert!(got[RECORDED].is_array());
         record(6, "agent.result", &got);
         let again = tool("agent.result")
