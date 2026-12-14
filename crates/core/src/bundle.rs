@@ -262,8 +262,14 @@ struct Entry {
     dir: bool,
 }
 
+/// Files in an agent's folder that belong to the machine it runs on, not to
+/// the agent: the VM's boot archive (built for this processor), its logs and
+/// the run lock. They are made again where it runs next.
+pub const MACHINE_FILES: &[&str] = &["vm-boot.cpio", "vm-console.log", "vm-qemu.log", "run.lock"];
+
 /// What travels from `dir` (plain files and folders, in a stable order) and
 /// what is left out (links and anything else), as paths relative to `dir`.
+/// [`MACHINE_FILES`] stay behind without being listed.
 fn walk(dir: &Path) -> Result<(Vec<Entry>, Vec<String>), CoreError> {
     fn visit(
         root: &Path,
@@ -279,6 +285,13 @@ fn walk(dir: &Path) -> Result<(Vec<Entry>, Vec<String>), CoreError> {
                 .strip_prefix(root)
                 .map_err(|e| CoreError::Io(e.to_string()))?
                 .to_path_buf();
+            if dir == root
+                && MACHINE_FILES
+                    .iter()
+                    .any(|m| child.file_name().to_str() == Some(m))
+            {
+                continue;
+            }
             let kind = fs::symlink_metadata(&path)?.file_type();
             if kind.is_dir() {
                 entries.push(Entry {
@@ -898,6 +911,34 @@ mod tests {
             fs::read_to_string(ws.join("notes/a.md")).unwrap(),
             "hello",
             "the rest arrives"
+        );
+    }
+
+    #[test]
+    fn machine_files_stay_behind() {
+        let laptop = tempfile::tempdir().unwrap();
+        let server = tempfile::tempdir().unwrap();
+        let mut history = agent(laptop.path());
+        for name in MACHINE_FILES {
+            fs::write(history.dir().join(name), "machine").unwrap();
+        }
+        fs::write(history.dir().join("egress.jsonl"), "{}\n").unwrap();
+        fs::write(history.dir().join("workspace/run.lock"), "mine").unwrap();
+        let bundle = laptop.path().join("traveler.habitat");
+        let info = move_out(&mut history, &bundle, "local:laptop", &Seal::Plain).unwrap();
+        assert!(info.left_out.is_empty(), "{:?}", info.left_out);
+        let arrived = move_in(server.path(), &bundle, "local:server", &Unlock::default()).unwrap();
+        let dir = arrived.history.dir();
+        for name in MACHINE_FILES {
+            assert!(!dir.join(name).exists(), "{name} stays on the laptop");
+        }
+        assert!(
+            dir.join("egress.jsonl").exists(),
+            "the network log is the agent's"
+        );
+        assert!(
+            dir.join("workspace/run.lock").exists(),
+            "only the agent folder's own files are machine files"
         );
     }
 
