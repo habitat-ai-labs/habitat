@@ -263,9 +263,16 @@ struct Entry {
 }
 
 /// Files in an agent's folder that belong to the machine it runs on, not to
-/// the agent: the VM's boot archive (built for this processor), its logs and
-/// the run lock. They are made again where it runs next.
-pub const MACHINE_FILES: &[&str] = &["vm-boot.cpio", "vm-console.log", "vm-qemu.log", "run.lock"];
+/// the agent: the VM's boot archive (built for this processor), its logs,
+/// the run lock and the daemon's output of its runs. They are made again
+/// where it runs next.
+pub const MACHINE_FILES: &[&str] = &[
+    "vm-boot.cpio",
+    "vm-console.log",
+    "vm-qemu.log",
+    "run.lock",
+    "run.log",
+];
 
 /// What travels from `dir` (plain files and folders, in a stable order) and
 /// what is left out (links and anything else), as paths relative to `dir`.
