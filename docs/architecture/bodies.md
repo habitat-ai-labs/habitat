@@ -132,6 +132,10 @@ in its own VM, started with QEMU:
 - **Only the workspace:** before each command the host workspace is copied
   into the VM, after it the VM's workspace is copied back, deletions
   included. File tools on the host and commands in the VM see the same files.
+  Only files that changed are written, with their modification time, so a
+  file keeps the time it was made; on macOS and Linux a script made runnable
+  (`chmod +x`) stays runnable. Windows has no such bit, so there it is lost
+  on the way back: run scripts with `sh script.sh`.
 - **Protocol:** `habitat-guest` reads one JSON request per line on a
   virtio-serial port (`habitat.control`) and answers with one line (`ping`,
   `exec`, `put`, `get`, `network`, `browser`, `shutdown`); bytes travel as
