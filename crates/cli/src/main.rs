@@ -2999,7 +2999,12 @@ mod tests {
             notes.contains("habitat grant pa --read <folder here>"),
             "{notes}"
         );
-        assert!(notes.contains(&docs.display().to_string()), "{notes}");
+        // Where it had it there. Windows may spell the temp folder in its
+        // short form (`RUNNER~1`), so only the end is compared.
+        assert!(
+            notes.contains(&format!("{}docs)", std::path::MAIN_SEPARATOR)),
+            "{notes}"
+        );
         assert!(!notes.contains("--shell"), "{notes}");
         assert!(notes.contains("It comes from"), "{notes}");
     }
