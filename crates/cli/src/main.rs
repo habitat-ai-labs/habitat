@@ -10,7 +10,7 @@ mod remote;
 mod setup;
 
 use habitat_broker::EgressPolicy;
-use habitat_minds::{HttpMind, Mind, Pricing};
+use habitat_minds::{Mind, Minds, Pricing};
 use habitat_runtime::agent::{self, AgentConfig, AgentEnd, AgentEvent, AgentSpec};
 use habitat_runtime::lifecycle::{self, Ending};
 use habitat_runtime::memory::{self, Recall};
@@ -46,6 +46,24 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Write a definition file to start from, `NAME.md` in this folder: edit it,
+    /// then `habitat create --from NAME.md`. Keep it in git with your code.
+    Init {
+        /// Name of the agent (a-z, 0-9, `-`, `_`), also the file's name.
+        name: String,
+        /// Its mind, for example `openrouter/<vendor>/<model>`.
+        #[arg(long)]
+        mind: Option<String>,
+        /// A domain its work needs. Repeat for more.
+        #[arg(long = "allow-domain", value_name = "DOMAIN")]
+        allow_domains: Vec<String>,
+        /// Write it in this folder instead of the current one.
+        #[arg(long, value_name = "DIR")]
+        dir: Option<PathBuf>,
+        /// Replace the file if it exists.
+        #[arg(long)]
+        force: bool,
+    },
     /// Create an agent from flags, from a definition file, or both (flags win).
     Create {
         /// Name of the agent (a-z, 0-9, `-`, `_`). Can come from the file's `name`.
@@ -434,6 +452,37 @@ fn main() -> ExitCode {
 
 fn execute(command: Command, root: &std::path::Path) -> Result<ExitCode, Box<dyn Error>> {
     match command {
+        Command::Init {
+            name,
+            mind,
+            allow_domains,
+            dir,
+            force,
+        } => {
+            habitat_core::history::validate_name(&name)?;
+            check_domains(&allow_domains)?;
+            if let Some(spec) = &mind {
+                Minds::from_spec_with(spec, |_| Some(String::new()))?;
+            }
+            let path = dir
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join(format!("{name}.md"));
+            if path.exists() && !force {
+                return Err(format!(
+                    "{} already exists; edit it, or pass --force to start over",
+                    path.display()
+                )
+                .into());
+            }
+            std::fs::write(
+                &path,
+                starter_definition(&name, mind.as_deref(), &allow_domains),
+            )?;
+            println!("Wrote {}. Next:", path.display());
+            println!("  1. Edit it: the goal, how you check it is done, and the prompt.");
+            println!("  2. habitat create --from {}", path.display());
+            println!("  3. habitat run {name}");
+        }
         Command::Create {
             name,
             from,
@@ -471,7 +520,7 @@ fn execute(command: Command, root: &std::path::Path) -> Result<ExitCode, Box<dyn
             };
             let mind = mind.or(def.mind.clone());
             if let Some(spec) = &mind {
-                HttpMind::from_spec_with(spec, |_| Some(String::new()))?;
+                Minds::from_spec_with(spec, |_| Some(String::new()))?;
             }
             let limits = Limits {
                 budget_usd: budget.or(def.budget_usd).unwrap_or(10.0),
@@ -570,7 +619,7 @@ fn execute(command: Command, root: &std::path::Path) -> Result<ExitCode, Box<dyn
                 println!("It may reach: {}.", reach(&allow_domains));
             }
             if let Some(spec) = mind {
-                HttpMind::from_spec_with(&spec, |_| Some(String::new()))?;
+                Minds::from_spec_with(&spec, |_| Some(String::new()))?;
                 history.set_mind(&spec)?;
                 println!("Mind set to {spec}.");
             }
@@ -623,20 +672,7 @@ fn execute(command: Command, root: &std::path::Path) -> Result<ExitCode, Box<dyn
             match history.instructions()? {
                 Some(text) => {
                     let def = AgentDefinition::parse(&text).unwrap_or_default();
-                    let label = def.description.clone().unwrap_or_else(|| {
-                        let body = if def.body.is_empty() {
-                            &text
-                        } else {
-                            &def.body
-                        };
-                        body.lines()
-                            .map(|l| l.trim_start_matches('#').trim())
-                            .find(|l| !l.is_empty())
-                            .unwrap_or("")
-                            .chars()
-                            .take(60)
-                            .collect()
-                    });
+                    let label = definition_label(&text);
                     let digest = manifest.instructions_digest.as_deref().unwrap_or("");
                     println!(
                         "Def:      {label} ({} chars, {})",
@@ -825,7 +861,7 @@ fn execute(command: Command, root: &std::path::Path) -> Result<ExitCode, Box<dyn
                 return Ok(ExitCode::from(2));
             };
             if let Some(spec) = &def.mind {
-                HttpMind::from_spec_with(spec, |_| Some(String::new()))?;
+                Minds::from_spec_with(spec, |_| Some(String::new()))?;
             }
             let budget_usd = match (add_budget, def.budget_usd) {
                 (Some(add), _) => manifest.limits.budget_usd + add,
@@ -1655,11 +1691,27 @@ fn run_agent(
     };
     let mut mind = build_mind(&spec, price_in, price_out)?;
     if let Some(effort) = limits.reasoning.as_ref().or(definition.reasoning.as_ref()) {
-        if mind.supports_reasoning_effort() {
-            mind = mind.with_reasoning_effort(effort.clone());
-        } else {
-            eprintln!("note: --reasoning is not supported for {spec} yet; ignoring it.");
+        for one in mind.each() {
+            if !one.supports_reasoning_effort() {
+                eprintln!(
+                    "note: --reasoning is not supported for {} yet; it thinks without it.",
+                    one.spec()
+                );
+            }
         }
+        mind = mind.map(|one| {
+            if one.supports_reasoning_effort() {
+                one.with_reasoning_effort(effort.clone())
+            } else {
+                one
+            }
+        });
+    }
+    if mind.each().len() > 1 {
+        println!(
+            "Minds: {}, in this order; when one fails, the next answers.",
+            mind.spec()
+        );
     }
     let workspace = history.dir().join("workspace");
     std::fs::create_dir_all(&workspace)?;
@@ -1965,12 +2017,15 @@ fn run_agent(
         body: Some(body_fact.as_str()),
     };
     let defaults = AgentConfig::default();
+    // Asked at most once: for OpenRouter it is a request.
+    let limits_cell = std::cell::OnceCell::new();
+    let published = || *limits_cell.get_or_init(|| mind.limits());
     let compact_at = match limits.compact_at.or(definition.compact_at) {
         Some(tokens) => {
             println!("Memory: summarizes past ~{tokens} tokens (set for this agent).");
             tokens
         }
-        None => match definition.context_window.or_else(|| mind.context_window()) {
+        None => match definition.context_window.or_else(|| published().context) {
             Some(context) => {
                 let tokens = memory::threshold_for(context);
                 println!(
@@ -1993,7 +2048,11 @@ fn run_agent(
             .or(definition.max_steps)
             .unwrap_or(defaults.max_steps),
         compact_at_tokens: compact_at,
+        max_tokens: definition
+            .max_tokens
+            .unwrap_or_else(|| habitat_minds::default_max_tokens(published().max_output)),
         allowed_tools,
+        resume_note: resume_note(&runner.history().records()?, kind == "vm", &today),
         ..defaults
     };
     // Steps replayed from the log are summed up in one line; the full
@@ -2126,6 +2185,12 @@ fn print_event(event: AgentEvent<'_>) {
                 how(outcome),
                 clip(thought, 60)
             );
+            for failure in &answer.failed_over {
+                println!("           (fell back: {})", clip(failure, 100));
+            }
+            if !answer.failed_over.is_empty() {
+                println!("           answered by {}", answer.model);
+            }
         }
         AgentEvent::Acted {
             step,
@@ -2193,24 +2258,71 @@ fn finish_summary(history: &History) -> Result<Option<String>, CoreError> {
         }))
 }
 
+/// The mind, or minds in order of preference (`a, b`), named by `spec`.
+/// `--price-in` and `--price-out` are the first mind's prices.
 fn build_mind(
     spec: &str,
     price_in: Option<f64>,
     price_out: Option<f64>,
-) -> Result<HttpMind, Box<dyn Error>> {
-    let mut mind = HttpMind::from_spec(spec)?;
-    if let (Some(input), Some(output)) = (price_in, price_out) {
-        mind = mind.with_pricing(Pricing {
-            input_per_mtok: input,
-            output_per_mtok: output,
-        });
+) -> Result<Minds, Box<dyn Error>> {
+    let mut first = true;
+    let minds = Minds::from_spec(spec)?.map(|mut mind| {
+        if first && let (Some(input), Some(output)) = (price_in, price_out) {
+            mind = mind.with_pricing(Pricing {
+                input_per_mtok: input,
+                output_per_mtok: output,
+            });
+        }
+        first = false;
+        mind
+    });
+    for left in minds.left_out() {
+        eprintln!("note: left out {left}; the other minds answer.");
     }
-    if mind.pricing().is_none() && !mind.reports_cost() {
-        eprintln!(
-            "note: no price for {spec}; its cost will not count toward the budget. Pass --price-in and --price-out."
-        );
+    for mind in minds.each() {
+        if mind.pricing().is_none() && !mind.reports_cost() && !mind.spec().starts_with("ollama/") {
+            eprintln!(
+                "note: no price for {}; its cost will not count toward the budget. Pass --price-in and --price-out.",
+                mind.spec()
+            );
+        }
     }
-    Ok(mind)
+    Ok(minds)
+}
+
+/// The file `habitat init` writes: every common setting, with what it means.
+fn starter_definition(name: &str, mind: Option<&str>, domains: &[String]) -> String {
+    let mind = match mind {
+        Some(spec) => format!("mind: {spec}\n"),
+        None => {
+            "# mind: openrouter/<vendor>/<model>   # or anthropic/..., openai/..., ollama/...\n"
+                .into()
+        }
+    };
+    let domains = if domains.is_empty() {
+        "# allow_domains: [api.example.com]   # sites it may reach; without it its VM is offline\n"
+            .into()
+    } else {
+        format!("allow_domains: [{}]\n", domains.join(", "))
+    };
+    format!(
+        "---\n\
+         name: {name}\n\
+         description: One line on what {name} does\n\
+         {mind}\
+         goal: What {name} should achieve\n\
+         done_when: How you will check that the goal is met, for example a file it must write\n\
+         budget_usd: 1        # it stops when it has spent this much on its mind\n\
+         ttl_days: 7          # and retires after this many days\n\
+         {domains}\
+         # tools: [web.fetch, shell, file.read, file.write, memory.save]   # all if left out\n\
+         # max_steps: 60\n\
+         ---\n\
+         # Role\n\
+         \n\
+         Write {name}'s prompt here: who it is, how it should work, and what to avoid.\n\
+         Habitat adds the facts (date, goal, budget, tools); this part is yours.\n"
+    )
 }
 
 fn read_definition(path: &std::path::Path) -> Result<String, Box<dyn Error>> {
@@ -2220,6 +2332,37 @@ fn read_definition(path: &std::path::Path) -> Result<String, Box<dyn Error>> {
         return Err(format!("{} is empty", path.display()).into());
     }
     Ok(text)
+}
+
+/// A definition in a few words: its description, else the first line of its
+/// prompt, else what its settings are.
+fn definition_label(text: &str) -> String {
+    let def = AgentDefinition::parse(text).unwrap_or_default();
+    if let Some(description) = def.description {
+        return description.chars().take(60).collect();
+    }
+    let first = def
+        .body
+        .lines()
+        .map(|l| l.trim_start_matches('#').trim())
+        .find(|l| !l.is_empty());
+    match first {
+        Some(line) => line.chars().take(60).collect(),
+        None => {
+            let mut settings = Vec::new();
+            if let Some(domains) = &def.allow_domains {
+                settings.push(format!("domains: {}", reach(domains)));
+            }
+            if let Some(tools) = &def.tools {
+                settings.push(format!("tools: {}", tools.join(", ")));
+            }
+            if settings.is_empty() {
+                "settings only".into()
+            } else {
+                format!("settings only ({})", settings.join("; "))
+            }
+        }
+    }
 }
 
 fn short_digest(digest: &str) -> String {
@@ -2247,12 +2390,7 @@ fn summarize(record: &Record) -> String {
         LogEntry::State { state } => format!("state      {state:?}"),
         LogEntry::Instructions { digest, text } => format!(
             "instruct   {} ({} chars, {})",
-            text.lines()
-                .next()
-                .unwrap_or("")
-                .chars()
-                .take(40)
-                .collect::<String>(),
+            definition_label(text),
             text.chars().count(),
             &digest[..digest.len().min(15)]
         ),
@@ -2386,6 +2524,50 @@ fn end_if_expired(root: &std::path::Path, name: &str) -> Result<bool, Box<dyn Er
     history.retire(&legacy)?;
     Grants::open(&grants_path(root))?.revoke(&mut history, None, "its lifetime ended")?;
     Ok(true)
+}
+
+/// What an agent continuing earlier steps should know about its new
+/// surroundings: that it runs in a new VM, and whether it moved to another
+/// machine since its last step.
+fn resume_note(records: &[Record], vm: bool, now: &str) -> Option<String> {
+    let mut note = format!("This run continues your earlier steps; it started at {now}.");
+    if vm {
+        note.push_str(
+            " You are in a new VM: what you made outside your workspace in earlier runs \
+             (installed packages, files in other folders) is gone; your workspace is as you left it.",
+        );
+    }
+    // The last move, if it came after the last step.
+    let last_step = records.iter().rposition(|r| {
+        matches!(
+            r.entry,
+            LogEntry::ModelCall { .. } | LogEntry::ToolCall { .. }
+        )
+    });
+    let mut left = None;
+    let mut arrived = None;
+    for (i, record) in records.iter().enumerate() {
+        if last_step.is_some_and(|s| i < s) {
+            continue;
+        }
+        if let LogEntry::Moved { from_body, to_body } = &record.entry {
+            if to_body.starts_with("bundle:") {
+                left = Some(from_body.clone());
+            } else {
+                arrived = Some(to_body.clone());
+            }
+        }
+    }
+    if let (Some(from), Some(to)) = (left, arrived) {
+        let place = |b: &str| b.strip_prefix("local:").unwrap_or(b).to_owned();
+        note.push_str(&format!(
+            " Since your last step you moved from the machine {} to {}: programs built in your \
+             workspace may not run here, and any file name this system does not allow was renamed.",
+            place(&from),
+            place(&to)
+        ));
+    }
+    Some(note)
 }
 
 /// Holds `run.lock` in the agent's folder while it runs, so a manual run and
@@ -3167,6 +3349,117 @@ mod tests {
         assert!(
             notes.contains("It may reach api.open-meteo.com, wttr.in"),
             "{notes}"
+        );
+    }
+
+    #[test]
+    fn a_resumed_agent_hears_about_its_new_body_and_machine() {
+        let record = |entry: LogEntry| Record {
+            seq: 0,
+            at: String::new(),
+            entry,
+        };
+        let step = || {
+            record(LogEntry::StepIntent {
+                step: 1,
+                description: "think".into(),
+            })
+        };
+        let moved = |from: &str, to: &str| {
+            record(LogEntry::Moved {
+                from_body: from.into(),
+                to_body: to.into(),
+            })
+        };
+        let tool = || {
+            record(LogEntry::ToolCall {
+                step: 2,
+                tool: "shell".into(),
+                idempotency_key: "k".into(),
+                result: serde_json::json!({}),
+            })
+        };
+        let here = resume_note(&[step(), tool()], true, "now").unwrap();
+        assert!(here.contains("new VM") && !here.contains("moved"), "{here}");
+        let host = resume_note(&[step(), tool()], false, "now").unwrap();
+        assert!(!host.contains("VM"), "{host}");
+        let records = [
+            step(),
+            tool(),
+            moved("local:MacBook-Air", "bundle:a.habitat"),
+            moved("bundle:a.habitat", "local:DESKTOP-1"),
+        ];
+        let away = resume_note(&records, true, "now").unwrap();
+        assert!(
+            away.contains("from the machine MacBook-Air to DESKTOP-1"),
+            "{away}"
+        );
+        // A move before its last step is old news.
+        let records = [
+            moved("local:MacBook-Air", "bundle:a.habitat"),
+            moved("bundle:a.habitat", "local:DESKTOP-1"),
+            tool(),
+        ];
+        assert!(
+            !resume_note(&records, true, "now")
+                .unwrap()
+                .contains("moved")
+        );
+    }
+
+    #[test]
+    fn definitions_are_labelled_in_a_few_words() {
+        assert_eq!(definition_label("Be brief.\nAlways."), "Be brief.");
+        assert_eq!(
+            definition_label("---\ndescription: Weather\n---\nBody"),
+            "Weather"
+        );
+        assert_eq!(definition_label("---\nmind: a/b\n---\n# Role\nX"), "Role");
+        assert_eq!(
+            definition_label("---\nallow_domains:\n  - 'api.open-meteo.com'\n---\n"),
+            "settings only (domains: api.open-meteo.com)"
+        );
+    }
+
+    #[test]
+    fn init_writes_a_definition_that_creates_an_agent() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("agents");
+        let init = |force| Command::Init {
+            name: "clima".into(),
+            mind: Some("openrouter/deepseek/deepseek-v4.1-flash-1017".into()),
+            allow_domains: vec!["api.open-meteo.com".into()],
+            dir: Some(home.path().to_owned()),
+            force,
+        };
+        assert_eq!(execute(init(false), &root).unwrap(), ExitCode::SUCCESS);
+        assert!(
+            execute(init(false), &root).is_err(),
+            "an existing file is kept"
+        );
+        assert_eq!(execute(init(true), &root).unwrap(), ExitCode::SUCCESS);
+        let file = home.path().join("clima.md");
+        let def = AgentDefinition::parse(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(def.name.as_deref(), Some("clima"));
+        assert_eq!(def.budget_usd, Some(1.0));
+        assert_eq!(def.allow_domains, Some(vec!["api.open-meteo.com".into()]));
+        assert_eq!(def.tools, None, "commented settings stay off");
+        assert_eq!(create_from(&root, &file, None), ExitCode::SUCCESS);
+        let bare = starter_definition("x", None, &[]);
+        let def = AgentDefinition::parse(&bare).unwrap();
+        assert_eq!((def.mind, def.allow_domains), (None, None));
+        assert!(
+            execute(
+                Command::Init {
+                    name: "Bad Name".into(),
+                    mind: None,
+                    allow_domains: Vec::new(),
+                    dir: Some(home.path().to_owned()),
+                    force: false,
+                },
+                &root
+            )
+            .is_err()
         );
     }
 

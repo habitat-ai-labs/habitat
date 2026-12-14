@@ -63,6 +63,8 @@ pub struct AgentDefinition {
     pub context_window: Option<u64>,
     /// Step limit per run.
     pub max_steps: Option<u64>,
+    /// The most tokens one answer may have.
+    pub max_tokens: Option<u32>,
     /// The author's prompt: everything after the frontmatter.
     pub body: String,
 }
@@ -85,6 +87,7 @@ pub const KEYS: &[&str] = &[
     "compact_at",
     "context_window",
     "max_steps",
+    "max_tokens",
 ];
 
 #[derive(Debug, Clone, PartialEq)]
@@ -121,7 +124,13 @@ impl AgentDefinition {
             match key.as_str() {
                 "name" => def.name = Some(text()?),
                 "description" => def.description = Some(text()?),
-                "mind" => def.mind = Some(text()?),
+                // One mind, or several in order of preference.
+                "mind" => {
+                    def.mind = Some(match &value {
+                        Value::Text(t) => t.clone(),
+                        Value::List(items) => items.join(", "),
+                    })
+                }
                 "goal" => def.goal = Some(text()?),
                 "done_when" | "done" => def.done_when = Some(text()?),
                 "budget_usd" | "budget" => {
@@ -169,6 +178,15 @@ impl AgentDefinition {
                 }
                 "max_steps" => {
                     def.max_steps = Some(text()?.parse().map_err(|_| bad("expected steps"))?)
+                }
+                "max_tokens" => {
+                    def.max_tokens = Some(
+                        text()?
+                            .parse()
+                            .ok()
+                            .filter(|t| *t >= 256)
+                            .ok_or_else(|| bad("expected tokens, at least 256"))?,
+                    )
                 }
                 other => {
                     return Err(CoreError::Corrupt(format!(
@@ -419,5 +437,17 @@ mod tests {
         let def = AgentDefinition::parse(&with_list(flow, "allow_domains", &[])).unwrap();
         assert_eq!(def.allow_domains, Some(Vec::new()));
         assert_eq!(def.tools, Some(vec!["web.fetch".into()]));
+    }
+
+    #[test]
+    fn several_minds_are_kept_in_order() {
+        let def = AgentDefinition::parse(
+            "---\nmind: [openrouter/deepseek/deepseek-v4.1-flash-1017, ollama/qwen3]\n---\n",
+        )
+        .unwrap();
+        assert_eq!(
+            def.mind.as_deref(),
+            Some("openrouter/deepseek/deepseek-v4.1-flash-1017, ollama/qwen3")
+        );
     }
 }
