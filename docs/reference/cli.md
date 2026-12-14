@@ -16,18 +16,19 @@ Arguments:
   [NAME]  Name of the agent (a-z, 0-9, `-`, `_`). Can come from the file's `name`
 
 Options:
-      --from <FILE>          A Markdown definition: optional frontmatter (goal, done_when, mind, budget_usd, tools, ...) and a body with the agent's prompt. A plain AGENTS.md works too
-      --goal <GOAL>          What the agent should achieve
-      --done <DONE>          How its owner checks that the goal is met
-      --budget <BUDGET>      Maximum spend in US dollars (default 10)
-      --ttl-days <TTL_DAYS>  Maximum lifetime in days (default 30)
-      --mind <MIND>          Default mind, for example `openrouter/<vendor>/<model>`
+      --from <FILE>            A Markdown definition: optional frontmatter (goal, done_when, mind, budget_usd, tools, ...) and a body with the agent's prompt. A plain AGENTS.md works too
+      --goal <GOAL>            What the agent should achieve
+      --done <DONE>            How its owner checks that the goal is met
+      --budget <BUDGET>        Maximum spend in US dollars (default 10)
+      --ttl-days <TTL_DAYS>    Maximum lifetime in days (default 30)
+      --mind <MIND>            Default mind, for example `openrouter/<vendor>/<model>`
+      --allow-domain <DOMAIN>  A domain its work needs (subdomains included); `*` for any. Repeat for more. Saved in its definition, so it travels with the agent
 ```
 
 ### `habitat set`
 
 ```text
-Update an agent's definition or default mind. Every change is kept in the log
+Update an agent's definition, default mind or domains. Every change is kept in the log
 
 Usage: habitat set [OPTIONS] <NAME>
 
@@ -35,8 +36,9 @@ Arguments:
   <NAME>  Name of the agent
 
 Options:
-      --from <FILE>  A new definition file. Its goal, done condition, budget and lifetime, if set, must match the agent's: those are fixed at creation
-      --mind <MIND>  New default mind
+      --from <FILE>            A new definition file. Its goal, done condition, budget and lifetime, if set, must match the agent's: those are fixed at creation
+      --mind <MIND>            New default mind
+      --allow-domain <DOMAIN>  The domains its work needs, replacing the ones it had; `*` for any. Repeat for more. Saved in its definition, so they travel with it
 ```
 
 ## Run and watch
@@ -59,7 +61,7 @@ Options:
       --max-steps <STEP>       Stop after this step number, counting steps already in the log (default 60)
       --reasoning <EFFORT>     Ask the mind to reason with this effort before each answer. Supported by OpenRouter and OpenAI-style providers [possible values: none, minimal, low, medium, high, xhigh, max]
       --compact-at <TOKENS>    Summarize older steps when the conversation passes this many tokens, estimated. Default: a quarter of the model's context window, from 8000 to 128000 (24000 when the window is unknown)
-      --allow-domain <DOMAIN>  Only let `web.fetch` reach this domain and its subdomains. Repeat for more. Overrides the definition's `allow_domains`. Without either, any domain is allowed
+      --allow-domain <DOMAIN>  For this run only, the domains it may reach (subdomains included), instead of its saved ones. Repeat for more. To keep them, use `habitat set NAME --allow-domain`. Without either, any domain is allowed
       --price-in <USD>         Price of the mind's input, in US dollars per million tokens. Used for the budget
       --price-out <USD>        Price of the mind's output, in US dollars per million tokens. Used for the budget
       --demo                   Run the built-in demo plan (simulated, no model or network needed)

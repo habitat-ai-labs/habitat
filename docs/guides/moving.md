@@ -48,13 +48,14 @@ It comes from macOS (aarch64) with Habitat 0.6.0.
 Programs built there for aarch64 do not run on this x86_64 machine; if its workspace has any, it builds them again.
 1 file name(s) cannot exist on this system and were renamed:
   workspace/report: v1.md -> workspace/report_ v1.md
+It may reach api.open-meteo.com, as its definition says (change it with `habitat set notes --allow-domain`).
 Permissions stay with each machine. It had these on the old one; give them again here if it still needs them:
   habitat grant notes --read <folder here>   (there: /Users/ana/docs)
 Only its history and workspace travel: whatever it installed elsewhere in its old body is installed again when it needs it.
 ```
 
-- **Travels:** the history (every step, its memory, its legacy) and the
-  workspace.
+- **Travels:** the history (every step, its memory, its legacy, its
+  definition with the domains it may reach) and the workspace.
 - **Stays with the machine:** permissions, secrets and MCP servers. The
   import prints the commands to give them again.
 - **Does not travel:** links in the workspace (they point at places on the old

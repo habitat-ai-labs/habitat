@@ -37,7 +37,7 @@ Flags given to `create` win over the file.
 | `goal`, `done_when` | What to achieve, and how you will check it. Fixed at creation; change them with `mutate` |
 | `budget_usd`, `ttl_days` | Spend limit (default 10) and lifetime (default 30) |
 | `tools` | Tools it may use; all if omitted. `finish` is always available. `mcp.SERVER` allows all of a granted [MCP server](mcp.md)'s tools |
-| `allow_domains` | Domains `web.fetch` may reach; `*` or omitted means any |
+| `allow_domains` | Domains it may reach; `*` or omitted means any. Also set with `--allow-domain` on `create` and `set`; they travel with the agent |
 | `body` | `vm` (default) or `host` |
 | `browser` | `lightpanda` (in its VM) or `cdp:wss://...`; see [Browsers](browsers.md) |
 | `memory` | Memory for its VM in MiB (default 384, or 1024 with `lightpanda`) |

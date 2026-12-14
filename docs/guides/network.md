@@ -12,11 +12,20 @@ In the definition:
 allow_domains: [api.github.com, pypi.org, files.pythonhosted.org]
 ```
 
-Or for one run:
+Or with flags, which save them in its definition:
 
 ```bash
-habitat run my-agent --allow-domain api.github.com --allow-domain pypi.org
+habitat create my-agent --goal "..." --done "..." --allow-domain api.github.com
+habitat set my-agent --allow-domain api.github.com --allow-domain pypi.org
 ```
+
+The domains an agent needs are part of the agent: they are kept in its
+history and travel with it to other machines, where `habitat import` and
+`habitat status` show them. (Permissions such as a shell, folders or secrets
+stay with each machine; see [Moving](moving.md).)
+
+For one run only, without saving, `habitat run my-agent --allow-domain ...`
+uses those domains instead.
 
 Subdomains are included. `"*"` allows any domain (still logged). Inside the
 VM, `HTTP_PROXY` and `HTTPS_PROXY` are already set, so tools that honor them
