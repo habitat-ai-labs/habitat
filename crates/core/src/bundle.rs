@@ -272,6 +272,7 @@ pub const MACHINE_FILES: &[&str] = &[
     "vm-qemu.log",
     "run.lock",
     "run.log",
+    "stop",
 ];
 
 /// What travels from `dir` (plain files and folders, in a stable order) and

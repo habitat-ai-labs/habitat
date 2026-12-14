@@ -149,6 +149,7 @@ pub struct Runner {
     pending: HashSet<u64>,
     budget_usd: f64,
     spent_usd: f64,
+    set_aside_usd: f64,
 }
 
 impl Runner {
@@ -161,7 +162,9 @@ impl Runner {
                 message: format!("agent `{}` is retired", manifest.name),
             });
         }
-        let (committed, pending) = index(&history.records()?);
+        let records = history.records()?;
+        let set_aside_usd = habitat_core::history::set_aside_usd(&records);
+        let (committed, pending) = index(&records);
         let spent_usd = committed
             .values()
             .filter(|c| c.digest.is_some())
@@ -177,6 +180,7 @@ impl Runner {
             pending,
             budget_usd: manifest.limits.budget_usd,
             spent_usd,
+            set_aside_usd,
         })
     }
 
@@ -214,9 +218,10 @@ impl Runner {
         self.committed.get(&step).and_then(|c| c.purpose.as_deref())
     }
 
-    /// Budget left, in US dollars.
+    /// Budget left, in US dollars: what it has not spent nor set aside for
+    /// the children it spawned.
     pub fn budget_left_usd(&self) -> f64 {
-        self.budget_usd - self.spent_usd
+        self.budget_usd - self.spent_usd - self.set_aside_usd
     }
 
     /// Retires the agent with its legacy. A retired agent does not run
@@ -278,10 +283,10 @@ impl Runner {
             let response = parse_response(step, &done.result)?;
             return Ok((Outcome::Replayed(done.result.clone()), response));
         }
-        if self.spent_usd >= self.budget_usd {
+        if self.budget_left_usd() <= 0.0 {
             return Err(RunError::BudgetExhausted {
                 spent: self.spent_usd,
-                budget: self.budget_usd,
+                budget: self.budget_usd - self.set_aside_usd,
             });
         }
 
@@ -729,5 +734,24 @@ mod tests {
                 .was_replayed()
         );
         assert!(runner.model_step(3, &mind, "three", &ask("three")).is_err());
+    }
+
+    #[test]
+    fn money_set_aside_for_children_is_not_spent_by_the_parent() {
+        let root = tempfile::tempdir().unwrap();
+        let mut history = new_agent(root.path());
+        history
+            .append(LogEntry::Spawned {
+                child: "helper".into(),
+                child_id: "agt_x".into(),
+                budget_usd: 0.75,
+            })
+            .unwrap();
+        let mind = FakeMind::new("anthropic/a", 0.3);
+        let mut runner = Runner::new(history).unwrap();
+        assert_eq!(runner.budget_left_usd(), 0.25);
+        runner.model_step(1, &mind, "one", &ask("one")).unwrap();
+        let err = runner.model_step(2, &mind, "two", &ask("two")).unwrap_err();
+        assert!(err.to_string().contains("of $0.25"), "{err}");
     }
 }

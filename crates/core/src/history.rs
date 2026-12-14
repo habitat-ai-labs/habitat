@@ -59,6 +59,11 @@ pub struct Manifest {
     /// already filled into its goal and definition, and shown to it.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub inputs: BTreeMap<String, String>,
+    /// The agent that spawned it (`habitat spawn`), by name. It works for
+    /// that agent: it stops when its parent stops, and never holds more
+    /// than its parent does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
 }
 
 /// One line of the log: an entry plus its sequence number and timestamp.
@@ -106,6 +111,7 @@ impl History {
             instructions_digest: None,
             wake_at: None,
             inputs: BTreeMap::new(),
+            parent: None,
         };
         write_manifest(&dir, &manifest)?;
 
@@ -226,6 +232,33 @@ impl History {
         }
         manifest.inputs = inputs;
         write_manifest(&self.dir, &manifest)
+    }
+
+    /// Records the agent that spawned this one. Only before it starts.
+    pub fn set_parent(&mut self, parent: &str, parent_id: &str) -> Result<(), CoreError> {
+        let mut manifest = self.manifest()?;
+        if manifest.state != LifecycleState::Born {
+            return Err(CoreError::Corrupt(
+                "a parent is given when an agent is created".into(),
+            ));
+        }
+        self.append(LogEntry::SpawnedBy {
+            parent: parent.to_owned(),
+            parent_id: parent_id.to_owned(),
+        })?;
+        manifest.parent = Some(parent.to_owned());
+        write_manifest(&self.dir, &manifest)
+    }
+
+    /// The agents under `root` spawned by `parent`, sorted by name.
+    pub fn children(root: &Path, parent: &str) -> Result<Vec<String>, CoreError> {
+        let mut children = Vec::new();
+        for name in Self::list(root)? {
+            if Self::open(root, &name)?.manifest()?.parent.as_deref() == Some(parent) {
+                children.push(name);
+            }
+        }
+        Ok(children)
     }
 
     /// Sets or changes the default mind.
@@ -362,6 +395,18 @@ impl History {
     fn log_path(&self) -> PathBuf {
         self.dir.join(LOG_DIR).join(LOG_SEGMENT)
     }
+}
+
+/// Dollars the agent set aside for the children it spawned: part of its
+/// budget it can no longer spend itself.
+pub fn set_aside_usd(records: &[Record]) -> f64 {
+    records
+        .iter()
+        .map(|r| match &r.entry {
+            LogEntry::Spawned { budget_usd, .. } => *budget_usd,
+            _ => 0.0,
+        })
+        .sum()
 }
 
 pub fn validate_name(name: &str) -> Result<(), CoreError> {
@@ -505,6 +550,35 @@ mod tests {
         assert_eq!(
             History::create(root.path(), "other", no_done, limits()).unwrap_err(),
             CoreError::IncompleteGoal
+        );
+    }
+
+    #[test]
+    fn a_child_knows_its_parent_and_the_parent_its_children() {
+        let root = tempfile::tempdir().unwrap();
+        let mut parent = History::create(root.path(), "lead", goal(), limits()).unwrap();
+        let parent_id = parent.manifest().unwrap().agent_id.0;
+        let mut child = History::create(root.path(), "helper", goal(), limits()).unwrap();
+        child.set_parent("lead", &parent_id).unwrap();
+        parent
+            .append(LogEntry::Spawned {
+                child: "helper".into(),
+                child_id: child.manifest().unwrap().agent_id.0,
+                budget_usd: 0.5,
+            })
+            .unwrap();
+        History::create(root.path(), "other", goal(), limits()).unwrap();
+
+        assert_eq!(child.manifest().unwrap().parent.as_deref(), Some("lead"));
+        assert_eq!(
+            History::children(root.path(), "lead").unwrap(),
+            vec!["helper"]
+        );
+        assert_eq!(set_aside_usd(&parent.records().unwrap()), 0.5);
+        child.set_state(LifecycleState::Working).unwrap();
+        assert!(
+            child.set_parent("lead", &parent_id).is_err(),
+            "only at birth"
         );
     }
 

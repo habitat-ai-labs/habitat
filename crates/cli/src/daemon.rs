@@ -110,11 +110,14 @@ impl Supervisor {
                 }
             }
             let manifest = History::open(&self.root, &name).and_then(|h| h.manifest());
-            if let Ok(m) = manifest
-                && m.state == LifecycleState::Sleeping
+            let Ok(m) = manifest else { continue };
+            if m.state == LifecycleState::Sleeping
                 && m.wake_at.as_deref().is_none_or(when::has_passed)
             {
                 due.push((m.wake_at.unwrap_or_default(), name));
+            } else if m.state == LifecycleState::Born && m.parent.is_some() && m.mind.is_some() {
+                // A spawned child starts as soon as there is room.
+                due.push((m.created_at, name));
             }
         }
         due.sort();
@@ -153,16 +156,27 @@ impl Supervisor {
     }
 
     fn start(&mut self, name: &str, reserve_mib: u64) {
-        if let Ok(mut history) = History::open(&self.root, name)
-            && history
-                .manifest()
-                .is_ok_and(|m| m.state == LifecycleState::Sleeping)
-            && let Err(e) = history.wake()
-        {
-            daemon_log(&self.root, &format!("`{name}` cannot wake: {e}"));
+        let Ok(mut history) = History::open(&self.root, name) else {
+            daemon_log(&self.root, &format!("`{name}` is gone"));
             return;
+        };
+        let manifest = history.manifest();
+        let started = match manifest.as_ref().map(|m| (m.state, m.parent.clone())) {
+            Ok((LifecycleState::Sleeping, _)) => history.wake().map(|()| "wakes up".to_owned()),
+            // Marked as working now, so a run that fails early is not
+            // started again at every check.
+            Ok((LifecycleState::Born, Some(parent))) => history
+                .set_state(LifecycleState::Working)
+                .map(|()| format!("starts, spawned by `{parent}`")),
+            _ => Ok("wakes up".to_owned()),
+        };
+        match started {
+            Ok(what) => daemon_log(&self.root, &format!("`{name}` {what}")),
+            Err(e) => {
+                daemon_log(&self.root, &format!("`{name}` cannot start: {e}"));
+                return;
+            }
         }
-        daemon_log(&self.root, &format!("`{name}` wakes up"));
         let log_path = self.root.join(name).join("run.log");
         let log = std::fs::OpenOptions::new()
             .create(true)

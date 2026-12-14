@@ -9,6 +9,7 @@ mod daemon;
 mod demo;
 mod remote;
 mod setup;
+mod tree;
 
 use habitat_broker::EgressPolicy;
 use habitat_minds::{Mind, Minds, Pricing};
@@ -99,6 +100,72 @@ enum Command {
         #[arg(long = "input", value_name = "NAME=VALUE")]
         inputs: Vec<String>,
     },
+    /// Make a child agent that works for PARENT: from a definition or flags,
+    /// with part of PARENT's budget, within PARENT's lifetime and domains,
+    /// and no more permissions than PARENT holds. PARENT needs `habitat
+    /// grant PARENT --spawn`. When PARENT stops, its children stop too.
+    Spawn {
+        /// The agent the child works for.
+        parent: String,
+        /// Name of the child. Default: PARENT-<definition name>-N. Spawning a
+        /// name that is already PARENT's child does nothing, so a script can
+        /// run again safely.
+        name: Option<String>,
+        /// A Markdown definition, as for `habitat create`.
+        #[arg(long, value_name = "FILE")]
+        from: Option<PathBuf>,
+        /// What the child should achieve.
+        #[arg(long)]
+        goal: Option<String>,
+        /// How its parent checks that the goal is met.
+        #[arg(long)]
+        done: Option<String>,
+        /// Dollars set aside for it from PARENT's budget (default: the
+        /// definition's `budget_usd`, else 1, at most what PARENT has left).
+        #[arg(long)]
+        budget: Option<f64>,
+        /// Lifetime in days (default and at most: what PARENT has left).
+        #[arg(long)]
+        ttl_days: Option<u32>,
+        /// Its mind (default: the definition's, else PARENT's).
+        #[arg(long)]
+        mind: Option<String>,
+        /// A domain its work needs; one PARENT reaches. Repeat for more.
+        /// Default: the definition's, else PARENT's.
+        #[arg(long = "allow-domain", value_name = "DOMAIN")]
+        allow_domains: Vec<String>,
+        /// A value it is created with, `name=value`, as for `habitat create`.
+        #[arg(long = "input", value_name = "NAME=VALUE")]
+        inputs: Vec<String>,
+        /// Let it run programs in a shell, if PARENT may.
+        #[arg(long)]
+        shell: bool,
+        /// Let it open pages in your browser, if PARENT may.
+        #[arg(long)]
+        browser: bool,
+        /// Let it read this folder, inside one PARENT may read. Repeat for several.
+        #[arg(long, value_name = "DIR")]
+        read: Vec<PathBuf>,
+        /// Let it change this folder, inside one PARENT may change. Repeat for several.
+        #[arg(long, value_name = "DIR")]
+        write: Vec<PathBuf>,
+        /// Let it use this secret, if PARENT may. Repeat for several.
+        #[arg(long, value_name = "NAME")]
+        secret: Vec<String>,
+        /// Let it use this MCP server, if PARENT may. Repeat for several.
+        #[arg(long, value_name = "NAME")]
+        mcp: Vec<String>,
+        /// Let it spawn its own children: as many as PARENT may and one level
+        /// less, unless --max-children or --max-depth say fewer.
+        #[arg(long)]
+        spawn: bool,
+        /// With --spawn: how many children it may spawn in all.
+        #[arg(long, value_name = "N", requires = "spawn")]
+        max_children: Option<u32>,
+        /// With --spawn: how many levels below it.
+        #[arg(long, value_name = "N", requires = "spawn")]
+        max_depth: Option<u32>,
+    },
     /// Update an agent's definition, default mind or domains. Every change is kept in the log.
     Set {
         /// Name of the agent.
@@ -115,7 +182,8 @@ enum Command {
         #[arg(long = "allow-domain", value_name = "DOMAIN")]
         allow_domains: Vec<String>,
     },
-    /// List agents.
+    /// List agents, children under the agent that spawned them.
+    #[command(alias = "agents")]
     List,
     /// Show an agent's goal, state and progress.
     Status {
@@ -233,6 +301,7 @@ enum Command {
         ttl_days: Option<u32>,
     },
     /// Retire an agent before it meets its goal, leaving its legacy in legacy.md.
+    /// The agents it spawned stop too.
     Retire {
         /// Name of the agent.
         name: String,
@@ -302,6 +371,17 @@ enum Command {
         /// server runs on this machine, as you. Repeat for several.
         #[arg(long, value_name = "NAME")]
         mcp: Vec<String>,
+        /// Let it spawn child agents (`habitat spawn`), each with part of its
+        /// budget and no more permissions than it holds.
+        #[arg(long)]
+        spawn: bool,
+        /// With --spawn: how many children it may spawn in all (default 10).
+        #[arg(long, value_name = "N", requires = "spawn")]
+        max_children: Option<u32>,
+        /// With --spawn: how many levels below it (default 2: its children
+        /// may spawn their own, and those may not).
+        #[arg(long, value_name = "N", requires = "spawn")]
+        max_depth: Option<u32>,
     },
     /// Take permissions back. Without options, takes them all.
     Revoke {
@@ -325,6 +405,9 @@ enum Command {
         /// An MCP server given with --mcp.
         #[arg(long, value_name = "NAME")]
         mcp: Vec<String>,
+        /// The permission to spawn agents.
+        #[arg(long)]
+        spawn: bool,
     },
     /// Manage this machine's MCP servers (`mcp.json` in the Habitat home, in
     /// Claude Code's `.mcp.json` format). Agents use the ones you grant them.
@@ -339,8 +422,9 @@ enum Command {
         action: SecretAction,
     },
     /// Keep agents on schedule: wake sleeping agents when their time comes
-    /// and run them, and retire agents whose lifetime ended. Runs until
-    /// stopped (Ctrl+C), checking every --interval seconds.
+    /// and run them, start the children agents spawn, and retire agents whose
+    /// lifetime ended. Runs until stopped (Ctrl+C), checking every --interval
+    /// seconds.
     Daemon {
         /// Check once and exit, for a scheduler such as cron or Task Scheduler.
         #[arg(long)]
@@ -505,86 +589,77 @@ fn execute(command: Command, root: &std::path::Path) -> Result<ExitCode, Box<dyn
             allow_domains,
             inputs,
         } => {
-            // Check every input before creating anything.
-            let values = parse_inputs(&inputs)?;
-            let (text, def) = match from {
-                Some(path) => {
-                    let raw = read_definition(&path)?;
-                    let declared = AgentDefinition::parse(&raw)
-                        .map_err(|e| format!("{}: {e}", path.display()))?
-                        .inputs;
-                    check_inputs(declared.as_deref(), &values)?;
-                    let text = definition::fill_inputs(&raw, &values)
-                        .map_err(|e| format!("{}: {e}", path.display()))?;
-                    let def = AgentDefinition::parse(&text)
-                        .map_err(|e| format!("{}: {e}", path.display()))?;
-                    (Some(text), def)
-                }
-                None => (None, AgentDefinition::default()),
+            let spec = NewAgent {
+                from,
+                goal,
+                done,
+                budget,
+                ttl_days,
+                mind,
+                allow_domains,
+                inputs,
             };
-            let goal = goal
-                .map(|g| definition::fill_inputs(&g, &values))
-                .transpose()?;
-            let done = done
-                .map(|d| definition::fill_inputs(&d, &values))
-                .transpose()?;
-            let Some(name) = name.or(def.name.clone()) else {
+            let made = match prepare_agent(spec, &Defaults::default())? {
+                Ok(made) => made,
+                Err(usage) => {
+                    eprintln!("habitat create: {usage}");
+                    return Ok(ExitCode::from(2));
+                }
+            };
+            let Some(name) = name.or(made.def.name.clone()) else {
                 eprintln!(
                     "habitat create: give the agent a name, or set `name` in the definition."
                 );
                 return Ok(ExitCode::from(2));
             };
-            let (Some(objective), Some(done_when)) =
-                (goal.or(def.goal.clone()), done.or(def.done_when.clone()))
-            else {
-                eprintln!(
-                    "habitat create: an agent needs a goal and a done condition. Pass --goal and --done, \
-                     or set `goal` and `done_when` in the definition's frontmatter."
-                );
-                return Ok(ExitCode::from(2));
-            };
-            let mind = mind.or(def.mind.clone());
-            if let Some(spec) = &mind {
-                Minds::from_spec_with(spec, |_| Some(String::new()))?;
-            }
-            let limits = Limits {
-                budget_usd: budget.or(def.budget_usd).unwrap_or(10.0),
-                ttl_days: ttl_days.or(def.ttl_days).unwrap_or(30),
-            };
-            let goal = Goal {
-                objective,
-                done_when,
-            };
-            let text = if allow_domains.is_empty() {
-                text
-            } else {
-                check_domains(&allow_domains)?;
-                Some(definition::with_list(
-                    text.as_deref().unwrap_or(""),
-                    "allow_domains",
-                    &allow_domains,
-                ))
-            };
-            let mut history = History::create(root, &name, goal, limits)?;
-            if let Some(text) = &text {
-                history.set_instructions(text)?;
-            }
-            if let Some(spec) = &mind {
-                history.set_mind(spec)?;
-            }
-            if !values.is_empty() {
-                history.set_inputs(values)?;
-            }
+            let history = make_agent(root, &name, &made)?;
             let manifest = history.manifest()?;
             println!("Created agent `{name}` ({})", manifest.agent_id);
             println!("History: {}", history.dir().display());
-            if mind.is_none() {
+            if made.mind.is_none() {
                 println!(
                     "Next: give it a mind with `habitat set {name} --mind <provider>/<model>`."
                 );
             } else {
                 println!("Next: `habitat run {name}`.");
             }
+        }
+        Command::Spawn {
+            parent,
+            name,
+            from,
+            goal,
+            done,
+            budget,
+            ttl_days,
+            mind,
+            allow_domains,
+            inputs,
+            shell,
+            browser,
+            read,
+            write,
+            secret,
+            mcp,
+            spawn,
+            max_children,
+            max_depth,
+        } => {
+            let spec = NewAgent {
+                from,
+                goal,
+                done,
+                budget,
+                ttl_days,
+                mind,
+                allow_domains,
+                inputs,
+            };
+            let reach = tree::ChildReach {
+                permissions: permissions(shell, browser, &read, &write, &secret, &mcp)?,
+                spawn: spawn.then_some((max_children, max_depth)),
+            };
+            return tree::spawn(root, &parent, name, spec, reach);
         }
         Command::Set {
             name,
@@ -652,20 +727,7 @@ fn execute(command: Command, root: &std::path::Path) -> Result<ExitCode, Box<dyn
                 println!("Mind set to {spec}.");
             }
         }
-        Command::List => {
-            let names = History::list(root)?;
-            if names.is_empty() {
-                println!("No agents yet. Create one with `habitat create`.");
-            }
-            for name in names {
-                let manifest = History::open(root, &name)?.manifest()?;
-                let wake = manifest
-                    .wake_at
-                    .map(|at| format!(" until {at}"))
-                    .unwrap_or_default();
-                println!("{name:<24} {:?}{wake}", manifest.state);
-            }
-        }
+        Command::List => tree::print_tree(root)?,
         Command::Status { name } => {
             let history = History::open(root, &name)?;
             let manifest = history.manifest()?;
@@ -695,6 +757,23 @@ fn execute(command: Command, root: &std::path::Path) -> Result<ExitCode, Box<dyn
                     .map(|(k, v)| format!("{k}={}", clip(v, 40)))
                     .collect();
                 println!("Inputs:   {}", list.join(", "));
+            }
+            if let Some(parent) = &manifest.parent {
+                println!("Parent:   {parent}");
+            }
+            let children = History::children(root, &name)?;
+            if !children.is_empty() {
+                let list: Vec<String> = children
+                    .iter()
+                    .map(|c| {
+                        let state = History::open(root, c)
+                            .and_then(|h| h.manifest())
+                            .map(|m| format!("{:?}", m.state))
+                            .unwrap_or_else(|_| "?".into());
+                        format!("{c} ({state})")
+                    })
+                    .collect();
+                println!("Children: {}", list.join(", "));
             }
             if !matches!(
                 manifest.state,
@@ -758,6 +837,10 @@ fn execute(command: Command, root: &std::path::Path) -> Result<ExitCode, Box<dyn
                 "Spent:    ${spent:.4} of ${:.2} on {calls} model calls{note}",
                 manifest.limits.budget_usd
             );
+            let set_aside = habitat_core::history::set_aside_usd(&records);
+            if set_aside > 0.0 {
+                println!("Set aside: ${set_aside:.2} for its children");
+            }
         }
         Command::Memory { name } => {
             let history = History::open(root, &name)?;
@@ -945,16 +1028,17 @@ fn execute(command: Command, root: &std::path::Path) -> Result<ExitCode, Box<dyn
                 &[LifecycleState::Retired, LifecycleState::Moving],
                 "retire",
             )?;
-            let legacy = lifecycle::compose_legacy(
-                &manifest,
-                &history.records()?,
+            let path = tree::retire(
+                root,
+                &mut history,
                 Ending::RetiredByOwner(reason.as_deref()),
-                &history.dir().join("workspace"),
-                &when::format(when::now()),
-            );
-            let path = history.retire(&legacy)?;
-            Grants::open(&grants_path(root))?.revoke(&mut history, None, "retired")?;
+            )?;
             println!("`{name}` is retired. Its legacy: {}", path.display());
+            for line in
+                tree::stop_children(root, &name, &format!("its parent `{name}` was retired"))?
+            {
+                println!("{line}");
+            }
         }
         Command::Move {
             name,
@@ -963,6 +1047,9 @@ fn execute(command: Command, root: &std::path::Path) -> Result<ExitCode, Box<dyn
             recipients,
             no_encrypt,
         } => {
+            if let Some(why) = tree::holds_move(root, &History::open(root, &name)?.manifest()?)? {
+                return Err(format!("cannot move `{name}`: {why}").into());
+            }
             if let Some(target) = remote::SshTarget::parse(&to) {
                 if no_encrypt || !recipients.is_empty() {
                     return Err("over SSH the agent is always sealed to the keys of both machines; drop --recipient and --no-encrypt".into());
@@ -1022,6 +1109,9 @@ fn execute(command: Command, root: &std::path::Path) -> Result<ExitCode, Box<dyn
             write,
             secret,
             mcp,
+            spawn,
+            max_children,
+            max_depth,
         } => {
             let mut history = History::open(root, &name)?;
             let manifest = history.manifest()?;
@@ -1044,13 +1134,57 @@ fn execute(command: Command, root: &std::path::Path) -> Result<ExitCode, Box<dyn
                 )
                 .into());
             }
-            let wanted = permissions(shell, browser, &read, &write, &secret, &mcp)?;
+            let mut wanted = permissions(shell, browser, &read, &write, &secret, &mcp)?;
+            let mut grants = Grants::open(&grants_path(root))?;
+            let parent = tree::parent_of(root, &manifest);
+            if spawn {
+                // A child's defaults are its parent's: as many children, one level less.
+                let (children, levels) = parent
+                    .as_ref()
+                    .and_then(|(_, id)| grants.spawn_of(id))
+                    .map_or((tree::DEFAULT_CHILDREN, tree::DEFAULT_DEPTH), |(c, d)| {
+                        (c, d.saturating_sub(1))
+                    });
+                let depth = max_depth.unwrap_or(levels);
+                if depth == 0 {
+                    return Err(match &parent {
+                        Some((p, _)) => format!(
+                            "`{name}` cannot get spawn: it works for `{p}`, whose children may not spawn"
+                        ),
+                        None => "--max-depth must be at least 1".to_owned(),
+                    }
+                    .into());
+                }
+                wanted.push(Permission::Spawn {
+                    children: max_children.unwrap_or(children),
+                    depth,
+                });
+            }
             if wanted.is_empty() {
                 return Err(
-                    "say what to grant: --shell, --browser, --read DIR, --write DIR, --secret NAME or --mcp NAME".into(),
+                    "say what to grant: --shell, --browser, --read DIR, --write DIR, --secret NAME, --mcp NAME or --spawn".into(),
                 );
             }
-            let mut grants = Grants::open(&grants_path(root))?;
+            if let Some((parent, parent_id)) = &parent
+                && let Some(over) = wanted.iter().find(|p| !grants.covers(parent_id, p))
+            {
+                return Err(format!(
+                    "`{name}` cannot get {over}: it works for `{parent}`, and a child never holds more than its parent"
+                )
+                .into());
+            }
+            if spawn {
+                // A new spawn permission replaces the old one.
+                let old: Vec<Permission> = grants
+                    .of(&manifest.agent_id.0)
+                    .iter()
+                    .map(|g| g.permission.clone())
+                    .filter(|p| matches!(p, Permission::Spawn { .. }) && !wanted.contains(p))
+                    .collect();
+                if !old.is_empty() {
+                    grants.revoke(&mut history, Some(&old), "replaced")?;
+                }
+            }
             let added = grants.grant(&mut history, &wanted, &host_label())?;
             if added.is_empty() {
                 println!("`{name}` already had those permissions.");
@@ -1058,9 +1192,11 @@ fn execute(command: Command, root: &std::path::Path) -> Result<ExitCode, Box<dyn
                 for permission in &added {
                     println!("granted  {permission}");
                 }
-                eprintln!(
-                    "note: on this machine `{name}` now acts as you for these. Pages and files it reads can try to steer it; grant only what its task needs."
-                );
+                if added.iter().any(|p| !matches!(p, Permission::Spawn { .. })) {
+                    eprintln!(
+                        "note: on this machine `{name}` now acts as you for these. Pages and files it reads can try to steer it; grant only what its task needs."
+                    );
+                }
             }
         }
         Command::Revoke {
@@ -1071,10 +1207,17 @@ fn execute(command: Command, root: &std::path::Path) -> Result<ExitCode, Box<dyn
             write,
             secret,
             mcp,
+            spawn,
         } => {
             let mut history = History::open(root, &name)?;
-            let wanted = permissions(shell, browser, &read, &write, &secret, &mcp)?;
+            let mut wanted = permissions(shell, browser, &read, &write, &secret, &mcp)?;
             let mut grants = Grants::open(&grants_path(root))?;
+            if spawn {
+                let id = history.manifest()?.agent_id.0;
+                if let Some((children, depth)) = grants.spawn_of(&id) {
+                    wanted.push(Permission::Spawn { children, depth });
+                }
+            }
             let which = (!wanted.is_empty()).then_some(wanted.as_slice());
             let removed = grants.revoke(&mut history, which, "revoked by its owner")?;
             if removed.is_empty() {
@@ -1082,6 +1225,9 @@ fn execute(command: Command, root: &std::path::Path) -> Result<ExitCode, Box<dyn
             }
             for permission in &removed {
                 println!("revoked  {permission}");
+            }
+            for line in tree::prune(root, &mut grants, &name)? {
+                println!("{line}");
             }
         }
         Command::Mcp { action } => mcp_command(root, action)?,
@@ -1311,6 +1457,143 @@ fn move_over_ssh(
     }
 }
 
+/// What `create` and `spawn` make an agent from: flags, a definition, or both.
+#[derive(Debug, Default)]
+struct NewAgent {
+    from: Option<PathBuf>,
+    goal: Option<String>,
+    done: Option<String>,
+    budget: Option<f64>,
+    ttl_days: Option<u32>,
+    mind: Option<String>,
+    allow_domains: Vec<String>,
+    inputs: Vec<String>,
+}
+
+/// What an agent gets when neither its flags nor its definition say.
+#[derive(Debug)]
+struct Defaults {
+    budget_usd: f64,
+    ttl_days: u32,
+    mind: Option<String>,
+}
+
+impl Default for Defaults {
+    fn default() -> Self {
+        Self {
+            budget_usd: 10.0,
+            ttl_days: 30,
+            mind: None,
+        }
+    }
+}
+
+/// An agent ready to be created.
+#[derive(Debug)]
+struct Prepared {
+    goal: Goal,
+    limits: Limits,
+    /// Its definition, inputs filled in and domains saved.
+    text: Option<String>,
+    /// The definition as it was read, inputs filled in.
+    def: AgentDefinition,
+    mind: Option<String>,
+    inputs: std::collections::BTreeMap<String, String>,
+}
+
+/// Reads and checks everything an agent is made from, before anything is
+/// created. The inner error is a usage message (exit code 2).
+fn prepare_agent(
+    spec: NewAgent,
+    defaults: &Defaults,
+) -> Result<Result<Prepared, String>, Box<dyn Error>> {
+    // Check every input before creating anything.
+    let values = parse_inputs(&spec.inputs)?;
+    let (text, def) = match &spec.from {
+        Some(path) => {
+            let raw = read_definition(path)?;
+            let declared = AgentDefinition::parse(&raw)
+                .map_err(|e| format!("{}: {e}", path.display()))?
+                .inputs;
+            check_inputs(declared.as_deref(), &values)?;
+            let text = definition::fill_inputs(&raw, &values)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            let def =
+                AgentDefinition::parse(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+            (Some(text), def)
+        }
+        None => (None, AgentDefinition::default()),
+    };
+    let goal = spec
+        .goal
+        .map(|g| definition::fill_inputs(&g, &values))
+        .transpose()?;
+    let done = spec
+        .done
+        .map(|d| definition::fill_inputs(&d, &values))
+        .transpose()?;
+    let (Some(objective), Some(done_when)) =
+        (goal.or(def.goal.clone()), done.or(def.done_when.clone()))
+    else {
+        return Ok(Err(
+            "an agent needs a goal and a done condition. Pass --goal and --done, \
+             or set `goal` and `done_when` in the definition's frontmatter."
+                .into(),
+        ));
+    };
+    let mind = spec.mind.or(def.mind.clone()).or(defaults.mind.clone());
+    if let Some(spec) = &mind {
+        Minds::from_spec_with(spec, |_| Some(String::new()))?;
+    }
+    let limits = Limits {
+        budget_usd: spec
+            .budget
+            .or(def.budget_usd)
+            .unwrap_or(defaults.budget_usd),
+        ttl_days: spec.ttl_days.or(def.ttl_days).unwrap_or(defaults.ttl_days),
+    };
+    let text = if spec.allow_domains.is_empty() {
+        text
+    } else {
+        check_domains(&spec.allow_domains)?;
+        Some(definition::with_list(
+            text.as_deref().unwrap_or(""),
+            "allow_domains",
+            &spec.allow_domains,
+        ))
+    };
+    Ok(Ok(Prepared {
+        goal: Goal {
+            objective,
+            done_when,
+        },
+        limits,
+        text,
+        def,
+        mind,
+        inputs: values,
+    }))
+}
+
+/// Creates the agent: its history, definition, mind and inputs.
+fn make_agent(
+    root: &std::path::Path,
+    name: &str,
+    made: &Prepared,
+) -> Result<History, Box<dyn Error>> {
+    let mut history = History::create(root, name, made.goal.clone(), made.limits.clone())?;
+    if let Some(text) = &made.text {
+        history.set_instructions(text)?;
+    }
+    if let Some(spec) = &made.mind {
+        history.set_mind(spec)?;
+    }
+    if !made.inputs.is_empty() {
+        history.set_inputs(made.inputs.clone())?;
+    }
+    Ok(history)
+}
+
 /// `name=value` pairs from `--input`, by name.
 fn parse_inputs(
     pairs: &[String],
@@ -1512,6 +1795,7 @@ fn grant_again(name: &str, permission: &str) -> String {
         "mcp" => {
             format!("habitat mcp add {value} -- COMMAND, then habitat grant {name} --mcp {value}")
         }
+        "spawn" => format!("habitat grant {name} --spawn"),
         _ => format!("{permission} (give it again with `habitat grant`)"),
     }
 }
@@ -1771,6 +2055,15 @@ fn run_agent(
             }
         },
         _ => {}
+    }
+    if let Some(reason) = lifecycle::stop_request(history.dir()) {
+        let path = tree::retire(root, &mut history, Ending::Stopped(&reason))?;
+        println!(
+            "`{name}` was asked to stop: {reason}. It is retired; its legacy: {}",
+            path.display()
+        );
+        stop_tree_below(root, name, "was stopped");
+        return Ok(ExitCode::SUCCESS);
     }
     let Some(spec) = mind.or(manifest.mind.clone()) else {
         eprintln!(
@@ -2180,6 +2473,18 @@ fn run_agent(
                 "Goal met. `{name}` is now retired.\n{summary}\nLegacy: {}",
                 root.join(name).join("legacy.md").display()
             );
+            stop_tree_below(root, name, "met its goal");
+            Ok(ExitCode::SUCCESS)
+        }
+        AgentEnd::Stopped { reason } => {
+            drop(runner);
+            let mut history = History::open(root, name)?;
+            let path = tree::retire(root, &mut history, Ending::Stopped(&reason))?;
+            println!(
+                "`{name}` stopped: {reason}. It is retired; its legacy: {}",
+                path.display()
+            );
+            stop_tree_below(root, name, "was stopped");
             Ok(ExitCode::SUCCESS)
         }
         AgentEnd::Sleeping { until } => {
@@ -2192,6 +2497,19 @@ fn run_agent(
             );
             Ok(ExitCode::from(3))
         }
+    }
+}
+
+/// Stops the agents below `name` after it ended (`what`: "met its goal",
+/// "was stopped"), printing what happened to each.
+fn stop_tree_below(root: &std::path::Path, name: &str, what: &str) {
+    match tree::stop_children(root, name, &format!("its parent `{name}` {what}")) {
+        Ok(lines) => {
+            for line in lines {
+                println!("{line}");
+            }
+        }
+        Err(e) => eprintln!("warning: could not stop the agents `{name}` spawned: {e}"),
     }
 }
 
@@ -2502,6 +2820,10 @@ fn summarize(record: &Record) -> String {
         LogEntry::Revoked { permission, reason } => {
             format!("revoked    {permission}: {reason}")
         }
+        LogEntry::Spawned {
+            child, budget_usd, ..
+        } => format!("spawned    `{child}` with ${budget_usd:.2} of its budget"),
+        LogEntry::SpawnedBy { parent, .. } => format!("spawned by `{parent}`"),
     };
     format!("{:>5}  {}  {detail}", record.seq, record.at)
 }
@@ -2563,6 +2885,13 @@ fn end_if_expired(root: &std::path::Path, name: &str) -> Result<bool, Box<dyn Er
     );
     history.retire(&legacy)?;
     Grants::open(&grants_path(root))?.revoke(&mut history, None, "its lifetime ended")?;
+    for line in tree::stop_children(
+        root,
+        name,
+        &format!("its parent `{name}` reached the end of its lifetime"),
+    )? {
+        println!("{line}");
+    }
     Ok(true)
 }
 
@@ -3234,6 +3563,9 @@ mod tests {
             write: Vec::new(),
             secret: vec!["github".into()],
             mcp: Vec::new(),
+            spawn: false,
+            max_children: None,
+            max_depth: None,
         };
         let err = run(grant()).unwrap_err();
         assert!(
@@ -3301,6 +3633,9 @@ mod tests {
             write: Vec::new(),
             secret: Vec::new(),
             mcp: Vec::new(),
+            spawn: false,
+            max_children: None,
+            max_depth: None,
         };
         assert!(run(grant(false, Vec::new())).is_err(), "nothing to grant");
         assert!(run(grant(false, vec![home.path().join("missing")])).is_err());
@@ -3327,6 +3662,7 @@ mod tests {
                 write: Vec::new(),
                 secret: Vec::new(),
                 mcp: Vec::new(),
+                spawn: false,
             })
             .unwrap(),
             ExitCode::SUCCESS
@@ -3853,5 +4189,281 @@ mod tests {
             ttl_days: None,
         };
         assert_eq!(execute(incomplete, root.path()).unwrap(), ExitCode::from(2));
+    }
+
+    fn spawn_of(parent: &str, name: Option<&str>, budget: Option<f64>, shell: bool) -> Command {
+        Command::Spawn {
+            parent: parent.into(),
+            name: name.map(Into::into),
+            from: None,
+            goal: Some("Check one city".into()),
+            done: Some("Its weather is in report.md".into()),
+            budget,
+            ttl_days: None,
+            mind: None,
+            allow_domains: Vec::new(),
+            inputs: Vec::new(),
+            shell,
+            browser: false,
+            read: Vec::new(),
+            write: Vec::new(),
+            secret: Vec::new(),
+            mcp: Vec::new(),
+            spawn: false,
+            max_children: None,
+            max_depth: None,
+        }
+    }
+
+    fn grant_of(name: &str, shell: bool, spawn: bool, max_children: Option<u32>) -> Command {
+        Command::Grant {
+            name: name.into(),
+            shell,
+            browser: false,
+            read: Vec::new(),
+            write: Vec::new(),
+            secret: Vec::new(),
+            mcp: Vec::new(),
+            spawn,
+            max_children,
+            max_depth: None,
+        }
+    }
+
+    fn lead(root: &std::path::Path, domains: Vec<String>) {
+        let created = execute(
+            Command::Create {
+                name: Some("lead".into()),
+                from: None,
+                goal: Some("Report the weather of five cities".into()),
+                done: Some("report.md has all five".into()),
+                budget: Some(2.0),
+                ttl_days: Some(7),
+                mind: Some("openrouter/vendor/model".into()),
+                allow_domains: domains,
+                inputs: Vec::new(),
+            },
+            root,
+        );
+        assert_eq!(created.unwrap(), ExitCode::SUCCESS);
+    }
+
+    #[test]
+    fn a_parent_spawns_children_with_part_of_its_budget_and_no_more_than_it_holds() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("agents");
+        let run = |command: Command| execute(command, &root);
+        lead(&root, vec!["api.weather.example".into()]);
+
+        let err = run(spawn_of("lead", Some("w1"), Some(0.5), false)).unwrap_err();
+        assert!(
+            err.to_string().contains("habitat grant lead --spawn"),
+            "{err}"
+        );
+        assert_eq!(
+            run(grant_of("lead", false, true, Some(2))).unwrap(),
+            ExitCode::SUCCESS
+        );
+
+        let err = run(spawn_of("lead", Some("w1"), Some(0.5), true)).unwrap_err();
+        assert!(err.to_string().contains("cannot get shell"), "{err}");
+        let err = run(spawn_of("lead", Some("w1"), Some(5.0), false)).unwrap_err();
+        assert!(err.to_string().contains("$2.00 left"), "{err}");
+
+        assert_eq!(
+            run(spawn_of("lead", Some("w1"), Some(0.5), false)).unwrap(),
+            ExitCode::SUCCESS
+        );
+        // Again by name: nothing new, so a script can run twice.
+        assert_eq!(
+            run(spawn_of("lead", Some("w1"), Some(0.5), false)).unwrap(),
+            ExitCode::SUCCESS
+        );
+        // Without a name or budget: numbered, and $1 by default.
+        assert_eq!(
+            run(spawn_of("lead", None, None, false)).unwrap(),
+            ExitCode::SUCCESS
+        );
+        let err = run(spawn_of("lead", Some("w3"), None, false)).unwrap_err();
+        assert!(err.to_string().contains("the 2 children it may"), "{err}");
+
+        let manifest = |name: &str| History::open(&root, name).unwrap().manifest().unwrap();
+        let w1 = History::open(&root, "w1").unwrap();
+        assert_eq!(w1.manifest().unwrap().parent.as_deref(), Some("lead"));
+        assert_eq!(w1.manifest().unwrap().limits.budget_usd, 0.5);
+        assert_eq!(
+            w1.manifest().unwrap().limits.ttl_days,
+            7,
+            "its parent's days left"
+        );
+        assert_eq!(
+            w1.manifest().unwrap().mind.as_deref(),
+            Some("openrouter/vendor/model"),
+            "its parent's mind"
+        );
+        let def = AgentDefinition::parse(&w1.instructions().unwrap().unwrap()).unwrap();
+        assert_eq!(
+            def.allow_domains,
+            Some(vec!["api.weather.example".to_owned()]),
+            "its parent's domains"
+        );
+        assert_eq!(manifest("lead-child-2").limits.budget_usd, 1.0);
+        assert_eq!(
+            habitat_core::history::set_aside_usd(
+                &History::open(&root, "lead").unwrap().records().unwrap()
+            ),
+            1.5
+        );
+
+        // A tree moves as a whole or not at all, for now.
+        let err = run(Command::Move {
+            name: "lead".into(),
+            to: home.path().join("lead.habitat").display().to_string(),
+            install: false,
+            recipients: Vec::new(),
+            no_encrypt: true,
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("children still working"), "{err}");
+
+        // A running child is asked to stop; the others stop now.
+        let running = History::open(&root, "lead-child-2").unwrap();
+        let held = lock_run(&running).unwrap();
+        assert_eq!(
+            run(Command::Retire {
+                name: "lead".into(),
+                reason: None,
+            })
+            .unwrap(),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(manifest("w1").state, LifecycleState::Retired);
+        let legacy = std::fs::read_to_string(root.join("w1").join("legacy.md")).unwrap();
+        assert!(
+            legacy.contains("**Stopped** before meeting its goal: its parent `lead` was retired"),
+            "{legacy}"
+        );
+        assert_ne!(manifest("lead-child-2").state, LifecycleState::Retired);
+        assert_eq!(
+            lifecycle::stop_request(running.dir()).as_deref(),
+            Some("its parent `lead` was retired")
+        );
+        drop(held);
+    }
+
+    #[test]
+    fn permissions_taken_from_a_parent_are_taken_from_its_children() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("agents");
+        let run = |command: Command| execute(command, &root);
+        lead(&root, Vec::new());
+        assert_eq!(
+            run(grant_of("lead", true, true, None)).unwrap(),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            run(spawn_of("lead", Some("w1"), Some(0.5), true)).unwrap(),
+            ExitCode::SUCCESS
+        );
+        // The owner cannot give a child more than its parent holds.
+        let mut browser = grant_of("w1", false, false, None);
+        if let Command::Grant { browser: b, .. } = &mut browser {
+            *b = true;
+        }
+        let err = run(browser).unwrap_err();
+        assert!(err.to_string().contains("works for `lead`"), "{err}");
+        let err = run(grant_of("w1", false, true, Some(50))).unwrap_err();
+        assert!(err.to_string().contains("cannot get spawn"), "{err}");
+        assert_eq!(
+            run(grant_of("w1", false, true, None)).unwrap(),
+            ExitCode::SUCCESS,
+            "10 children, 1 level: within its parent's"
+        );
+
+        let id = |name: &str| {
+            History::open(&root, name)
+                .unwrap()
+                .manifest()
+                .unwrap()
+                .agent_id
+                .0
+        };
+        let grants = Grants::open(&home.path().join("grants.json")).unwrap();
+        assert!(grants.allows(&id("w1"), &Permission::Shell));
+        assert_eq!(grants.spawn_of(&id("w1")), Some((10, 1)));
+
+        assert_eq!(
+            run(Command::Revoke {
+                name: "lead".into(),
+                shell: true,
+                browser: false,
+                read: Vec::new(),
+                write: Vec::new(),
+                secret: Vec::new(),
+                mcp: Vec::new(),
+                spawn: false,
+            })
+            .unwrap(),
+            ExitCode::SUCCESS
+        );
+        let grants = Grants::open(&home.path().join("grants.json")).unwrap();
+        assert!(!grants.allows(&id("w1"), &Permission::Shell), "pruned");
+        assert_eq!(grants.spawn_of(&id("w1")), Some((10, 1)), "still covered");
+        let log = History::open(&root, "w1").unwrap().records().unwrap();
+        assert!(log.iter().any(|r| matches!(
+            &r.entry,
+            LogEntry::Revoked { reason, .. } if reason == "its parent `lead` no longer holds it"
+        )));
+    }
+
+    #[test]
+    fn a_child_asked_to_stop_retires_instead_of_running() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("agents");
+        lead(&root, Vec::new());
+        assert_eq!(
+            execute(grant_of("lead", false, true, None), &root).unwrap(),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            execute(spawn_of("lead", Some("w1"), Some(0.5), false), &root).unwrap(),
+            ExitCode::SUCCESS
+        );
+        let history = History::open(&root, "w1").unwrap();
+        lifecycle::request_stop(history.dir(), "its parent `lead` was stopped").unwrap();
+        let limits = RunLimits {
+            max_steps: None,
+            compact_at: None,
+            reasoning: None,
+            body: Some("host".into()),
+            browser: None,
+            memory: None,
+        };
+        let code = run_agent(&root, "w1", None, None, None, limits, Vec::new()).unwrap();
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(history.manifest().unwrap().state, LifecycleState::Retired);
+        assert!(!history.dir().join(lifecycle::STOP_FILE).exists());
+    }
+
+    #[test]
+    fn the_daemon_starts_spawned_children_and_not_their_idle_parent() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("agents");
+        lead(&root, Vec::new());
+        assert_eq!(
+            execute(grant_of("lead", false, true, None), &root).unwrap(),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            execute(spawn_of("lead", Some("w1"), Some(0.5), false), &root).unwrap(),
+            ExitCode::SUCCESS
+        );
+        let mut supervisor = daemon::Supervisor::new(&root, daemon::this_program(), u64::MAX, None);
+        supervisor.serve(Duration::from_secs(60), true);
+        let log = std::fs::read_to_string(home.path().join("daemon.log")).unwrap();
+        assert!(log.contains("`w1` starts, spawned by `lead`"), "{log}");
+        assert!(!log.contains("`lead` wakes"), "{log}");
+        let w1 = History::open(&root, "w1").unwrap().manifest().unwrap();
+        assert_eq!(w1.state, LifecycleState::Working, "not started again");
     }
 }

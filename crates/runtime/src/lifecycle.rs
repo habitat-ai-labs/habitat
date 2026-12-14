@@ -69,6 +69,22 @@ pub fn current_chapter(records: &[Record]) -> Chapter {
     }
 }
 
+/// File in an agent's folder that asks it to stop: a running agent checks
+/// for it before each step, and retires with the reason written in it.
+pub const STOP_FILE: &str = "stop";
+
+/// Asks the agent whose folder is `dir` to stop, for `reason`.
+pub fn request_stop(dir: &Path, reason: &str) -> std::io::Result<()> {
+    std::fs::write(dir.join(STOP_FILE), reason)
+}
+
+/// Why the agent whose folder is `dir` was asked to stop, if it was.
+pub fn stop_request(dir: &Path) -> Option<String> {
+    std::fs::read_to_string(dir.join(STOP_FILE))
+        .ok()
+        .map(|reason| reason.trim().to_owned())
+}
+
 fn step_of(entry: &LogEntry) -> Option<u64> {
     match entry {
         LogEntry::StepIntent { step, .. }
@@ -86,6 +102,8 @@ pub enum Ending<'a> {
     RetiredByOwner(Option<&'a str>),
     /// Its lifetime of this many days ended before it met its goal.
     LifetimeEnded(u32),
+    /// It was stopped with the agent that spawned it; says why.
+    Stopped(&'a str),
 }
 
 /// Writes the agent's legacy as Markdown.
@@ -126,6 +144,7 @@ pub fn compose_legacy(
             "**Its lifetime ended** after {days} day{} without meeting its goal.",
             if days == 1 { "" } else { "s" }
         ),
+        Ending::Stopped(reason) => format!("**Stopped** before meeting its goal: {reason}"),
     };
 
     let mut out = format!(

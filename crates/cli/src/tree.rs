@@ -1,0 +1,456 @@
+//! Agents that spawn agents: a parent and its children on one machine.
+//!
+//! A child is an agent like any other, with its own history, workspace and
+//! body, that works for its parent. The runtime keeps three promises about
+//! a tree, whoever drives it (the owner, the developer's code, later the
+//! model itself):
+//!
+//! - a child never holds more than its parent: the same permissions or
+//!   narrower ones, and domains the parent reaches;
+//! - a child's budget is set aside from its parent's, so a tree never
+//!   spends more than its owner gave the first agent;
+//! - when a parent stops (retired, finished, out of time), its children stop
+//!   too, so no orphan is left working.
+//!
+//! See `docs/guides/orchestration.md`.
+
+use crate::{
+    Defaults, NewAgent, Prepared, grants_path, host_label, lock_run, make_agent, prepare_agent,
+    reach, refuse_if,
+};
+use habitat_core::definition::{self, AgentDefinition};
+use habitat_core::grants::{Grants, Permission};
+use habitat_core::history::{self, History, Manifest};
+use habitat_core::{LifecycleState, LogEntry, when};
+use habitat_runtime::lifecycle::{self, Ending};
+use std::error::Error;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+/// Children an agent may spawn when `habitat grant --spawn` does not say.
+pub const DEFAULT_CHILDREN: u32 = 10;
+/// Levels below an agent when `habitat grant --spawn` does not say: its
+/// children, and theirs.
+pub const DEFAULT_DEPTH: u32 = 2;
+/// A child's budget when neither its flags nor its definition say, at most
+/// what its parent has left.
+pub const DEFAULT_CHILD_BUDGET_USD: f64 = 1.0;
+
+/// What the child may do beyond its workspace: each must be covered by
+/// what its parent holds.
+#[derive(Debug, Default)]
+pub struct ChildReach {
+    pub permissions: Vec<Permission>,
+    /// Let it spawn its own children: how many and how many levels, by
+    /// default as many as its parent and one level less.
+    pub spawn: Option<(Option<u32>, Option<u32>)>,
+}
+
+/// `habitat spawn`: makes a child for `parent`.
+pub fn spawn(
+    root: &Path,
+    parent: &str,
+    name: Option<String>,
+    spec: NewAgent,
+    reach_wanted: ChildReach,
+) -> Result<ExitCode, Box<dyn Error>> {
+    let mut parent_history = History::open(root, parent)?;
+    let parent_manifest = parent_history.manifest()?;
+    refuse_if(
+        &parent_manifest,
+        &[LifecycleState::Retired, LifecycleState::Moving],
+        "spawn a child for",
+    )?;
+    let _lock = lock_run(&parent_history).map_err(|_| {
+        format!("`{parent}` is running right now; spawn its children while it is not running")
+    })?;
+    let parent_id = parent_manifest.agent_id.0.clone();
+    let mut grants = Grants::open(&grants_path(root))?;
+    let Some((most, levels)) = grants.spawn_of(&parent_id) else {
+        return Err(format!(
+            "`{parent}` may not spawn agents. Let it with `habitat grant {parent} --spawn`."
+        )
+        .into());
+    };
+
+    // Spawning a child it already has does nothing, so a script that
+    // spawns by name can run again safely.
+    if let Some(name) = &name
+        && let Ok(existing) = History::open(root, name)
+    {
+        if existing.manifest()?.parent.as_deref() == Some(parent) {
+            println!("`{name}` is already a child of `{parent}`; nothing to do.");
+            return Ok(ExitCode::SUCCESS);
+        }
+        return Err(format!("agent `{name}` already exists").into());
+    }
+
+    let records = parent_history.records()?;
+    let spawned = records
+        .iter()
+        .filter(|r| matches!(r.entry, LogEntry::Spawned { .. }))
+        .count() as u32;
+    if spawned >= most {
+        return Err(format!(
+            "`{parent}` has spawned the {most} children it may. Let it spawn more with \
+             `habitat grant {parent} --spawn --max-children N`."
+        )
+        .into());
+    }
+    let spent: f64 = records
+        .iter()
+        .filter_map(|r| match &r.entry {
+            LogEntry::ModelCall { response, .. } => response["cost_usd"].as_f64(),
+            _ => None,
+        })
+        .sum();
+    let left = parent_manifest.limits.budget_usd - spent - history::set_aside_usd(&records);
+    if left <= 0.0 {
+        return Err(format!(
+            "`{parent}` has no budget left for a child (${:.2} of ${:.2} spent or set aside). \
+             Add to it with `habitat mutate {parent} --add-budget USD`.",
+            parent_manifest.limits.budget_usd - left.max(0.0),
+            parent_manifest.limits.budget_usd
+        )
+        .into());
+    }
+    let days_left = days_left(&parent_history, &parent_manifest)?;
+    let defaults = Defaults {
+        budget_usd: DEFAULT_CHILD_BUDGET_USD.min(left),
+        ttl_days: days_left,
+        mind: parent_manifest.mind.clone(),
+    };
+    let mut made = match prepare_agent(spec, &defaults)? {
+        Ok(made) => made,
+        Err(usage) => {
+            eprintln!("habitat spawn: {usage}");
+            return Ok(ExitCode::from(2));
+        }
+    };
+    let name = name.unwrap_or_else(|| {
+        let base = made.def.name.as_deref().unwrap_or("child");
+        format!("{parent}-{base}-{}", spawned + 1)
+    });
+    if made.limits.budget_usd > left + 1e-9 {
+        return Err(format!(
+            "`{name}` would get ${:.2}, but `{parent}` has ${left:.2} left to give. \
+             Pass a smaller --budget.",
+            made.limits.budget_usd
+        )
+        .into());
+    }
+    let mut notes = Vec::new();
+    if made.limits.ttl_days > days_left {
+        notes.push(format!(
+            "its lifetime is {days_left} day(s), what `{parent}` has left, not {}",
+            made.limits.ttl_days
+        ));
+        made.limits.ttl_days = days_left;
+    }
+    limit_domains(&parent_history, &mut made, &name, parent)?;
+
+    let mut wanted = reach_wanted.permissions;
+    if let Some((children, depth)) = reach_wanted.spawn {
+        wanted.push(Permission::Spawn {
+            children: children.unwrap_or(most),
+            depth: depth.unwrap_or(levels.saturating_sub(1)),
+        });
+    }
+    if let Some(over) = wanted.iter().find(|p| !grants.covers(&parent_id, p)) {
+        let why = match over {
+            Permission::Spawn { .. } if levels <= 1 => format!(
+                "`{parent}` may spawn only one level below it, so its children may not spawn"
+            ),
+            _ => format!("`{parent}` does not hold it"),
+        };
+        return Err(format!(
+            "`{name}` cannot get {over}: a child never holds more than its parent, and {why}."
+        )
+        .into());
+    }
+
+    let mut child = make_agent(root, &name, &made)?;
+    let child_id = child.manifest()?.agent_id.0;
+    child.set_parent(parent, &parent_id)?;
+    parent_history.append(LogEntry::Spawned {
+        child: name.clone(),
+        child_id: child_id.clone(),
+        budget_usd: made.limits.budget_usd,
+    })?;
+    let granted = grants.grant(&mut child, &wanted, &host_label())?;
+
+    println!(
+        "Spawned `{name}` ({child_id}) for `{parent}`, with ${:.2} of its budget; `{parent}` has ${:.2} left.",
+        made.limits.budget_usd,
+        left - made.limits.budget_usd
+    );
+    for permission in &granted {
+        println!("granted  {permission}");
+    }
+    for note in notes {
+        println!("note: {note}");
+    }
+    if made.mind.is_none() {
+        println!(
+            "Next: give it a mind with `habitat set {name} --mind <provider>/<model>`, then the daemon starts it."
+        );
+    } else {
+        println!(
+            "The daemon starts it when there is room (`habitat daemon`), or run it now: habitat run {name}"
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Whole days left in the agent's lifetime, at least one.
+fn days_left(history: &History, manifest: &Manifest) -> Result<u32, Box<dyn Error>> {
+    let start = history.lifetime_start()?;
+    let Some(end) = when::lifetime_end(&start, manifest.limits.ttl_days) else {
+        return Ok(manifest.limits.ttl_days.max(1));
+    };
+    let seconds = (end - when::now()).whole_seconds().max(0) as u64;
+    Ok(seconds.div_ceil(86_400).max(1) as u32)
+}
+
+/// Keeps the child's domains within its parent's: with none of its own, it
+/// gets its parent's; with its own, each must be one its parent reaches.
+fn limit_domains(
+    parent: &History,
+    made: &mut Prepared,
+    name: &str,
+    parent_name: &str,
+) -> Result<(), Box<dyn Error>> {
+    let Some(theirs) = parent
+        .instructions()?
+        .and_then(|text| AgentDefinition::parse(&text).ok())
+        .and_then(|def| def.allow_domains)
+    else {
+        return Ok(());
+    };
+    if theirs.iter().any(|d| d == "*") {
+        return Ok(());
+    }
+    let own = made
+        .text
+        .as_deref()
+        .and_then(|text| AgentDefinition::parse(text).ok())
+        .and_then(|def| def.allow_domains);
+    match own {
+        None => {
+            made.text = Some(definition::with_list(
+                made.text.as_deref().unwrap_or(""),
+                "allow_domains",
+                &theirs,
+            ));
+        }
+        Some(own) => {
+            if let Some(outside) = own.iter().find(|d| !within(d, &theirs)) {
+                return Err(format!(
+                    "`{name}` may reach only what `{parent_name}` reaches ({}); `{outside}` is not among them",
+                    reach(&theirs)
+                )
+                .into());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether `domain` is one of `allowed`, or under one of them.
+fn within(domain: &str, allowed: &[String]) -> bool {
+    let domain = domain.trim_start_matches("*.").to_ascii_lowercase();
+    allowed.iter().any(|a| {
+        let a = a.trim_start_matches("*.").to_ascii_lowercase();
+        a == "*" || domain == a || domain.ends_with(&format!(".{a}"))
+    })
+}
+
+/// Stops every agent below `name`, deepest first. An agent that is not
+/// running is retired now; a running one is asked to stop and retires
+/// before its next step. Returns one line per agent.
+pub fn stop_children(root: &Path, name: &str, reason: &str) -> Result<Vec<String>, Box<dyn Error>> {
+    let mut lines = Vec::new();
+    for child in History::children(root, name)? {
+        let mut history = History::open(root, &child)?;
+        if matches!(
+            history.manifest()?.state,
+            LifecycleState::Retired | LifecycleState::Moving
+        ) {
+            continue;
+        }
+        lines.extend(stop_children(
+            root,
+            &child,
+            &format!("its parent `{child}` was stopped"),
+        )?);
+        match lock_run(&history) {
+            Ok(_lock) => {
+                retire(root, &mut history, Ending::Stopped(reason))?;
+                lines.push(format!("`{child}` stopped: {reason}"));
+            }
+            Err(_) => {
+                lifecycle::request_stop(history.dir(), reason)?;
+                lines.push(format!(
+                    "`{child}` is running; it stops before its next step ({reason})"
+                ));
+            }
+        }
+    }
+    Ok(lines)
+}
+
+/// Retires an agent now with its legacy, and drops its permissions.
+pub fn retire(
+    root: &Path,
+    history: &mut History,
+    ending: Ending<'_>,
+) -> Result<PathBuf, Box<dyn Error>> {
+    let manifest = history.manifest()?;
+    let legacy = lifecycle::compose_legacy(
+        &manifest,
+        &history.records()?,
+        ending,
+        &history.dir().join("workspace"),
+        &when::format(when::now()),
+    );
+    let path = history.retire(&legacy)?;
+    Grants::open(&grants_path(root))?.revoke(history, None, "retired")?;
+    let _ = std::fs::remove_file(history.dir().join(lifecycle::STOP_FILE));
+    Ok(path)
+}
+
+/// The agent's parent and its id, if it has one on this machine.
+pub fn parent_of(root: &Path, manifest: &Manifest) -> Option<(String, String)> {
+    let parent = manifest.parent.as_ref()?;
+    let id = History::open(root, parent)
+        .ok()?
+        .manifest()
+        .ok()?
+        .agent_id
+        .0;
+    Some((parent.clone(), id))
+}
+
+/// After permissions were taken from `name`, takes from its children (and
+/// theirs) what it no longer covers. Returns one line per permission.
+pub fn prune(root: &Path, grants: &mut Grants, name: &str) -> Result<Vec<String>, Box<dyn Error>> {
+    let parent_id = History::open(root, name)?.manifest()?.agent_id.0;
+    let mut lines = Vec::new();
+    for child in History::children(root, name)? {
+        let mut history = History::open(root, &child)?;
+        let child_id = history.manifest()?.agent_id.0;
+        let uncovered: Vec<Permission> = grants
+            .of(&child_id)
+            .iter()
+            .map(|g| g.permission.clone())
+            .filter(|p| !grants.covers(&parent_id, p))
+            .collect();
+        if !uncovered.is_empty() {
+            for permission in grants.revoke(
+                &mut history,
+                Some(&uncovered),
+                &format!("its parent `{name}` no longer holds it"),
+            )? {
+                lines.push(format!("revoked  {permission} from `{child}` too"));
+            }
+        }
+        lines.extend(prune(root, grants, &child)?);
+    }
+    Ok(lines)
+}
+
+/// Why the agent cannot move now, if it cannot: a tree moves as a whole
+/// or not at all, for now.
+pub fn holds_move(root: &Path, manifest: &Manifest) -> Result<Option<String>, Box<dyn Error>> {
+    let live = |name: &str| {
+        History::open(root, name)
+            .and_then(|h| h.manifest())
+            .is_ok_and(|m| !matches!(m.state, LifecycleState::Retired | LifecycleState::Moving))
+    };
+    let working: Vec<String> = History::children(root, &manifest.name)?
+        .into_iter()
+        .filter(|c| live(c))
+        .collect();
+    if !working.is_empty() {
+        return Ok(Some(format!(
+            "`{}` has children still working here ({}); wait for them or retire them before it moves",
+            manifest.name,
+            working.join(", ")
+        )));
+    }
+    if let Some(parent) = &manifest.parent
+        && live(parent)
+    {
+        return Ok(Some(format!(
+            "`{}` works for `{parent}`, which lives on this machine; a child moves only after its parent is done",
+            manifest.name
+        )));
+    }
+    Ok(None)
+}
+
+/// Prints every agent, children under their parent.
+pub fn print_tree(root: &Path) -> Result<(), Box<dyn Error>> {
+    let names = History::list(root)?;
+    if names.is_empty() {
+        println!("No agents yet. Create one with `habitat create`.");
+        return Ok(());
+    }
+    let mut manifests = Vec::new();
+    for name in &names {
+        manifests.push(History::open(root, name)?.manifest()?);
+    }
+    let here = |name: &str| names.iter().any(|n| n == name);
+    for manifest in manifests
+        .iter()
+        .filter(|m| m.parent.as_deref().is_none_or(|p| !here(p)))
+    {
+        print_branch(&manifests, manifest, "", "");
+    }
+    Ok(())
+}
+
+fn print_branch(all: &[Manifest], manifest: &Manifest, lead: &str, indent: &str) {
+    let wake = manifest
+        .wake_at
+        .as_ref()
+        .map(|at| format!(" until {at}"))
+        .unwrap_or_default();
+    let label = format!("{lead}{}", manifest.name);
+    println!("{label:<32} {:?}{wake}", manifest.state);
+    let children: Vec<&Manifest> = all
+        .iter()
+        .filter(|m| m.parent.as_deref() == Some(manifest.name.as_str()))
+        .collect();
+    for (i, child) in children.iter().enumerate() {
+        let last = i + 1 == children.len();
+        let (branch, more) = if last {
+            ("└─ ", "   ")
+        } else {
+            ("├─ ", "│  ")
+        };
+        print_branch(
+            all,
+            child,
+            &format!("{indent}{branch}"),
+            &format!("{indent}{more}"),
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_domain_is_within_the_same_one_or_a_parent_domain() {
+        let allowed = vec!["example.com".to_owned(), "api.other.org".to_owned()];
+        assert!(within("example.com", &allowed));
+        assert!(within("docs.example.com", &allowed));
+        assert!(within("*.example.com", &allowed));
+        assert!(!within("other.org", &allowed));
+        assert!(!within("badexample.com", &allowed));
+        assert!(!within("*", &allowed));
+        assert!(within("anything.net", &["*".to_owned()]));
+    }
+}

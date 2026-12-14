@@ -80,6 +80,13 @@ pub enum AgentEnd {
         /// The last step taken.
         step: u64,
     },
+    /// It was asked to stop (see [`lifecycle::request_stop`]), for example
+    /// because the agent that spawned it stopped. Retiring it is up to the
+    /// caller.
+    Stopped {
+        /// Why.
+        reason: String,
+    },
 }
 
 /// What the loop reports while it works.
@@ -284,6 +291,9 @@ pub fn run(
     loop {
         if step > config.max_steps {
             return Ok(AgentEnd::StepLimit { step: step - 1 });
+        }
+        if let Some(reason) = lifecycle::stop_request(runner.history().dir()) {
+            return Ok(AgentEnd::Stopped { reason });
         }
         let system = format!(
             "{}{}",
@@ -861,6 +871,24 @@ mod tests {
             runner.history().manifest().unwrap().state,
             LifecycleState::Working
         );
+    }
+
+    #[test]
+    fn a_stop_request_ends_the_loop_before_the_next_step() {
+        let root = tempfile::tempdir().unwrap();
+        let mut runner = Runner::new(agent(root.path())).unwrap();
+        let mind = Scripted::new(script());
+        let tools: Vec<Box<dyn Tool>> = vec![Box::new(Counter(Rc::default()))];
+        lifecycle::request_stop(runner.history().dir(), "its parent `lead` was retired").unwrap();
+        let config = AgentConfig::default();
+        let end = run(&mut runner, &mind, &spec(), &tools, &config, &mut |_| {}).unwrap();
+        assert_eq!(
+            end,
+            AgentEnd::Stopped {
+                reason: "its parent `lead` was retired".into()
+            }
+        );
+        assert_eq!(runner.history().last_step().unwrap(), None, "no step taken");
     }
 
     fn memory_script() -> Vec<Vec<(&'static str, Value)>> {

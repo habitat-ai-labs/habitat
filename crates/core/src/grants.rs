@@ -50,6 +50,15 @@ pub enum Permission {
         /// Name in `mcp.json`.
         name: String,
     },
+    /// Spawn child agents (`habitat spawn`), each with part of its budget
+    /// and no more permissions than it holds.
+    Spawn {
+        /// How many children it may spawn in all.
+        children: u32,
+        /// How many levels below it: 1 for children only, 2 for children
+        /// that may spawn their own.
+        depth: u32,
+    },
 }
 
 impl fmt::Display for Permission {
@@ -61,6 +70,11 @@ impl fmt::Display for Permission {
             Permission::Write { path } => write!(f, "write:{}", path.display()),
             Permission::Secret { name } => write!(f, "secret:{name}"),
             Permission::Mcp { name } => write!(f, "mcp:{name}"),
+            Permission::Spawn { children, depth } => {
+                let kids = if *children == 1 { "child" } else { "children" };
+                let levels = if *depth == 1 { "level" } else { "levels" };
+                write!(f, "spawn:{children} {kids}, {depth} {levels}")
+            }
         }
     }
 }
@@ -201,6 +215,29 @@ impl Grants {
             .any(|g| &g.permission == permission)
     }
 
+    /// How many children and levels the agent may spawn, if it may.
+    pub fn spawn_of(&self, agent_id: &str) -> Option<(u32, u32)> {
+        self.of(agent_id).iter().find_map(|g| match g.permission {
+            Permission::Spawn { children, depth } => Some((children, depth)),
+            _ => None,
+        })
+    }
+
+    /// Whether a child of this agent may hold `permission`. A child never
+    /// holds more than its parent: the same permissions or narrower ones (a
+    /// folder inside a granted one, read instead of write, fewer children,
+    /// at least one level less).
+    pub fn covers(&self, agent_id: &str, permission: &Permission) -> bool {
+        match permission {
+            Permission::Read { path } => self.allows_path(agent_id, path, false),
+            Permission::Write { path } => self.allows_path(agent_id, path, true),
+            Permission::Spawn { children, depth } => self
+                .spawn_of(agent_id)
+                .is_some_and(|(most, levels)| children <= &most && depth < &levels),
+            other => self.allows(agent_id, other),
+        }
+    }
+
     /// The secrets the agent was granted, by name.
     pub fn secrets_of(&self, agent_id: &str) -> Vec<String> {
         self.of(agent_id)
@@ -309,6 +346,42 @@ mod tests {
             },
         )
         .unwrap()
+    }
+
+    #[test]
+    fn a_child_is_covered_only_by_what_its_parent_holds() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let inner = dir.path().join("inner");
+        fs::create_dir(&inner).unwrap();
+        let mut history = agent(root.path());
+        let id = history.manifest().unwrap().agent_id.0;
+        let mut grants = Grants::open(&root.path().join("grants.json")).unwrap();
+        grants
+            .grant(
+                &mut history,
+                &[
+                    Permission::Shell,
+                    Permission::folder(dir.path(), false).unwrap(),
+                    Permission::Spawn {
+                        children: 5,
+                        depth: 2,
+                    },
+                ],
+                "local:test",
+            )
+            .unwrap();
+
+        assert!(grants.covers(&id, &Permission::Shell));
+        assert!(!grants.covers(&id, &Permission::Browser));
+        assert!(grants.covers(&id, &Permission::folder(&inner, false).unwrap()));
+        assert!(!grants.covers(&id, &Permission::folder(&inner, true).unwrap()));
+        let spawn = |children, depth| Permission::Spawn { children, depth };
+        assert!(grants.covers(&id, &spawn(5, 1)));
+        assert!(!grants.covers(&id, &spawn(6, 1)), "more children");
+        assert!(!grants.covers(&id, &spawn(2, 2)), "as many levels");
+        assert_eq!(grants.spawn_of(&id), Some((5, 2)));
+        assert_eq!(spawn(5, 2).to_string(), "spawn:5 children, 2 levels");
     }
 
     #[test]

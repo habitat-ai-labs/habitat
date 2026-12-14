@@ -131,6 +131,14 @@ pub enum LogEntry {
     Granted { permission: String, body: String },
     /// A permission was taken away.
     Revoked { permission: String, reason: String },
+    /// This agent made a child agent and set aside part of its budget for it.
+    Spawned {
+        child: String,
+        child_id: String,
+        budget_usd: f64,
+    },
+    /// This agent was made by a parent agent, which it works for.
+    SpawnedBy { parent: String, parent_id: String },
 }
 
 /// Errors from core types.
