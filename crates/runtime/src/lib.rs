@@ -641,6 +641,7 @@ mod tests {
                 stop_reason: None,
                 reasoning: None,
                 reasoning_details: None,
+                failed_over: Vec::new(),
             })
         }
     }

@@ -191,6 +191,10 @@ pub struct ModelResponse {
     /// Provider-specific reasoning blocks, kept to pass back on later turns.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_details: Option<Value>,
+    /// Minds of a [`Minds`] chain that failed before this one answered, as
+    /// `spec: error`, so the history says why another mind answered.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failed_over: Vec<String>,
 }
 
 /// What a provider answered, before cost is applied.
@@ -258,6 +262,9 @@ pub enum MindError {
         /// Error message from the provider.
         message: String,
     },
+    /// Every mind of a [`Minds`] chain failed.
+    #[error("every mind failed: {0}")]
+    AllFailed(String),
     /// The answer did not have the expected shape.
     #[error("unexpected answer from {provider}: {message}")]
     BadResponse {
@@ -295,6 +302,21 @@ impl Provider {
             Provider::Ollama => "ollama",
         }
     }
+}
+
+/// What a provider publishes about a model.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ModelLimits {
+    /// Its context window, in tokens.
+    pub context: Option<u64>,
+    /// The most tokens one answer may have.
+    pub max_output: Option<u64>,
+}
+
+/// The output limit for each answer when the agent does not set one: what
+/// the model allows, up to 16384, or 8192 when the provider does not say.
+pub fn default_max_tokens(published: Option<u64>) -> u32 {
+    published.map_or(8192, |p| p.clamp(1024, 16384) as u32)
 }
 
 /// A mind reached over HTTP.
@@ -417,8 +439,15 @@ impl HttpMind {
     /// Today only OpenRouter does (`GET /models`); other providers return
     /// `None` and the size can be set in the agent's definition.
     pub fn context_window(&self) -> Option<u64> {
+        self.limits().context
+    }
+
+    /// What the provider publishes about the model: its context window and
+    /// the most tokens one answer may have. Today only OpenRouter publishes
+    /// them (`GET /models`); for other providers both are `None`.
+    pub fn limits(&self) -> ModelLimits {
         if self.provider != Provider::OpenRouter {
-            return None;
+            return ModelLimits::default();
         }
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(20)))
@@ -430,19 +459,33 @@ impl HttpMind {
             if let Some(key) = &self.api_key {
                 request = request.header("authorization", format!("Bearer {key}"));
             }
-            let page: Value = request.call().ok()?.body_mut().read_json().ok()?;
-            if let Some(model) = page["data"]
-                .as_array()?
+            let Some(page) = request
+                .call()
+                .ok()
+                .and_then(|mut r| r.body_mut().read_json::<Value>().ok())
+            else {
+                return ModelLimits::default();
+            };
+            let Some(models) = page["data"].as_array() else {
+                return ModelLimits::default();
+            };
+            if let Some(model) = models
                 .iter()
                 .find(|m| m["id"].as_str() == Some(self.model.as_str()))
             {
-                return model["context_length"]
-                    .as_u64()
-                    .or_else(|| model["top_provider"]["context_length"].as_u64());
+                return ModelLimits {
+                    context: model["context_length"]
+                        .as_u64()
+                        .or_else(|| model["top_provider"]["context_length"].as_u64()),
+                    max_output: model["top_provider"]["max_completion_tokens"].as_u64(),
+                };
             }
-            url = page["links"]["next"].as_str()?.to_owned();
+            match page["links"]["next"].as_str() {
+                Some(next) => url = next.to_owned(),
+                None => return ModelLimits::default(),
+            }
         }
-        None
+        ModelLimits::default()
     }
 
     /// True if the provider reports the cost of each call itself.
@@ -752,7 +795,122 @@ impl Mind for HttpMind {
             stop_reason: parsed.stop_reason,
             reasoning: parsed.reasoning,
             reasoning_details: parsed.reasoning_details,
+            failed_over: Vec::new(),
         })
+    }
+}
+
+/// Several minds in order of preference: the first answers, and when it
+/// fails (its provider is down, rate-limited or out of credit) the next is
+/// asked, and so on. A spec lists them with commas:
+/// `openrouter/deepseek/deepseek-v4.1-flash-1017, anthropic/<model>, ollama/qwen3`.
+/// A mind whose key is not set on this machine is left out, and said so in
+/// [`Minds::left_out`], as long as another one can answer.
+pub struct Minds {
+    spec: String,
+    minds: Vec<HttpMind>,
+    left_out: Vec<String>,
+}
+
+impl Minds {
+    /// The minds in `spec`, separated by commas, with keys from the
+    /// environment.
+    pub fn from_spec(spec: &str) -> Result<Self, MindError> {
+        Self::from_spec_with(spec, |name| std::env::var(name).ok())
+    }
+
+    /// Like [`Minds::from_spec`], with keys and URLs from `env`.
+    pub fn from_spec_with(
+        spec: &str,
+        env: impl Fn(&str) -> Option<String>,
+    ) -> Result<Self, MindError> {
+        let parts = split_spec(spec);
+        if parts.is_empty() {
+            return Err(MindError::InvalidSpec(spec.to_owned()));
+        }
+        let mut minds = Vec::new();
+        let mut left_out = Vec::new();
+        let mut missing = None;
+        for part in &parts {
+            match HttpMind::from_spec_with(part, &env) {
+                Ok(mind) => minds.push(mind),
+                Err(MindError::MissingKey(key)) if parts.len() > 1 => {
+                    left_out.push(format!("{part}: {key} is not set"));
+                    missing = Some(MindError::MissingKey(key));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        if minds.is_empty() {
+            return Err(missing.unwrap_or_else(|| MindError::InvalidSpec(spec.to_owned())));
+        }
+        Ok(Self {
+            spec: parts.join(", "),
+            minds,
+            left_out,
+        })
+    }
+
+    /// Minds of the spec that were left out because their key is not set.
+    pub fn left_out(&self) -> &[String] {
+        &self.left_out
+    }
+
+    /// The minds, first choice first.
+    pub fn each(&self) -> &[HttpMind] {
+        &self.minds
+    }
+
+    /// Applies `f` to every mind, for settings such as prices.
+    pub fn map(self, f: impl FnMut(HttpMind) -> HttpMind) -> Self {
+        Self {
+            spec: self.spec,
+            minds: self.minds.into_iter().map(f).collect(),
+            left_out: self.left_out,
+        }
+    }
+
+    /// The first mind's published limits.
+    pub fn limits(&self) -> ModelLimits {
+        self.minds.first().map(HttpMind::limits).unwrap_or_default()
+    }
+}
+
+/// The minds named in a spec: `a, b, c` or `[a, b, c]`.
+pub fn split_spec(spec: &str) -> Vec<String> {
+    spec.trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .split(',')
+        .map(|part| part.trim().trim_matches(['"', '\'']).to_owned())
+        .filter(|part| !part.is_empty())
+        .collect()
+}
+
+impl Mind for Minds {
+    fn spec(&self) -> &str {
+        &self.spec
+    }
+
+    fn complete(&self, request: &ModelRequest) -> Result<ModelResponse, MindError> {
+        let mut failed = Vec::new();
+        let mut last = None;
+        for mind in &self.minds {
+            match mind.complete(request) {
+                Ok(mut answer) => {
+                    answer.failed_over = failed;
+                    return Ok(answer);
+                }
+                Err(err) => {
+                    failed.push(format!("{}: {err}", mind.spec()));
+                    last = Some(err);
+                }
+            }
+        }
+        match last {
+            Some(err) if self.minds.len() == 1 => Err(err),
+            _ => Err(MindError::AllFailed(failed.join("; "))),
+        }
     }
 }
 
@@ -1202,9 +1360,97 @@ mod tests {
             _ => None,
         })
         .unwrap();
-        assert_eq!(mind.context_window(), Some(8192));
+        // Each fake page answers once, so ask once.
+        assert_eq!(
+            mind.limits(),
+            ModelLimits {
+                context: Some(8192),
+                max_output: None
+            }
+        );
 
         let ollama = HttpMind::from_spec_with("ollama/qwen3", |_| None).unwrap();
         assert_eq!(ollama.context_window(), None);
+    }
+
+    #[test]
+    fn answers_get_room_for_what_the_model_allows() {
+        assert_eq!(default_max_tokens(None), 8192);
+        assert_eq!(default_max_tokens(Some(65536)), 16384);
+        assert_eq!(default_max_tokens(Some(8000)), 8000);
+        assert_eq!(default_max_tokens(Some(10)), 1024);
+        let url = fake_pages(vec![json!({
+            "data": [{"id": "a/b", "context_length": 163840,
+                      "top_provider": {"context_length": 163840, "max_completion_tokens": 65536}}],
+            "links": {"next": null}
+        })]);
+        let mind = HttpMind::from_spec_with("openrouter/a/b", |name| match name {
+            "OPENROUTER_API_KEY" => Some("k".into()),
+            "OPENROUTER_BASE_URL" => Some(url.clone()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(mind.limits().max_output, Some(65536));
+    }
+
+    #[test]
+    fn a_failing_mind_hands_over_to_the_next() {
+        let (down, _a) = fake_server(
+            503,
+            json!({"type": "error", "error": {"type": "overloaded_error", "message": "overloaded"}}),
+        );
+        let (up, _b) = fake_server(
+            200,
+            json!({
+                "model": "qwen3",
+                "choices": [{"message": {"role": "assistant", "content": "Hello"}}],
+                "usage": {"prompt_tokens": 7, "completion_tokens": 2}
+            }),
+        );
+        let env = |name: &str| match name {
+            "ANTHROPIC_API_KEY" => Some("k".into()),
+            "ANTHROPIC_BASE_URL" => Some(down.clone()),
+            "OLLAMA_HOST" => Some(up.clone()),
+            _ => None,
+        };
+        let minds = Minds::from_spec_with("[anthropic/claude-x, 'ollama/qwen3']", env).unwrap();
+        assert_eq!(minds.spec(), "anthropic/claude-x, ollama/qwen3");
+        assert_eq!(minds.each().len(), 2);
+        let answer = minds.complete(&request()).unwrap();
+        assert_eq!(answer.text, "Hello");
+        assert_eq!(answer.failed_over.len(), 1);
+        assert!(answer.failed_over[0].starts_with("anthropic/claude-x: "));
+        assert!(answer.failed_over[0].contains("503"));
+
+        // One mind fails as itself; a chain says every mind failed.
+        let (down, _c) = fake_server(500, json!({"error": {"message": "boom"}}));
+        let one = Minds::from_spec_with("ollama/qwen3", |name| {
+            (name == "OLLAMA_HOST").then(|| down.clone())
+        })
+        .unwrap();
+        assert!(matches!(
+            one.complete(&request()).unwrap_err(),
+            MindError::Provider { status: 500, .. }
+        ));
+        let none = Minds::from_spec_with("ollama/a, ollama/b", |name| {
+            (name == "OLLAMA_HOST").then(|| "http://127.0.0.1:9".to_owned())
+        })
+        .unwrap();
+        let err = none.complete(&request()).unwrap_err();
+        assert!(matches!(err, MindError::AllFailed(_)));
+        assert!(err.to_string().contains("ollama/a") && err.to_string().contains("ollama/b"));
+        assert!(Minds::from_spec(" , ").is_err());
+
+        // Without its key, a mind is left out while another can answer.
+        let keyless = Minds::from_spec_with("anthropic/claude-x, ollama/qwen3", |_| None).unwrap();
+        assert_eq!(keyless.each().len(), 1);
+        assert_eq!(
+            keyless.left_out(),
+            ["anthropic/claude-x: ANTHROPIC_API_KEY is not set"]
+        );
+        assert!(matches!(
+            Minds::from_spec_with("anthropic/a, anthropic/b", |_| None),
+            Err(MindError::MissingKey("ANTHROPIC_API_KEY"))
+        ));
     }
 }

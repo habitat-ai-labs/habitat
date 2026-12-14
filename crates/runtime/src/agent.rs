@@ -32,6 +32,10 @@ pub struct AgentConfig {
     /// Tools the agent may use, from its definition. `None` allows all.
     /// `finish` is always allowed.
     pub allowed_tools: Option<Vec<String>>,
+    /// Told to the agent once, before its first new step, when this run
+    /// continues earlier ones: what changed around it since (a new VM, a
+    /// new machine). Not told on a fresh start.
+    pub resume_note: Option<String>,
 }
 
 impl AgentConfig {
@@ -49,10 +53,11 @@ impl Default for AgentConfig {
     fn default() -> Self {
         Self {
             max_steps: 60,
-            max_tokens: 4096,
+            max_tokens: 8192,
             compact_at_tokens: 24_000,
             keep_recent: 2,
             allowed_tools: None,
+            resume_note: None,
         }
     }
 }
@@ -207,6 +212,17 @@ fn kickoff(chapter: &lifecycle::Chapter) -> String {
 /// Sent when the model answers without calling a tool.
 const NUDGE: &str = "Continue with your tools, or call `finish` if the goal is met.";
 
+/// Adds `text` for the model to read before its next answer: to the last
+/// message if it is the runtime's (after the tool results), else as a new one.
+fn tell(messages: &mut Vec<Message>, text: &str) {
+    match messages.last_mut() {
+        Some(last) if last.role == "user" => last.content.push(Part::Text {
+            text: text.to_owned(),
+        }),
+        _ => messages.push(Message::user(text)),
+    }
+}
+
 /// What to tell the model after an answer without tools. An answer cut at
 /// the output limit loses its tool call, and the model cannot see why.
 fn nudge(answer: &ModelResponse, max_tokens: u32) -> String {
@@ -248,6 +264,9 @@ pub fn run(
     let mut facts: Facts = chapter.facts.clone();
     let mut messages = vec![Message::user(kickoff(&chapter))];
     let mut step = chapter.first_step;
+    // Whether this run replayed earlier steps, and has told the agent so.
+    let mut replayed_any = false;
+    let mut noted = false;
 
     loop {
         if step > config.max_steps {
@@ -317,9 +336,17 @@ pub fn run(
             Some(recorded) => {
                 let answer = recorded?;
                 let value = serde_json::to_value(&answer).expect("a response serializes");
+                replayed_any = true;
                 (Outcome::Replayed(value), answer)
             }
             None => {
+                if replayed_any
+                    && !noted
+                    && let Some(note) = &config.resume_note
+                {
+                    noted = true;
+                    tell(&mut messages, note);
+                }
                 let request = ModelRequest {
                     system: Some(system),
                     messages: messages.clone(),
@@ -536,6 +563,7 @@ mod tests {
                     stop_reason: None,
                     reasoning: None,
                     reasoning_details: None,
+                    failed_over: Vec::new(),
                 });
             }
             let i = self.calls.get();
@@ -565,6 +593,7 @@ mod tests {
                 stop_reason: None,
                 reasoning: None,
                 reasoning_details: None,
+                failed_over: Vec::new(),
             })
         }
     }
@@ -637,6 +666,7 @@ mod tests {
             stop_reason: Some("length".into()),
             reasoning: None,
             reasoning_details: None,
+            failed_over: Vec::new(),
         };
         assert!(nudge(&answer, 4096).contains("output limit of 4096 tokens"));
         answer.stop_reason = Some("max_tokens".into());
@@ -755,6 +785,50 @@ mod tests {
         // The resumed request is identical to what the first body would have sent.
         let resumed = &rest.seen.borrow()[0];
         assert_eq!(resumed.messages.len(), 3);
+    }
+
+    #[test]
+    fn a_resumed_agent_is_told_once_what_changed() {
+        let root = tempfile::tempdir().unwrap();
+        let count = Rc::new(Cell::new(0));
+        let tools: Vec<Box<dyn Tool>> = vec![Box::new(Counter(count.clone()))];
+        let config = AgentConfig {
+            resume_note: Some("NOTE: a new VM".into()),
+            ..AgentConfig::default()
+        };
+        let mut mind = Scripted::new(script());
+        mind.fail_at = Some(1);
+        let mut runner = Runner::new(agent(root.path())).unwrap();
+        assert!(run(&mut runner, &mind, &spec(), &tools, &config, &mut |_| {}).is_err());
+        let first = &mind.seen.borrow()[0];
+        assert!(
+            !first.messages.iter().any(|m| m.text().contains("NOTE")),
+            "a fresh start is not a resume"
+        );
+
+        let rest = Scripted {
+            answers: script(),
+            calls: Cell::new(1),
+            seen: RefCell::new(Vec::new()),
+            fail_at: None,
+        };
+        let mut runner = Runner::new(History::open(root.path(), "worker").unwrap()).unwrap();
+        let end = run(&mut runner, &rest, &spec(), &tools, &config, &mut |_| {}).unwrap();
+        assert!(matches!(end, AgentEnd::Finished { .. }));
+        let seen = rest.seen.borrow();
+        let last = seen[0].messages.last().unwrap();
+        assert_eq!(last.role, "user");
+        assert!(
+            matches!(last.content.first(), Some(Part::ToolResult { .. })),
+            "the note follows the tool results in the same message"
+        );
+        assert!(last.text().contains("NOTE: a new VM"));
+        let told = seen[1]
+            .messages
+            .iter()
+            .filter(|m| m.text().contains("NOTE"))
+            .count();
+        assert_eq!(told, 1, "told once, and it stays in the conversation");
     }
 
     #[test]
