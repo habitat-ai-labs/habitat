@@ -12,6 +12,12 @@
 //! <name>/legacy.md            if retired
 //! ```
 //!
+//! Only plain files and folders travel. Links are left out (they point at
+//! places on the old machine) and listed in `bundle.json`. On arrival, file
+//! names that cannot exist on the new machine (a `:` on Windows, two names
+//! that differ only in case on macOS or Windows) are renamed, and the
+//! renames are reported.
+//!
 //! A bundle is sealed with a passphrase (scrypt) or to one or more public
 //! keys (post-quantum hybrid, see [`crate::keys`]), or left plain when the owner asks.
 //! Plain bundles start with the gzip magic; sealed ones with the age header.
@@ -60,6 +66,47 @@ pub struct BundleInfo {
     pub name: String,
     /// When the bundle was made, RFC 3339.
     pub created_at: String,
+    /// The machine it left: system, processor and Habitat version.
+    /// Missing in bundles made before Habitat 0.6.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<Origin>,
+    /// Links in the agent's folder that were left out, relative to it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_out: Vec<String>,
+}
+
+/// Where a bundle was made.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Origin {
+    /// `windows`, `macos` or `linux`.
+    pub os: String,
+    /// `x86_64` or `aarch64`.
+    pub arch: String,
+    /// Version of Habitat that made it.
+    pub habitat: String,
+}
+
+impl Origin {
+    /// This machine.
+    pub fn here() -> Self {
+        Origin {
+            os: std::env::consts::OS.into(),
+            arch: std::env::consts::ARCH.into(),
+            habitat: env!("CARGO_PKG_VERSION").into(),
+        }
+    }
+}
+
+/// An agent that arrived from a bundle.
+#[derive(Debug)]
+pub struct Arrival {
+    /// Its history, now on this machine.
+    pub history: History,
+    /// The bundle's description, with where it came from.
+    pub info: BundleInfo,
+    /// Files renamed to fit this machine: (name in the bundle, name here),
+    /// relative to the agent's folder.
+    pub renamed: Vec<(String, String)>,
 }
 
 /// How a bundle is sealed when it is written.
@@ -125,14 +172,17 @@ pub fn move_out(
     })?;
     history.set_state(LifecycleState::Moving)?;
 
+    let (entries, left_out) = walk(history.dir())?;
     let info = BundleInfo {
         format: FORMAT.into(),
         version: VERSION,
         agent_id: manifest.agent_id.0.clone(),
         name: manifest.name.clone(),
         created_at: crate::history::now(),
+        origin: Some(Origin::here()),
+        left_out,
     };
-    if let Err(err) = write(history.dir(), &info, out, seal) {
+    if let Err(err) = write(history.dir(), &entries, &info, out, seal) {
         // The bundle was not written: the agent stays here.
         let _ = fs::remove_file(out);
         history.set_state(state_before_move(history)?)?;
@@ -141,11 +191,17 @@ pub fn move_out(
     Ok(info)
 }
 
-fn write(dir: &Path, info: &BundleInfo, out: &Path, seal: &Seal) -> Result<(), CoreError> {
+fn write(
+    dir: &Path,
+    entries: &[Entry],
+    info: &BundleInfo,
+    out: &Path,
+    seal: &Seal,
+) -> Result<(), CoreError> {
     let file = File::options().write(true).create_new(true).open(out)?;
     let recipients: Vec<Box<dyn age::Recipient>> = match seal {
         Seal::Plain => {
-            write_tar(dir, info, file)?.sync_all()?;
+            write_tar(dir, entries, info, file)?.sync_all()?;
             return Ok(());
         }
         Seal::Passphrase(passphrase) => {
@@ -167,11 +223,18 @@ fn write(dir: &Path, info: &BundleInfo, out: &Path, seal: &Seal) -> Result<(), C
     let encryptor = age::Encryptor::with_recipients(recipients.iter().map(|r| r.as_ref()))
         .map_err(|e| CoreError::Crypto(e.to_string()))?;
     let sealed = encryptor.wrap_output(file)?;
-    write_tar(dir, info, sealed)?.finish()?.sync_all()?;
+    write_tar(dir, entries, info, sealed)?
+        .finish()?
+        .sync_all()?;
     Ok(())
 }
 
-fn write_tar<W: Write>(dir: &Path, info: &BundleInfo, out: W) -> Result<W, CoreError> {
+fn write_tar<W: Write>(
+    dir: &Path,
+    entries: &[Entry],
+    info: &BundleInfo,
+    out: W,
+) -> Result<W, CoreError> {
     let mut tar = tar::Builder::new(GzEncoder::new(out, Compression::default()));
     let json = serde_json::to_vec_pretty(info)
         .map_err(|e| CoreError::Corrupt(format!("bundle.json: {e}")))?;
@@ -180,8 +243,64 @@ fn write_tar<W: Write>(dir: &Path, info: &BundleInfo, out: W) -> Result<W, CoreE
     header.set_mode(0o644);
     header.set_cksum();
     tar.append_data(&mut header, "bundle.json", json.as_slice())?;
-    tar.append_dir_all(&info.name, dir)?;
+    let top = Path::new(&info.name);
+    tar.append_dir(top, dir)?;
+    for entry in entries {
+        let name = top.join(&entry.path);
+        if entry.dir {
+            tar.append_dir(&name, dir.join(&entry.path))?;
+        } else {
+            tar.append_path_with_name(dir.join(&entry.path), &name)?;
+        }
+    }
     Ok(tar.into_inner()?.finish()?)
+}
+
+/// A file or folder that travels, relative to the agent's folder.
+struct Entry {
+    path: PathBuf,
+    dir: bool,
+}
+
+/// What travels from `dir` (plain files and folders, in a stable order) and
+/// what is left out (links and anything else), as paths relative to `dir`.
+fn walk(dir: &Path) -> Result<(Vec<Entry>, Vec<String>), CoreError> {
+    fn visit(
+        root: &Path,
+        dir: &Path,
+        entries: &mut Vec<Entry>,
+        left_out: &mut Vec<String>,
+    ) -> Result<(), CoreError> {
+        let mut children: Vec<_> = fs::read_dir(dir)?.collect::<Result<_, _>>()?;
+        children.sort_by_key(|c| c.file_name());
+        for child in children {
+            let path = child.path();
+            let rel = path
+                .strip_prefix(root)
+                .map_err(|e| CoreError::Io(e.to_string()))?
+                .to_path_buf();
+            let kind = fs::symlink_metadata(&path)?.file_type();
+            if kind.is_dir() {
+                entries.push(Entry {
+                    path: rel,
+                    dir: true,
+                });
+                visit(root, &path, entries, left_out)?;
+            } else if kind.is_file() {
+                entries.push(Entry {
+                    path: rel,
+                    dir: false,
+                });
+            } else {
+                left_out.push(rel.to_string_lossy().replace('\\', "/"));
+            }
+        }
+        Ok(())
+    }
+    let mut entries = Vec::new();
+    let mut left_out = Vec::new();
+    visit(dir, dir, &mut entries, &mut left_out)?;
+    Ok((entries, left_out))
 }
 
 /// Tells how a bundle is sealed, without opening it.
@@ -283,12 +402,14 @@ pub fn inspect(bundle: &Path, unlock: &Unlock) -> Result<BundleInfo, CoreError> 
 /// An agent can come back to a root it left: a copy in `moving` state with
 /// the same id is replaced, only after the bundle unpacked cleanly. Any other
 /// agent with the same name is an error.
+///
+/// File names that cannot exist here are renamed (see [`Arrival::renamed`]).
 pub fn move_in(
     root: &Path,
     bundle: &Path,
     to: &str,
     unlock: &Unlock,
-) -> Result<History, CoreError> {
+) -> Result<Arrival, CoreError> {
     let mut archive = open(bundle, unlock)?;
     let mut entries = archive.entries()?;
     let info = match entries.next() {
@@ -317,9 +438,10 @@ pub fn move_in(
         fs::remove_dir_all(&staging)?;
     }
     fs::create_dir_all(&staging)?;
+    let mut names = Names::new(&staging, cfg!(windows))?;
     let unpacked = (|| {
         for entry in entries {
-            unpack_entry(&mut entry?, &staging, &info.name)?;
+            unpack_entry(&mut entry?, &staging, &info.name, &mut names)?;
         }
         if !staging.join(&info.name).join("agent.json").exists() {
             return Err(CoreError::Corrupt("bundle has no agent.json".into()));
@@ -350,13 +472,18 @@ pub fn move_in(
     })?;
     let state = state_before_move(&history)?;
     history.set_state(state)?;
-    Ok(history)
+    Ok(Arrival {
+        history,
+        info,
+        renamed: names.renamed,
+    })
 }
 
 fn unpack_entry<R: Read>(
     entry: &mut tar::Entry<'_, R>,
     staging: &Path,
     name: &str,
+    names: &mut Names,
 ) -> Result<(), CoreError> {
     let path: PathBuf = entry.path()?.into_owned();
     let safe = path
@@ -377,8 +504,119 @@ fn unpack_entry<R: Read>(
             path.display()
         )));
     }
-    entry.unpack_in(staging)?;
+    let rel = path.strip_prefix(name).unwrap_or(&path);
+    let target = staging
+        .join(name)
+        .join(names.fit(rel, entry.header().entry_type().is_dir()));
+    if entry.header().entry_type().is_dir() {
+        fs::create_dir_all(&target)?;
+    } else {
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        entry.unpack(&target)?;
+    }
     Ok(())
+}
+
+/// Renames paths from a bundle so they can exist on this machine.
+struct Names {
+    /// Apply Windows' rules: no `<>:"/\|?*` or control characters, no
+    /// trailing dot or space, no reserved names such as `CON` or `nul.txt`.
+    windows: bool,
+    /// Names that differ only in case are the same file here.
+    case_insensitive: bool,
+    /// Every file path given out, by its case-folded form.
+    taken: std::collections::HashSet<String>,
+    /// (in the bundle, here) for each path that changed.
+    renamed: Vec<(String, String)>,
+}
+
+impl Names {
+    fn new(staging: &Path, windows: bool) -> Result<Self, CoreError> {
+        let probe = staging.join(".case-probe");
+        fs::write(&probe, b"")?;
+        let case_insensitive = staging.join(".CASE-PROBE").exists();
+        fs::remove_file(&probe)?;
+        Ok(Names {
+            windows,
+            case_insensitive,
+            taken: Default::default(),
+            renamed: Vec::new(),
+        })
+    }
+
+    /// The path to use here for `rel`, a path inside the agent's folder.
+    fn fit(&mut self, rel: &Path, dir: bool) -> PathBuf {
+        let parts: Vec<String> = rel
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect();
+        let mut fitted: Vec<String> = parts
+            .iter()
+            .map(|p| {
+                if self.windows {
+                    fit_for_windows(p)
+                } else {
+                    p.clone()
+                }
+            })
+            .collect();
+        if !dir && self.case_insensitive {
+            let fold = |v: &[String]| v.join("/").to_lowercase();
+            let mut n = 2;
+            let base = fitted.last().cloned().unwrap_or_default();
+            while self.taken.contains(&fold(&fitted)) {
+                if let Some(last) = fitted.last_mut() {
+                    *last = numbered(&base, n);
+                }
+                n += 1;
+            }
+            self.taken.insert(fold(&fitted));
+        }
+        if fitted != parts {
+            self.renamed.push((parts.join("/"), fitted.join("/")));
+        }
+        fitted.iter().collect()
+    }
+}
+
+/// `name` made valid on Windows.
+fn fit_for_windows(name: &str) -> String {
+    let mut out: String = name
+        .chars()
+        .map(|c| {
+            if c.is_control() || "<>:\"/\\|?*".contains(c) {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if out.ends_with('.') || out.ends_with(' ') {
+        out.pop();
+        out.push('_');
+    }
+    let stem = out.split('.').next().unwrap_or("").to_ascii_uppercase();
+    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ((stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.len() == 4
+            && stem.as_bytes()[3].is_ascii_digit());
+    if reserved {
+        out.insert(0, '_');
+    }
+    if out.is_empty() {
+        out.push('_');
+    }
+    out
+}
+
+/// `report.md` as `report (2).md`.
+fn numbered(name: &str, n: usize) -> String {
+    match name.rfind('.') {
+        Some(dot) if dot > 0 => format!("{} ({n}){}", &name[..dot], &name[dot..]),
+        _ => format!("{name} ({n})"),
+    }
 }
 
 /// The state recorded just before the last move out.
@@ -442,7 +680,7 @@ mod tests {
         );
 
         let arrived = move_in(server.path(), &bundle, "local:server", &Unlock::default()).unwrap();
-        let manifest = arrived.manifest().unwrap();
+        let manifest = arrived.history.manifest().unwrap();
         assert_eq!(manifest.agent_id, id);
         assert_eq!(
             manifest.state,
@@ -450,10 +688,11 @@ mod tests {
             "it keeps sleeping where it arrives"
         );
         assert_eq!(
-            fs::read_to_string(arrived.dir().join("workspace/notes/a.md")).unwrap(),
+            fs::read_to_string(arrived.history.dir().join("workspace/notes/a.md")).unwrap(),
             "hello"
         );
         let moves: Vec<_> = arrived
+            .history
             .records()
             .unwrap()
             .into_iter()
@@ -468,7 +707,10 @@ mod tests {
         ));
         // Coming home replaces the copy that stayed behind in `moving` state.
         let home = move_in(laptop.path(), &bundle, "local:laptop", &Unlock::default()).unwrap();
-        assert_eq!(home.manifest().unwrap().state, LifecycleState::Sleeping);
+        assert_eq!(
+            home.history.manifest().unwrap().state,
+            LifecycleState::Sleeping
+        );
     }
 
     #[test]
@@ -485,6 +727,8 @@ mod tests {
             agent_id: "agt_x".into(),
             name: "evil".into(),
             created_at: "now".into(),
+            origin: None,
+            left_out: Vec::new(),
         })
         .unwrap();
         let mut header = tar::Header::new_gnu();
@@ -550,7 +794,7 @@ mod tests {
         assert_eq!(inspect(&bundle, &right).unwrap().name, "traveler");
         let arrived = move_in(server.path(), &bundle, "local:server", &right).unwrap();
         assert_eq!(
-            fs::read_to_string(arrived.dir().join("workspace/notes/a.md")).unwrap(),
+            fs::read_to_string(arrived.history.dir().join("workspace/notes/a.md")).unwrap(),
             "hello"
         );
     }
@@ -582,7 +826,10 @@ mod tests {
             ..Unlock::default()
         };
         let arrived = move_in(server.path(), &bundle, "local:server", &right).unwrap();
-        assert_eq!(arrived.manifest().unwrap().state, LifecycleState::Sleeping);
+        assert_eq!(
+            arrived.history.manifest().unwrap().state,
+            LifecycleState::Sleeping
+        );
     }
 
     #[test]
@@ -604,5 +851,96 @@ mod tests {
         assert!(move_in(laptop.path(), &bundle, "x", &wrong).is_err());
         assert!(laptop.path().join("traveler/agent.json").exists());
         assert_eq!(history.manifest().unwrap().state, LifecycleState::Moving);
+    }
+
+    #[test]
+    fn a_bundle_says_where_it_comes_from() {
+        let laptop = tempfile::tempdir().unwrap();
+        let server = tempfile::tempdir().unwrap();
+        let mut history = agent(laptop.path());
+        let bundle = laptop.path().join("traveler.habitat");
+        let info = move_out(&mut history, &bundle, "local:laptop", &Seal::Plain).unwrap();
+        assert_eq!(info.origin, Some(Origin::here()));
+        let arrived = move_in(server.path(), &bundle, "local:server", &Unlock::default()).unwrap();
+        assert_eq!(arrived.info.origin, Some(Origin::here()));
+        assert!(arrived.renamed.is_empty());
+    }
+
+    #[test]
+    fn bundles_from_older_versions_still_open() {
+        let old = r#"{"format":"habitat-bundle","version":0,"agent_id":"agt_x","name":"x","created_at":"now"}"#;
+        let info = read_info(&mut old.as_bytes()).unwrap();
+        assert_eq!(info.origin, None);
+        assert!(info.left_out.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_stay_behind_and_are_listed() {
+        let laptop = tempfile::tempdir().unwrap();
+        let server = tempfile::tempdir().unwrap();
+        let mut history = agent(laptop.path());
+        let workspace = history.dir().join("workspace");
+        std::os::unix::fs::symlink("/etc/hostname", workspace.join("outside")).unwrap();
+        std::os::unix::fs::symlink("/no/such/file", workspace.join("dangling")).unwrap();
+        let bundle = laptop.path().join("traveler.habitat");
+
+        let info = move_out(&mut history, &bundle, "local:laptop", &Seal::Plain).unwrap();
+        assert_eq!(
+            info.left_out,
+            vec!["workspace/dangling", "workspace/outside"]
+        );
+        let arrived = move_in(server.path(), &bundle, "local:server", &Unlock::default()).unwrap();
+        let ws = arrived.history.dir().join("workspace");
+        assert!(!ws.join("outside").exists() && !ws.join("dangling").exists());
+        assert_eq!(arrived.info.left_out.len(), 2);
+        assert_eq!(
+            fs::read_to_string(ws.join("notes/a.md")).unwrap(),
+            "hello",
+            "the rest arrives"
+        );
+    }
+
+    #[test]
+    fn names_are_fitted_for_windows() {
+        assert_eq!(fit_for_windows("report: v1?.md"), "report_ v1_.md");
+        assert_eq!(fit_for_windows("notes."), "notes_");
+        assert_eq!(fit_for_windows("con"), "_con");
+        assert_eq!(fit_for_windows("NUL.txt"), "_NUL.txt");
+        assert_eq!(fit_for_windows("com1.log"), "_com1.log");
+        assert_eq!(fit_for_windows("console.log"), "console.log");
+        assert_eq!(fit_for_windows("informe año.md"), "informe año.md");
+    }
+
+    #[test]
+    fn names_that_clash_by_case_get_a_number() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut names = Names::new(dir.path(), true).unwrap();
+        names.case_insensitive = true;
+        assert_eq!(
+            names.fit(Path::new("workspace/Report.md"), false),
+            PathBuf::from("workspace/Report.md")
+        );
+        assert_eq!(
+            names.fit(Path::new("workspace/report.md"), false),
+            PathBuf::from("workspace/report (2).md")
+        );
+        assert_eq!(
+            names.fit(Path::new("workspace/a:b.txt"), false),
+            PathBuf::from("workspace/a_b.txt")
+        );
+        assert_eq!(
+            names.renamed,
+            vec![
+                (
+                    "workspace/report.md".to_string(),
+                    "workspace/report (2).md".to_string()
+                ),
+                (
+                    "workspace/a:b.txt".to_string(),
+                    "workspace/a_b.txt".to_string()
+                ),
+            ]
+        );
     }
 }

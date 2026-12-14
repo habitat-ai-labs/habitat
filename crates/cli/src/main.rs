@@ -891,6 +891,7 @@ fn execute(command: Command, root: &std::path::Path) -> Result<ExitCode, Box<dyn
                 "moved away: permissions stay with the machine",
             )?;
             let info = bundle::move_out(&mut history, &to, &body_label(), &seal)?;
+            print_left_out(&info.left_out);
             if !dropped.is_empty() {
                 println!(
                     "Its {} permission(s) on this machine were dropped; grant them again where it lands.",
@@ -1191,6 +1192,148 @@ fn move_over_ssh(
     }
 }
 
+/// Lists the links a bundle left out, if any.
+fn print_left_out(left_out: &[String]) {
+    if left_out.is_empty() {
+        return;
+    }
+    println!(
+        "{} link(s) stayed behind: links point at places on this machine, so they do not travel.",
+        left_out.len()
+    );
+    for path in left_out.iter().take(10) {
+        println!("  {path}");
+    }
+    if left_out.len() > 10 {
+        println!("  ...");
+    }
+}
+
+/// What someone importing an agent should know: where it came from, what
+/// changed on the way and what stayed with the old machine.
+fn arrival_notes(name: &str, arrival: &bundle::Arrival) -> Result<Vec<String>, Box<dyn Error>> {
+    let mut notes = Vec::new();
+    if let Some(origin) = &arrival.info.origin {
+        notes.push(format!(
+            "It comes from {} ({}) with Habitat {}.",
+            system_name(&origin.os),
+            origin.arch,
+            origin.habitat
+        ));
+        if origin.arch != std::env::consts::ARCH {
+            notes.push(format!(
+                "Programs built there for {} do not run on this {} machine; if its workspace has any, it builds them again.",
+                origin.arch,
+                std::env::consts::ARCH
+            ));
+        }
+        if newer(&origin.habitat, env!("CARGO_PKG_VERSION")) {
+            notes.push(format!(
+                "That Habitat is newer than this one ({}); update here if anything fails.",
+                env!("CARGO_PKG_VERSION")
+            ));
+        }
+    }
+    if !arrival.renamed.is_empty() {
+        notes.push(format!(
+            "{} file name(s) cannot exist on this system and were renamed:",
+            arrival.renamed.len()
+        ));
+        for (from, to) in arrival.renamed.iter().take(10) {
+            notes.push(format!("  {from} -> {to}"));
+        }
+        if arrival.renamed.len() > 10 {
+            notes.push("  ...".into());
+        }
+    }
+    let left_out = &arrival.info.left_out;
+    if !left_out.is_empty() {
+        notes.push(format!(
+            "{} link(s) stayed on the old machine:",
+            left_out.len()
+        ));
+        for path in left_out.iter().take(10) {
+            notes.push(format!("  {path}"));
+        }
+        if left_out.len() > 10 {
+            notes.push("  ...".into());
+        }
+    }
+    let dropped = dropped_on_last_move(&arrival.history)?;
+    if !dropped.is_empty() {
+        notes.push(
+            "Permissions stay with each machine. It had these on the old one; give them again here if it still needs them:"
+                .into(),
+        );
+        for permission in &dropped {
+            notes.push(format!("  {}", grant_again(name, permission)));
+        }
+    }
+    notes.push(
+        "Only its history and workspace travel: whatever it installed elsewhere in its old body is installed again when it needs it."
+            .into(),
+    );
+    Ok(notes)
+}
+
+/// The permissions taken away when the agent last left a machine.
+fn dropped_on_last_move(history: &History) -> Result<Vec<String>, Box<dyn Error>> {
+    let mut pending = Vec::new();
+    let mut last = Vec::new();
+    for record in history.records()? {
+        match record.entry {
+            LogEntry::Revoked { permission, reason } if reason.starts_with("moved away") => {
+                pending.push(permission)
+            }
+            LogEntry::Moved { to_body, .. } if to_body.starts_with("bundle:") => {
+                last = std::mem::take(&mut pending);
+            }
+            _ => {}
+        }
+    }
+    Ok(last)
+}
+
+/// The command that gives `permission` (as written in the history) again.
+fn grant_again(name: &str, permission: &str) -> String {
+    let (kind, value) = permission.split_once(':').unwrap_or((permission, ""));
+    match kind {
+        "shell" => format!("habitat grant {name} --shell"),
+        "browser" => format!("habitat grant {name} --browser"),
+        "read" | "write" => {
+            format!("habitat grant {name} --{kind} <folder here>   (there: {value})")
+        }
+        "secret" => format!(
+            "habitat secret set {value} --env VAR --domain DOMAIN, then habitat grant {name} --secret {value}"
+        ),
+        "mcp" => {
+            format!("habitat mcp add {value} -- COMMAND, then habitat grant {name} --mcp {value}")
+        }
+        _ => format!("{permission} (give it again with `habitat grant`)"),
+    }
+}
+
+/// `macos` as `macOS`.
+fn system_name(os: &str) -> &str {
+    match os {
+        "windows" => "Windows",
+        "macos" => "macOS",
+        "linux" => "Linux",
+        other => other,
+    }
+}
+
+/// Whether version `a` is newer than `b` (`major.minor.patch`).
+fn newer(a: &str, b: &str) -> bool {
+    let parse = |v: &str| -> Vec<u64> {
+        v.split(['.', '-'])
+            .take(3)
+            .map(|p| p.parse().unwrap_or(0))
+            .collect()
+    };
+    parse(a) > parse(b)
+}
+
 /// Imports the bundle in `file`, opened with `identity` or this machine's key.
 fn import_bundle(
     root: &std::path::Path,
@@ -1220,7 +1363,8 @@ fn import_bundle(
             }
         }
     };
-    let history = bundle::move_in(root, file, &body_label(), &unlock)?;
+    let arrival = bundle::move_in(root, file, &body_label(), &unlock)?;
+    let history = &arrival.history;
     let manifest = history.manifest()?;
     println!(
         "`{}` ({}) arrived, {:?}. History: {}",
@@ -1229,6 +1373,9 @@ fn import_bundle(
         manifest.state,
         history.dir().display()
     );
+    for line in arrival_notes(&manifest.name, &arrival)? {
+        println!("{line}");
+    }
     if manifest.state != LifecycleState::Retired {
         println!(
             "`habitat run {}` continues it from its last step.",
@@ -2836,6 +2983,36 @@ mod tests {
             .filter(|r| matches!(r.entry, LogEntry::Revoked { .. }))
             .count();
         assert_eq!((granted, revoked), (2, 2));
+
+        // On the new machine, the notes say which permissions to give again:
+        // the folder it held when it left, not the shell taken away before.
+        let other = tempfile::tempdir().unwrap();
+        let arrival = bundle::move_in(
+            other.path(),
+            &home.path().join("pa.habitat"),
+            "local:other",
+            &bundle::Unlock::default(),
+        )
+        .unwrap();
+        let notes = arrival_notes("pa", &arrival).unwrap().join("\n");
+        assert!(
+            notes.contains("habitat grant pa --read <folder here>"),
+            "{notes}"
+        );
+        assert!(notes.contains(&docs.display().to_string()), "{notes}");
+        assert!(!notes.contains("--shell"), "{notes}");
+        assert!(notes.contains("It comes from"), "{notes}");
+    }
+
+    #[test]
+    fn grants_to_give_again_and_versions() {
+        assert_eq!(grant_again("a", "shell"), "habitat grant a --shell");
+        assert!(grant_again("a", "mcp:github").ends_with("habitat grant a --mcp github"));
+        assert!(grant_again("a", "secret:gh").contains("habitat secret set gh"));
+        assert!(newer("0.6.0", "0.5.9"));
+        assert!(newer("1.0.0", "0.10.0"));
+        assert!(!newer("0.5.0", "0.5.0"));
+        assert!(!newer("0.4.2", "0.5.0"));
     }
 
     #[test]
