@@ -182,6 +182,41 @@ impl AgentDefinition {
     }
 }
 
+/// `text` with the list `key` set to `values` in its frontmatter: replaced
+/// if it was there, added otherwise, with a frontmatter made if there was
+/// none. The body and the other keys are kept as they are.
+pub fn with_list(text: &str, key: &str, values: &[String]) -> String {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut line = format!("{key}:\n");
+    for value in values {
+        line.push_str(&format!("  - '{}'\n", value.replace('\'', "")));
+    }
+    let (front, body) = split(text);
+    let Some(front) = front else {
+        return format!("---\n{line}---\n{text}");
+    };
+    let mut kept = String::new();
+    let mut lines = front.lines().peekable();
+    while let Some(l) = lines.next() {
+        let is_key = l
+            .split_once(':')
+            .is_some_and(|(k, _)| !l.starts_with(char::is_whitespace) && k.trim() == key);
+        if is_key {
+            // Drop its value: the rest of the line and any indented items.
+            while lines
+                .peek()
+                .is_some_and(|n| n.starts_with(char::is_whitespace) || n.trim().is_empty())
+            {
+                lines.next();
+            }
+            continue;
+        }
+        kept.push_str(l);
+        kept.push('\n');
+    }
+    format!("---\n{kept}{line}---\n{body}")
+}
+
 /// Splits `---` frontmatter from the body.
 fn split(text: &str) -> (Option<&str>, &str) {
     let Some(rest) = text
@@ -363,5 +398,26 @@ mod tests {
             let err = AgentDefinition::parse(text).unwrap_err().to_string();
             assert!(err.contains(expected), "{err}");
         }
+    }
+
+    #[test]
+    fn a_list_is_set_in_the_frontmatter() {
+        let domains = vec!["api.open-meteo.com".to_string(), "*".to_string()];
+        let set = with_list(FULL, "allow_domains", &domains[..1]);
+        let def = AgentDefinition::parse(&set).unwrap();
+        assert_eq!(def.allow_domains, Some(vec!["api.open-meteo.com".into()]));
+        assert_eq!(def.name.as_deref(), Some("news"), "other keys stay");
+        assert_eq!(def.reasoning.as_deref(), Some("medium"));
+        assert_eq!(def.body, "# Role\nYou are a tech news analyst.");
+
+        let bare = with_list("Be brief.", "allow_domains", &domains);
+        let def = AgentDefinition::parse(&bare).unwrap();
+        assert_eq!(def.allow_domains, Some(domains.clone()));
+        assert_eq!(def.body, "Be brief.");
+
+        let flow = "---\nallow_domains: [a.com]\ntools: [web.fetch]\n---\nHi\n";
+        let def = AgentDefinition::parse(&with_list(flow, "allow_domains", &[])).unwrap();
+        assert_eq!(def.allow_domains, Some(Vec::new()));
+        assert_eq!(def.tools, Some(vec!["web.fetch".into()]));
     }
 }

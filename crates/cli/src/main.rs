@@ -18,7 +18,7 @@ use habitat_runtime::{Outcome, tools};
 
 use clap::{Parser, Subcommand};
 use habitat_core::bundle;
-use habitat_core::definition::AgentDefinition;
+use habitat_core::definition::{self, AgentDefinition};
 use habitat_core::grants::{Grants, Permission};
 use habitat_core::history::{History, Record};
 use habitat_core::keys::{self, Recipient as KeyRecipient};
@@ -69,8 +69,12 @@ enum Command {
         /// Default mind, for example `openrouter/<vendor>/<model>`.
         #[arg(long)]
         mind: Option<String>,
+        /// A domain its work needs (subdomains included); `*` for any. Repeat for
+        /// more. Saved in its definition, so it travels with the agent.
+        #[arg(long = "allow-domain", value_name = "DOMAIN")]
+        allow_domains: Vec<String>,
     },
-    /// Update an agent's definition or default mind. Every change is kept in the log.
+    /// Update an agent's definition, default mind or domains. Every change is kept in the log.
     Set {
         /// Name of the agent.
         name: String,
@@ -81,6 +85,10 @@ enum Command {
         /// New default mind.
         #[arg(long)]
         mind: Option<String>,
+        /// The domains its work needs, replacing the ones it had; `*` for any.
+        /// Repeat for more. Saved in its definition, so they travel with it.
+        #[arg(long = "allow-domain", value_name = "DOMAIN")]
+        allow_domains: Vec<String>,
     },
     /// List agents.
     List,
@@ -137,8 +145,9 @@ enum Command {
         /// 8000 to 128000 (24000 when the window is unknown).
         #[arg(long, value_name = "TOKENS")]
         compact_at: Option<u64>,
-        /// Only let `web.fetch` reach this domain and its subdomains. Repeat for more.
-        /// Overrides the definition's `allow_domains`. Without either, any domain is allowed.
+        /// For this run only, the domains it may reach (subdomains included),
+        /// instead of its saved ones. Repeat for more. To keep them, use
+        /// `habitat set NAME --allow-domain`. Without either, any domain is allowed.
         #[arg(long = "allow-domain", value_name = "DOMAIN")]
         allow_domains: Vec<String>,
         /// Price of the mind's input, in US dollars per million tokens. Used for the budget.
@@ -433,6 +442,7 @@ fn execute(command: Command, root: &std::path::Path) -> Result<ExitCode, Box<dyn
             budget,
             ttl_days,
             mind,
+            allow_domains,
         } => {
             // Check every input before creating anything.
             let (text, def) = match from {
@@ -471,6 +481,16 @@ fn execute(command: Command, root: &std::path::Path) -> Result<ExitCode, Box<dyn
                 objective,
                 done_when,
             };
+            let text = if allow_domains.is_empty() {
+                text
+            } else {
+                check_domains(&allow_domains)?;
+                Some(definition::with_list(
+                    text.as_deref().unwrap_or(""),
+                    "allow_domains",
+                    &allow_domains,
+                ))
+            };
             let mut history = History::create(root, &name, goal, limits)?;
             if let Some(text) = &text {
                 history.set_instructions(text)?;
@@ -489,11 +509,17 @@ fn execute(command: Command, root: &std::path::Path) -> Result<ExitCode, Box<dyn
                 println!("Next: `habitat run {name}`.");
             }
         }
-        Command::Set { name, from, mind } => {
-            if mind.is_none() && from.is_none() {
-                eprintln!("habitat set: pass --from and/or --mind.");
+        Command::Set {
+            name,
+            from,
+            mind,
+            allow_domains,
+        } => {
+            if mind.is_none() && from.is_none() && allow_domains.is_empty() {
+                eprintln!("habitat set: pass --from, --mind and/or --allow-domain.");
                 return Ok(ExitCode::from(2));
             }
+            check_domains(&allow_domains)?;
             let mut history = History::open(root, &name)?;
             let manifest = history.manifest()?;
             let mut mind = mind;
@@ -537,6 +563,12 @@ fn execute(command: Command, root: &std::path::Path) -> Result<ExitCode, Box<dyn
                     mind = def.mind;
                 }
             }
+            if !allow_domains.is_empty() {
+                let current = history.instructions()?.unwrap_or_default();
+                let text = definition::with_list(&current, "allow_domains", &allow_domains);
+                history.set_instructions(&text)?;
+                println!("It may reach: {}.", reach(&allow_domains));
+            }
             if let Some(spec) = mind {
                 HttpMind::from_spec_with(&spec, |_| Some(String::new()))?;
                 history.set_mind(&spec)?;
@@ -574,6 +606,11 @@ fn execute(command: Command, root: &std::path::Path) -> Result<ExitCode, Box<dyn
                 "Limits:   ${:.2} budget, {} {days}",
                 manifest.limits.budget_usd, manifest.limits.ttl_days
             );
+            if let Some(text) = history.instructions()?
+                && let Some(domains) = AgentDefinition::parse(&text)?.allow_domains
+            {
+                println!("Domains:  {}", reach(&domains));
+            }
             if !matches!(
                 manifest.state,
                 LifecycleState::Retired | LifecycleState::Moving
@@ -1192,6 +1229,35 @@ fn move_over_ssh(
     }
 }
 
+/// Refuses domains that are not domains: no scheme, path, port or spaces.
+fn check_domains(domains: &[String]) -> Result<(), Box<dyn Error>> {
+    for domain in domains {
+        let ok = domain == "*"
+            || (!domain.is_empty()
+                && domain
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-'));
+        if !ok {
+            return Err(format!(
+                "`{domain}` is not a domain; write it like `api.example.com` (no https://, path or port), or `*` for any"
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
+/// `api.a.com, b.com`, or `any domain`.
+fn reach(domains: &[String]) -> String {
+    if domains.iter().any(|d| d == "*") {
+        "any domain".into()
+    } else if domains.is_empty() {
+        "no domain".into()
+    } else {
+        domains.join(", ")
+    }
+}
+
 /// Lists the links a bundle left out, if any.
 fn print_left_out(left_out: &[String]) {
     if left_out.is_empty() {
@@ -1258,6 +1324,14 @@ fn arrival_notes(name: &str, arrival: &bundle::Arrival) -> Result<Vec<String>, B
         if left_out.len() > 10 {
             notes.push("  ...".into());
         }
+    }
+    if let Some(text) = arrival.history.instructions()?
+        && let Some(domains) = AgentDefinition::parse(&text)?.allow_domains
+    {
+        notes.push(format!(
+            "It may reach {}, as its definition says (change it with `habitat set {name} --allow-domain`).",
+            reach(&domains)
+        ));
     }
     let dropped = dropped_on_last_move(&arrival.history)?;
     if !dropped.is_empty() {
@@ -1592,6 +1666,15 @@ fn run_agent(
     let domains = if allow_domains.is_empty() {
         definition.allow_domains.clone().unwrap_or_default()
     } else {
+        if definition.allow_domains.as_ref() != Some(&allow_domains) {
+            println!(
+                "note: --allow-domain is for this run only. To keep it, so it also travels with `{name}`: habitat set {name}{}",
+                allow_domains
+                    .iter()
+                    .map(|d| format!(" --allow-domain {d}"))
+                    .collect::<String>()
+            );
+        }
         allow_domains
     };
     let egress = (!domains.is_empty() && !domains.iter().any(|d| d == "*"))
@@ -2598,6 +2681,7 @@ mod tests {
             budget: Some(30.0),
             ttl_days: Some(90),
             mind: Some("ollama/qwen3".into()),
+            allow_domains: Vec::new(),
         };
         assert_eq!(execute(create, root.path()).unwrap(), ExitCode::SUCCESS);
         let status = Command::Status {
@@ -2630,6 +2714,7 @@ mod tests {
             budget: None,
             ttl_days: None,
             mind: None,
+            allow_domains: Vec::new(),
         };
         execute(create, root).unwrap()
     }
@@ -2658,6 +2743,7 @@ mod tests {
             name: "news".into(),
             from: Some(root.join("news.md")),
             mind: None,
+            allow_domains: Vec::new(),
         };
         assert_eq!(
             execute(set(root.path()), root.path()).unwrap(),
@@ -2687,6 +2773,7 @@ mod tests {
             budget: None,
             ttl_days: None,
             mind: None,
+            allow_domains: Vec::new(),
         };
         assert_eq!(execute(create, root.path()).unwrap(), ExitCode::SUCCESS);
         let run = run_agent(
@@ -2711,6 +2798,7 @@ mod tests {
             name: "a".into(),
             from: None,
             mind: Some("nonsense".into()),
+            allow_domains: Vec::new(),
         };
         assert!(execute(bad, root.path()).is_err());
     }
@@ -2846,6 +2934,7 @@ mod tests {
                 budget: Some(1.0),
                 ttl_days: None,
                 mind: None,
+                allow_domains: Vec::new(),
             })
             .unwrap(),
             ExitCode::SUCCESS
@@ -2911,6 +3000,7 @@ mod tests {
                 budget: Some(1.0),
                 ttl_days: None,
                 mind: None,
+                allow_domains: Vec::new(),
             })
             .unwrap(),
             ExitCode::SUCCESS
@@ -3010,6 +3100,77 @@ mod tests {
     }
 
     #[test]
+    fn domains_are_saved_and_travel() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("agents");
+        let run = |command: Command| execute(command, &root);
+        let create = |domains: Vec<String>| Command::Create {
+            name: Some("clima".into()),
+            from: None,
+            goal: Some("g".into()),
+            done: Some("d".into()),
+            budget: Some(1.0),
+            ttl_days: None,
+            mind: None,
+            allow_domains: domains,
+        };
+        assert!(run(create(vec!["https://api.open-meteo.com".into()])).is_err());
+        assert!(
+            !root.join("clima").exists(),
+            "nothing is created on a bad domain"
+        );
+        run(create(vec!["api.open-meteo.com".into()])).unwrap();
+        let saved = |root: &std::path::Path| {
+            let text = History::open(root, "clima")
+                .unwrap()
+                .instructions()
+                .unwrap()
+                .unwrap();
+            AgentDefinition::parse(&text).unwrap().allow_domains
+        };
+        assert_eq!(saved(&root), Some(vec!["api.open-meteo.com".into()]));
+
+        run(Command::Set {
+            name: "clima".into(),
+            from: None,
+            mind: None,
+            allow_domains: vec!["api.open-meteo.com".into(), "wttr.in".into()],
+        })
+        .unwrap();
+        assert_eq!(
+            saved(&root),
+            Some(vec!["api.open-meteo.com".into(), "wttr.in".into()])
+        );
+
+        run(Command::Move {
+            name: "clima".into(),
+            to: home.path().join("clima.habitat").display().to_string(),
+            install: false,
+            recipients: Vec::new(),
+            no_encrypt: true,
+        })
+        .unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let arrival = bundle::move_in(
+            other.path(),
+            &home.path().join("clima.habitat"),
+            "local:other",
+            &bundle::Unlock::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            saved(other.path()),
+            Some(vec!["api.open-meteo.com".into(), "wttr.in".into()]),
+            "the domains travel with the agent"
+        );
+        let notes = arrival_notes("clima", &arrival).unwrap().join("\n");
+        assert!(
+            notes.contains("It may reach api.open-meteo.com, wttr.in"),
+            "{notes}"
+        );
+    }
+
+    #[test]
     fn grants_to_give_again_and_versions() {
         assert_eq!(grant_again("a", "shell"), "habitat grant a --shell");
         assert!(grant_again("a", "mcp:github").ends_with("habitat grant a --mcp github"));
@@ -3033,6 +3194,7 @@ mod tests {
             budget: Some(1.0),
             ttl_days: None,
             mind: None,
+            allow_domains: Vec::new(),
         });
         ok(Command::Sleep {
             name: "life".into(),
