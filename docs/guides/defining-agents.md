@@ -76,6 +76,7 @@ every run, as other agent tools do.
 | `shell` | Runs commands: in its VM, or on your computer with your grant |
 | `memory.save`, `memory.forget` | Keeps or drops facts to remember |
 | `sleep` | Sleeps until a time |
+| `agent.spawn`, `agent.wait`, `agent.result` | Spawn child agents, sleep until they end, read what they left; only with `habitat grant NAME --spawn` ([agents that spawn agents](orchestration.md)) |
 | `finish` | Declares the goal met; the agent retires |
 | `browser.navigate`, `browser.read`, `browser.click`, `browser.type` | Drive a real browser, when the agent has one ([Browsers](browsers.md)) |
 | `browser.show` | Opens a page in your own browser (host only, with your grant) |

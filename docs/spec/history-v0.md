@@ -127,6 +127,12 @@ Each line has a `kind` field. v0 kinds:
 | `wait` | The agent sleeps until its children end (all, or `any`), or until a time | `children`, `any`, `until` |
 | `collected` | The agent receives what a child that ended left: the budget it did not spend, and its files under `children/<child>/` | `child`, `returned_usd`, `files` |
 
+A tool that changes its own agent's history (`agent.spawn`, `agent.result`)
+does not write a separate entry: it puts the entries in its `tool_call`
+result, under `recorded` (for example one `spawned` entry), so the step and
+its effect are a single record. Readers treat those entries as if they
+followed the `tool_call`.
+
 Every entry also carries `seq` (a strictly increasing integer) and `at` (an
 RFC 3339 timestamp). Example:
 

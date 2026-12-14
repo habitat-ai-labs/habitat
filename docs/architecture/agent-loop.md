@@ -81,6 +81,9 @@ flowchart TD
 | `memory.save` | Read | Remember a fact (see [memory.md](memory.md)) |
 | `memory.forget` | Read | Forget a fact |
 | `sleep` | Read | Sleep until a time; the run ends and continues later (see [lifecycle.md](lifecycle.md)) |
+| `agent.spawn` | External | Spawn a child agent. Only with the `spawn` grant; see [lifecycle.md](lifecycle.md#children) |
+| `agent.wait` | Read | Sleep until its children end; the run ends like `sleep` |
+| `agent.result` | External | Read what its children left, and receive their files and unspent budget |
 | `finish` | Read | Declare the goal met, with a summary; the agent retires and leaves a legacy |
 
 The workspace is `<agent folder>/workspace`. File paths must be relative and

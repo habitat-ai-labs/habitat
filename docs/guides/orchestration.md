@@ -5,8 +5,9 @@ city, ticket or file, and each child works on its own. Habitat does not ship
 an orchestrator or fixed patterns. It gives you the pieces, and you decide
 the shape: fan out, a chain, a supervisor, a tree.
 
-Today you spawn children and wait for them from the command line, by hand or
-from your own script. Next come tools so the agent's own mind can do it.
+Three ways to drive a tree, with the same rules: the agent's own mind
+decides (its `agent.*` tools), your code decides (a script calling
+`habitat spawn`, `wait` and `result`), or you do it by hand.
 
 ## Spawn a child
 
@@ -135,6 +136,40 @@ habitat result lead
 `ended`, `outcome`, `spent_usd`, `budget_usd`, `returned_usd`, `folder` and
 `files` for each child.
 
+## Let the agent decide
+
+An agent with `--spawn` gets three tools:
+
+| Tool | What it does |
+| --- | --- |
+| `agent.spawn` | Spawns a child: a goal and done condition with its prompt, or a definition file from its workspace with `inputs`; optionally `budget_usd`, `mind`, `allow_domains`, and `permissions` it holds (`shell`, `read:/folder`, `spawn`, ...) |
+| `agent.wait` | Sleeps until its children end (all, or `any`), holding no body; the run ends and the daemon wakes it |
+| `agent.result` | Reads what its children left now: how each ended, what it spent, and their files under `children/<name>/` |
+
+Its own definition says when to use them, in plain words:
+
+```markdown
+---
+name: lead
+goal: Report next week's weather for Paris, Lima and Tokyo
+done_when: summary.md compares the three cities
+budget_usd: 1
+---
+Spawn one child per city with city.md (in your workspace) and the input
+`city`. Wait for them, then write summary.md from their reports in
+children/<name>/report.md.
+```
+
+```bash
+habitat create --from lead.md --mind openrouter/<vendor>/<model>
+habitat grant lead --spawn --max-children 3 --max-depth 1
+mkdir -p ~/.habitat/agents/lead/workspace && cp city.md ~/.habitat/agents/lead/workspace/
+habitat daemon        # runs lead, then its children side by side, then lead again
+```
+
+The steps are in its log like any other. Resuming it never spawns a child
+twice: what a tool changed is recorded with the step itself.
+
 ## What a child gets
 
 | | Default | Limit |
@@ -175,7 +210,7 @@ habitat retire lead
 
 ## Limits for now
 
-- The parent must not be running while you spawn its children or read their
-  results.
+- From the command line, the parent must not be running while you spawn its
+  children or read their results; its own tools work while it runs.
 - A tree moves as a whole or not at all: a parent with children still
   working does not move, nor does a child whose parent lives here.

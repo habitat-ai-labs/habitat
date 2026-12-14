@@ -136,6 +136,15 @@ counted against the parent), and its legacy and the files its definition
 agent is told once, before its next step, who ended, how, and where their
 files are.
 
+The agent can do all this itself with the tools `agent.spawn`, `agent.wait`
+and `agent.result`, offered when it holds the `spawn` grant. They follow the
+same rules and run on this machine inside its run, whatever its body. What
+they change in the agent's own history is recorded inside the tool's result
+(under `recorded`), so a resumed agent replays the step and never spawns a
+child, or gets a budget back, twice. An unnamed child is named after the
+step (`PARENT-<definition>-<step>`), so even a step interrupted after the
+child was made finds the same child again.
+
 A tree moves as a whole or not at all, for now: a parent with children still
 working does not move, nor does a child whose parent lives here.
 
@@ -233,7 +242,6 @@ Details:
 - Moving through S3 or SSH without a file.
 - Waking on other events (a message, a webhook); today the daemon wakes
   agents on time and when the children they wait for end.
-- Children spawned and waited for by the agent's own tools.
 - Waking agents from a phone or the cloud; today `habitat daemon` wakes them
   on the machine where they live.
 - Secrets revoked on retirement (secrets are not built yet).
