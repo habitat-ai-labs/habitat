@@ -91,6 +91,12 @@ enum Command {
         /// more. Saved in its definition, so it travels with the agent.
         #[arg(long = "allow-domain", value_name = "DOMAIN")]
         allow_domains: Vec<String>,
+        /// A value it is created with, `name=value`: filled in where its goal,
+        /// done condition or definition say `{{name}}`, and shown to it.
+        /// Repeat for more. One definition, many agents: one per ticket, per
+        /// customer, per file.
+        #[arg(long = "input", value_name = "NAME=VALUE")]
+        inputs: Vec<String>,
     },
     /// Update an agent's definition, default mind or domains. Every change is kept in the log.
     Set {
@@ -492,17 +498,31 @@ fn execute(command: Command, root: &std::path::Path) -> Result<ExitCode, Box<dyn
             ttl_days,
             mind,
             allow_domains,
+            inputs,
         } => {
             // Check every input before creating anything.
+            let values = parse_inputs(&inputs)?;
             let (text, def) = match from {
                 Some(path) => {
-                    let text = read_definition(&path)?;
+                    let raw = read_definition(&path)?;
+                    let declared = AgentDefinition::parse(&raw)
+                        .map_err(|e| format!("{}: {e}", path.display()))?
+                        .inputs;
+                    check_inputs(declared.as_deref(), &values)?;
+                    let text = definition::fill_inputs(&raw, &values)
+                        .map_err(|e| format!("{}: {e}", path.display()))?;
                     let def = AgentDefinition::parse(&text)
                         .map_err(|e| format!("{}: {e}", path.display()))?;
                     (Some(text), def)
                 }
                 None => (None, AgentDefinition::default()),
             };
+            let goal = goal
+                .map(|g| definition::fill_inputs(&g, &values))
+                .transpose()?;
+            let done = done
+                .map(|d| definition::fill_inputs(&d, &values))
+                .transpose()?;
             let Some(name) = name.or(def.name.clone()) else {
                 eprintln!(
                     "habitat create: give the agent a name, or set `name` in the definition."
@@ -546,6 +566,9 @@ fn execute(command: Command, root: &std::path::Path) -> Result<ExitCode, Box<dyn
             }
             if let Some(spec) = &mind {
                 history.set_mind(spec)?;
+            }
+            if !values.is_empty() {
+                history.set_inputs(values)?;
             }
             let manifest = history.manifest()?;
             println!("Created agent `{name}` ({})", manifest.agent_id);
@@ -659,6 +682,14 @@ fn execute(command: Command, root: &std::path::Path) -> Result<ExitCode, Box<dyn
                 && let Some(domains) = AgentDefinition::parse(&text)?.allow_domains
             {
                 println!("Domains:  {}", reach(&domains));
+            }
+            if !manifest.inputs.is_empty() {
+                let list: Vec<String> = manifest
+                    .inputs
+                    .iter()
+                    .map(|(k, v)| format!("{k}={}", clip(v, 40)))
+                    .collect();
+                println!("Inputs:   {}", list.join(", "));
             }
             if !matches!(
                 manifest.state,
@@ -1263,6 +1294,53 @@ fn move_over_ssh(
         )
         .into()),
     }
+}
+
+/// `name=value` pairs from `--input`, by name.
+fn parse_inputs(
+    pairs: &[String],
+) -> Result<std::collections::BTreeMap<String, String>, Box<dyn Error>> {
+    let mut values = std::collections::BTreeMap::new();
+    for pair in pairs {
+        let Some((name, value)) = pair.split_once('=') else {
+            return Err(format!("`{pair}`: write an input as name=value").into());
+        };
+        let name = name.trim();
+        if !definition::valid_input_name(name) {
+            return Err(format!("`{name}` cannot name an input: use a-z, 0-9, `_` and `-`").into());
+        }
+        if values.insert(name.to_owned(), value.to_owned()).is_some() {
+            return Err(format!("input `{name}` is given twice").into());
+        }
+    }
+    Ok(values)
+}
+
+/// When a definition lists its inputs, every one must be given, and nothing
+/// else: a typo is caught before the agent exists.
+fn check_inputs(
+    declared: Option<&[String]>,
+    values: &std::collections::BTreeMap<String, String>,
+) -> Result<(), Box<dyn Error>> {
+    let Some(declared) = declared else {
+        return Ok(());
+    };
+    let missing: Vec<&String> = declared
+        .iter()
+        .filter(|d| !values.contains_key(*d))
+        .collect();
+    if !missing.is_empty() {
+        let flags: Vec<String> = missing.iter().map(|m| format!("--input {m}=...")).collect();
+        return Err(format!("this definition needs {}", flags.join(" ")).into());
+    }
+    if let Some(extra) = values.keys().find(|k| !declared.contains(k)) {
+        return Err(format!(
+            "`{extra}` is not one of this definition's inputs ({})",
+            declared.join(", ")
+        )
+        .into());
+    }
+    Ok(())
 }
 
 /// Refuses domains that are not domains: no scheme, path, port or spaces.
@@ -2007,7 +2085,9 @@ fn run_agent(
     println!("Workspace: {}\n", workspace.display());
 
     let today = habitat_core::history::now();
+    let inputs: Vec<(String, String)> = manifest.inputs.clone().into_iter().collect();
     let spec_view = AgentSpec {
+        inputs: &inputs,
         name,
         objective: &manifest.goal.objective,
         done_when: &manifest.goal.done_when,
@@ -2861,6 +2941,7 @@ mod tests {
             ttl_days: Some(90),
             mind: Some("ollama/qwen3".into()),
             allow_domains: Vec::new(),
+            inputs: Vec::new(),
         };
         assert_eq!(execute(create, root.path()).unwrap(), ExitCode::SUCCESS);
         let status = Command::Status {
@@ -2894,6 +2975,7 @@ mod tests {
             ttl_days: None,
             mind: None,
             allow_domains: Vec::new(),
+            inputs: Vec::new(),
         };
         execute(create, root).unwrap()
     }
@@ -2953,6 +3035,7 @@ mod tests {
             ttl_days: None,
             mind: None,
             allow_domains: Vec::new(),
+            inputs: Vec::new(),
         };
         assert_eq!(execute(create, root.path()).unwrap(), ExitCode::SUCCESS);
         let run = run_agent(
@@ -3114,6 +3197,7 @@ mod tests {
                 ttl_days: None,
                 mind: None,
                 allow_domains: Vec::new(),
+                inputs: Vec::new(),
             })
             .unwrap(),
             ExitCode::SUCCESS
@@ -3180,6 +3264,7 @@ mod tests {
                 ttl_days: None,
                 mind: None,
                 allow_domains: Vec::new(),
+                inputs: Vec::new(),
             })
             .unwrap(),
             ExitCode::SUCCESS
@@ -3292,6 +3377,7 @@ mod tests {
             ttl_days: None,
             mind: None,
             allow_domains: domains,
+            inputs: Vec::new(),
         };
         assert!(run(create(vec!["https://api.open-meteo.com".into()])).is_err());
         assert!(
@@ -3464,6 +3550,82 @@ mod tests {
     }
 
     #[test]
+    fn one_definition_makes_one_agent_per_case() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("agents");
+        let file = home.path().join("support.md");
+        std::fs::write(
+            &file,
+            "---\n\
+             inputs: [ticket, customer]\n\
+             goal: Answer ticket {{ticket}} for {{customer}}\n\
+             done_when: reply-{{ticket}}.md is written\n\
+             ---\n\
+             Be kind to {{ customer }}. Keep {{secret:helpdesk}} out of replies.\n",
+        )
+        .unwrap();
+        let create = |name: &str, inputs: &[&str]| Command::Create {
+            name: Some(name.into()),
+            from: Some(file.clone()),
+            goal: None,
+            done: None,
+            budget: None,
+            ttl_days: None,
+            mind: None,
+            allow_domains: Vec::new(),
+            inputs: inputs.iter().map(|i| i.to_string()).collect(),
+        };
+        let run = |command| execute(command, &root);
+        let err = run(create("t1", &["ticket=1"])).unwrap_err().to_string();
+        assert!(err.contains("--input customer=..."), "{err}");
+        let err = run(create("t1", &["ticket=1", "customer=Acme", "tikcet=2"]))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("`tikcet` is not one of"), "{err}");
+        assert!(run(create("t1", &["ticket"])).is_err(), "name=value");
+        assert!(!root.join("t1").exists(), "nothing is made on a bad input");
+
+        for (name, ticket, customer) in [("t1", "1", "Acme"), ("t2", "2", "Globex")] {
+            let given = [format!("ticket={ticket}"), format!("customer={customer}")];
+            let given: Vec<&str> = given.iter().map(String::as_str).collect();
+            assert_eq!(run(create(name, &given)).unwrap(), ExitCode::SUCCESS);
+            let history = History::open(&root, name).unwrap();
+            let manifest = history.manifest().unwrap();
+            assert_eq!(
+                manifest.goal.objective,
+                format!("Answer ticket {ticket} for {customer}")
+            );
+            assert_eq!(
+                manifest.goal.done_when,
+                format!("reply-{ticket}.md is written")
+            );
+            assert_eq!(manifest.inputs["customer"], customer);
+            let text = history.instructions().unwrap().unwrap();
+            assert!(text.contains(&format!("Be kind to {customer}.")), "{text}");
+            assert!(
+                text.contains("{{secret:helpdesk}}"),
+                "secrets are not inputs"
+            );
+        }
+
+        // Flags fill in too, without a definition.
+        let flags = Command::Create {
+            name: Some("t3".into()),
+            from: None,
+            goal: Some("Translate {{file}}".into()),
+            done: Some("{{file}}.es exists".into()),
+            budget: None,
+            ttl_days: None,
+            mind: None,
+            allow_domains: Vec::new(),
+            inputs: vec!["file=notes.md".into()],
+        };
+        assert_eq!(run(flags).unwrap(), ExitCode::SUCCESS);
+        let manifest = History::open(&root, "t3").unwrap().manifest().unwrap();
+        assert_eq!(manifest.goal.done_when, "notes.md.es exists");
+    }
+
+    #[test]
     fn grants_to_give_again_and_versions() {
         assert_eq!(grant_again("a", "shell"), "habitat grant a --shell");
         assert!(grant_again("a", "mcp:github").ends_with("habitat grant a --mcp github"));
@@ -3488,6 +3650,7 @@ mod tests {
             ttl_days: None,
             mind: None,
             allow_domains: Vec::new(),
+            inputs: Vec::new(),
         });
         ok(Command::Sleep {
             name: "life".into(),

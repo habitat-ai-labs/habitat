@@ -134,6 +134,8 @@ pub struct AgentSpec<'a> {
     pub today: Option<&'a str>,
     /// Where it runs, in one line: the host or a VM, its system, what it reaches.
     pub body: Option<&'a str>,
+    /// The values it was created with, by name.
+    pub inputs: &'a [(String, String)],
 }
 
 /// Builds the system prompt.
@@ -156,6 +158,7 @@ pub fn system_prompt(
         "You are {name}, an agent running on Habitat AI.\n{today}\n\
          ## Goal\n{objective}\n\n\
          ## Done when\n{done_when}\n\n\
+         {inputs}\
          ## Runtime\n\
          {body}\
          - Every answer and every tool call is a recorded step. If your machine stops, you \
@@ -172,6 +175,16 @@ pub fn system_prompt(
             .unwrap_or_default(),
         objective = agent.objective,
         done_when = agent.done_when,
+        inputs = if agent.inputs.is_empty() {
+            String::new()
+        } else {
+            let lines: String = agent
+                .inputs
+                .iter()
+                .map(|(name, value)| format!("- {name}: {value}\n"))
+                .collect();
+            format!("## Inputs\nYou were created with these values:\n{lines}\n")
+        },
         memory = if tools.iter().any(|t| t.name == memory::SAVE) {
             " Facts you save with `memory.save` stay in this prompt."
         } else {
@@ -644,6 +657,7 @@ mod tests {
             project_context: None,
             today: None,
             body: None,
+            inputs: &[],
         }
     }
 
@@ -1014,6 +1028,22 @@ mod tests {
             "the author's definition comes before project context"
         );
         assert!(!prompt.contains("professional"), "no advice from Habitat");
+        assert!(!prompt.contains("## Inputs"), "no inputs, no section");
+        let inputs = [("ticket".to_string(), "1234".to_string())];
+        let with_inputs = system_prompt(
+            &AgentSpec {
+                inputs: &inputs,
+                ..self::spec()
+            },
+            &[],
+            1.0,
+            1.0,
+        );
+        assert!(
+            with_inputs
+                .contains("## Inputs\nYou were created with these values:\n- ticket: 1234\n")
+        );
+        assert!(with_inputs.find("## Inputs") < with_inputs.find("## Runtime"));
         assert!(
             !prompt.contains("memory.save"),
             "only tools the agent has are mentioned"
