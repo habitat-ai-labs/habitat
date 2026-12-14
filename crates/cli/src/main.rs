@@ -2630,10 +2630,7 @@ fn read_passphrase(confirm: bool) -> Result<bundle::SecretString, Box<dyn Error>
 
 /// How this machine is named in move records.
 fn body_label() -> String {
-    let host = std::env::var("COMPUTERNAME")
-        .or_else(|_| std::env::var("HOSTNAME"))
-        .unwrap_or_else(|_| "this-machine".into());
-    format!("local:{host}")
+    format!("local:{}", habitat_bodies::machine_name())
 }
 
 /// `$HABITAT_HOME/agents`, or `~/.habitat/agents`.

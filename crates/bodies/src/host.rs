@@ -13,6 +13,35 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+/// This computer's name: `COMPUTERNAME` on Windows, else what `hostname`
+/// says (without a domain such as `.local`), else `this-machine`.
+pub fn machine_name() -> String {
+    static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| {
+        let name = std::env::var("COMPUTERNAME")
+            .or_else(|_| std::env::var("HOSTNAME"))
+            .ok()
+            .or_else(|| {
+                let out = std::process::Command::new("hostname").output().ok()?;
+                out.status
+                    .success()
+                    .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+            });
+        short_name(name.as_deref().unwrap_or(""))
+    })
+    .clone()
+}
+
+/// `MacBook-Air.local` as `MacBook-Air`; empty as `this-machine`.
+fn short_name(name: &str) -> String {
+    let name = name.trim().split('.').next().unwrap_or("").trim();
+    if name.is_empty() {
+        "this-machine".into()
+    } else {
+        name.to_owned()
+    }
+}
+
 /// Runs the agent on this computer.
 #[derive(Debug, Clone)]
 pub struct HostBody {
@@ -23,9 +52,7 @@ pub struct HostBody {
 impl HostBody {
     /// A host body working in `workspace`.
     pub fn new(workspace: impl Into<PathBuf>) -> Self {
-        let machine = std::env::var("COMPUTERNAME")
-            .or_else(|_| std::env::var("HOSTNAME"))
-            .unwrap_or_else(|_| "this-machine".into());
+        let machine = machine_name();
         Self {
             workspace: workspace.into(),
             machine,
@@ -267,5 +294,16 @@ mod tests {
             .unwrap();
         assert!(out.truncated);
         assert_eq!(out.stdout.len(), OUTPUT_LIMIT);
+    }
+
+    #[test]
+    fn machine_names_are_short() {
+        assert_eq!(
+            short_name("MacBook-Air-de-Yamilet.local\n"),
+            "MacBook-Air-de-Yamilet"
+        );
+        assert_eq!(short_name("DESKTOP-3RPIH61"), "DESKTOP-3RPIH61");
+        assert_eq!(short_name("  "), "this-machine");
+        assert_ne!(machine_name(), "");
     }
 }
