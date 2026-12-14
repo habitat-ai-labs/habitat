@@ -805,11 +805,15 @@ impl Mind for HttpMind {
 /// asked, and so on. A spec lists them with commas:
 /// `openrouter/deepseek/deepseek-v4.1-flash-1017, anthropic/<model>, ollama/qwen3`.
 /// A mind whose key is not set on this machine is left out, and said so in
-/// [`Minds::left_out`], as long as another one can answer.
+/// [`Minds::left_out`], as long as another one can answer. A mind that fails
+/// in a way that does not pass by itself (a rejected key, no credit, an
+/// unknown model) is not asked again for the rest of the run.
 pub struct Minds {
     spec: String,
     minds: Vec<HttpMind>,
     left_out: Vec<String>,
+    /// Why each mind is no longer asked in this run, if it is not.
+    benched: std::sync::Mutex<Vec<Option<String>>>,
 }
 
 impl Minds {
@@ -844,10 +848,12 @@ impl Minds {
         if minds.is_empty() {
             return Err(missing.unwrap_or_else(|| MindError::InvalidSpec(spec.to_owned())));
         }
+        let benched = std::sync::Mutex::new(vec![None; minds.len()]);
         Ok(Self {
             spec: parts.join(", "),
             minds,
             left_out,
+            benched,
         })
     }
 
@@ -867,13 +873,33 @@ impl Minds {
             spec: self.spec,
             minds: self.minds.into_iter().map(f).collect(),
             left_out: self.left_out,
+            benched: self.benched,
         }
     }
 
-    /// The first mind's published limits.
+    /// What the providers publish, for the smallest of the minds: whichever
+    /// mind answers, the conversation and each answer fit it.
     pub fn limits(&self) -> ModelLimits {
-        self.minds.first().map(HttpMind::limits).unwrap_or_default()
+        let all: Vec<ModelLimits> = self.minds.iter().map(HttpMind::limits).collect();
+        ModelLimits {
+            context: all.iter().filter_map(|l| l.context).min(),
+            max_output: all.iter().filter_map(|l| l.max_output).min(),
+        }
     }
+}
+
+/// Whether an error will happen again if the same mind is asked again soon:
+/// a missing or rejected key, no credit, no access, an unknown model.
+/// Outages and rate limits pass.
+fn lasting(err: &MindError) -> bool {
+    matches!(
+        err,
+        MindError::MissingKey(_)
+            | MindError::Provider {
+                status: 401..=404,
+                ..
+            }
+    )
 }
 
 /// The minds named in a spec: `a, b, c` or `[a, b, c]`.
@@ -893,24 +919,48 @@ impl Mind for Minds {
     }
 
     fn complete(&self, request: &ModelRequest) -> Result<ModelResponse, MindError> {
+        if let [only] = self.minds.as_slice() {
+            return only.complete(request);
+        }
+        let benched = |i: usize| {
+            self.benched
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(i)
+                .cloned()
+                .flatten()
+        };
         let mut failed = Vec::new();
-        let mut last = None;
-        for mind in &self.minds {
+        let mut skipped = Vec::new();
+        for (i, mind) in self.minds.iter().enumerate() {
+            if let Some(reason) = benched(i) {
+                skipped.push(format!("{}: not asked, {reason}", mind.spec()));
+                continue;
+            }
             match mind.complete(request) {
                 Ok(mut answer) => {
                     answer.failed_over = failed;
                     return Ok(answer);
                 }
-                Err(err) => {
-                    failed.push(format!("{}: {err}", mind.spec()));
-                    last = Some(err);
+                Err(err) if lasting(&err) => {
+                    failed.push(format!(
+                        "{}: {err} (not asked again in this run)",
+                        mind.spec()
+                    ));
+                    if let Some(slot) = self
+                        .benched
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get_mut(i)
+                    {
+                        *slot = Some(format!("it failed earlier in this run: {err}"));
+                    }
                 }
+                Err(err) => failed.push(format!("{}: {err}", mind.spec())),
             }
         }
-        match last {
-            Some(err) if self.minds.len() == 1 => Err(err),
-            _ => Err(MindError::AllFailed(failed.join("; "))),
-        }
+        failed.extend(skipped);
+        Err(MindError::AllFailed(failed.join("; ")))
     }
 }
 
@@ -1421,6 +1471,10 @@ mod tests {
         assert_eq!(answer.failed_over.len(), 1);
         assert!(answer.failed_over[0].starts_with("anthropic/claude-x: "));
         assert!(answer.failed_over[0].contains("503"));
+        assert!(
+            !answer.failed_over[0].contains("not asked again"),
+            "an outage passes: it is asked again next time"
+        );
 
         // One mind fails as itself; a chain says every mind failed.
         let (down, _c) = fake_server(500, json!({"error": {"message": "boom"}}));
@@ -1452,5 +1506,39 @@ mod tests {
             Minds::from_spec_with("anthropic/a, anthropic/b", |_| None),
             Err(MindError::MissingKey("ANTHROPIC_API_KEY"))
         ));
+    }
+
+    #[test]
+    fn a_rejected_key_is_not_tried_again_in_the_run() {
+        let (rejected, _a) = fake_server(
+            401,
+            json!({"type": "error", "error": {"type": "authentication_error", "message": "invalid x-api-key"}}),
+        );
+        let (up, _b) = fake_server(
+            200,
+            json!({
+                "model": "qwen3",
+                "choices": [{"message": {"role": "assistant", "content": "Hi"}}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1}
+            }),
+        );
+        let minds = Minds::from_spec_with("anthropic/claude-x, ollama/qwen3", |name| match name {
+            "ANTHROPIC_API_KEY" => Some("bad".into()),
+            "ANTHROPIC_BASE_URL" => Some(rejected.clone()),
+            "OLLAMA_HOST" => Some(up.clone()),
+            _ => None,
+        })
+        .unwrap();
+        let first = minds.complete(&request()).unwrap();
+        assert!(first.failed_over[0].contains("not asked again in this run"));
+        // Both fake servers are gone now. Anthropic is not asked again, so the
+        // only new failure is Ollama's, and Anthropic is said to be benched.
+        let err = minds.complete(&request()).unwrap_err().to_string();
+        assert!(err.contains("ollama/qwen3: cannot reach"), "{err}");
+        assert!(
+            err.contains("anthropic/claude-x: not asked, it failed earlier in this run"),
+            "{err}"
+        );
+        assert!(!err.contains("anthropic/claude-x: cannot reach"), "{err}");
     }
 }
