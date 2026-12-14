@@ -65,6 +65,9 @@ pub struct AgentDefinition {
     pub max_steps: Option<u64>,
     /// The most tokens one answer may have.
     pub max_tokens: Option<u32>,
+    /// Names of the values it needs when created (`--input name=value`),
+    /// written `{{name}}` in its goal, done condition or prompt.
+    pub inputs: Option<Vec<String>>,
     /// The author's prompt: everything after the frontmatter.
     pub body: String,
 }
@@ -88,6 +91,7 @@ pub const KEYS: &[&str] = &[
     "context_window",
     "max_steps",
     "max_tokens",
+    "inputs",
 ];
 
 #[derive(Debug, Clone, PartialEq)]
@@ -179,6 +183,13 @@ impl AgentDefinition {
                 "max_steps" => {
                     def.max_steps = Some(text()?.parse().map_err(|_| bad("expected steps"))?)
                 }
+                "inputs" => {
+                    let names = list()?;
+                    if let Some(bad) = names.iter().find(|n| !valid_input_name(n)) {
+                        return Err(bad_name(bad));
+                    }
+                    def.inputs = Some(names);
+                }
                 "max_tokens" => {
                     def.max_tokens = Some(
                         text()?
@@ -197,6 +208,76 @@ impl AgentDefinition {
             }
         }
         Ok(def)
+    }
+}
+
+/// Whether `name` can name an input: a-z, 0-9, `_` and `-`, up to 64.
+pub fn valid_input_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+}
+
+fn bad_name(name: &str) -> CoreError {
+    CoreError::Corrupt(format!(
+        "`{name}` cannot name an input: use a-z, 0-9, `_` and `-`"
+    ))
+}
+
+/// `text` with every `{{name}}` (or `{{ name }}`) replaced by its value.
+/// A placeholder with no value is an error, so an agent never starts with a
+/// hole in its goal. Braces around anything that is not an input name, such
+/// as `{{secret:github}}`, are left as they are.
+pub fn fill_inputs(
+    text: &str,
+    values: &std::collections::BTreeMap<String, String>,
+) -> Result<String, CoreError> {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    let mut missing = Vec::new();
+    while let Some(start) = rest.find("{{") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        let Some(end) = after.find("}}") else {
+            out.push_str(&rest[start..]);
+            rest = "";
+            break;
+        };
+        let name = after[..end].trim();
+        if valid_input_name(name) {
+            match values.get(name) {
+                Some(value) => out.push_str(value),
+                None => {
+                    if !missing.iter().any(|m| m == name) {
+                        missing.push(name.to_owned());
+                    }
+                    out.push_str(&rest[start..start + 2 + end + 2]);
+                }
+            }
+        } else {
+            out.push_str(&rest[start..start + 2 + end + 2]);
+        }
+        rest = &after[end + 2..];
+    }
+    out.push_str(rest);
+    if missing.is_empty() {
+        Ok(out)
+    } else {
+        Err(CoreError::Corrupt(format!(
+            "no value for {}: pass {}",
+            missing
+                .iter()
+                .map(|m| format!("`{{{{{m}}}}}`"))
+                .collect::<Vec<_>>()
+                .join(", "),
+            missing
+                .iter()
+                .map(|m| format!("--input {m}=..."))
+                .collect::<Vec<_>>()
+                .join(" ")
+        )))
     }
 }
 
@@ -449,5 +530,26 @@ mod tests {
             def.mind.as_deref(),
             Some("openrouter/deepseek/deepseek-v4.1-flash-1017, ollama/qwen3")
         );
+    }
+
+    #[test]
+    fn inputs_are_declared_and_filled() {
+        let def = AgentDefinition::parse("---\ninputs: [ticket, customer]\n---\nHi").unwrap();
+        assert_eq!(def.inputs, Some(vec!["ticket".into(), "customer".into()]));
+        assert!(AgentDefinition::parse("---\ninputs: [Ticket]\n---\n").is_err());
+
+        let values: std::collections::BTreeMap<String, String> =
+            [("ticket".to_string(), "1234".to_string())].into();
+        assert_eq!(
+            fill_inputs("Solve ticket {{ticket}}, then {{ ticket }} again", &values).unwrap(),
+            "Solve ticket 1234, then 1234 again"
+        );
+        assert_eq!(
+            fill_inputs("Header {{secret:github}} and {{ }} stay", &values).unwrap(),
+            "Header {{secret:github}} and {{ }} stay"
+        );
+        let err = fill_inputs("For {{customer}} and {{customer}}", &values).unwrap_err();
+        assert!(err.to_string().contains("--input customer=..."), "{err}");
+        assert_eq!(fill_inputs("open {{ end", &values).unwrap(), "open {{ end");
     }
 }

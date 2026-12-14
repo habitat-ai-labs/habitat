@@ -15,6 +15,7 @@ use crate::{
     AgentId, CoreError, Goal, HISTORY_FORMAT_VERSION, LifecycleState, Limits, LogEntry, SecretRef,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -54,6 +55,10 @@ pub struct Manifest {
     /// When a sleeping agent wakes up, RFC 3339.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wake_at: Option<String>,
+    /// The values it was created with (`habitat create --input name=value`),
+    /// already filled into its goal and definition, and shown to it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub inputs: BTreeMap<String, String>,
 }
 
 /// One line of the log: an entry plus its sequence number and timestamp.
@@ -100,6 +105,7 @@ impl History {
             mind: None,
             instructions_digest: None,
             wake_at: None,
+            inputs: BTreeMap::new(),
         };
         write_manifest(&dir, &manifest)?;
 
@@ -207,6 +213,19 @@ impl History {
                 LogEntry::Instructions { text, .. } => Some(text),
                 _ => None,
             }))
+    }
+
+    /// Records the values the agent was created with. Only before it starts:
+    /// they are part of what it is.
+    pub fn set_inputs(&mut self, inputs: BTreeMap<String, String>) -> Result<(), CoreError> {
+        let mut manifest = self.manifest()?;
+        if manifest.state != LifecycleState::Born {
+            return Err(CoreError::Corrupt(
+                "inputs are given when an agent is created".into(),
+            ));
+        }
+        manifest.inputs = inputs;
+        write_manifest(&self.dir, &manifest)
     }
 
     /// Sets or changes the default mind.
