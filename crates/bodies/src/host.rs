@@ -142,8 +142,7 @@ impl Body for HostBody {
                 break Some(status);
             }
             if started.elapsed() >= exec.timeout {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_tree(&mut child);
                 timed_out = true;
                 break None;
             }
@@ -178,6 +177,89 @@ impl Body for HostBody {
     fn stop(&mut self) -> Result<(), BodyError> {
         Ok(())
     }
+}
+
+/// Ends `child` and every program it started, so nothing it launched keeps
+/// running (or keeps its output open) after the command's time is up.
+fn kill_tree(child: &mut std::process::Child) {
+    let pid = child.id();
+    #[cfg(windows)]
+    {
+        let _ = Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(unix)]
+    {
+        // Every descendant, found before any is killed: once a parent dies,
+        // its children move to another parent and can no longer be traced.
+        let tree = descendants(pid);
+        if !tree.is_empty() {
+            let list: Vec<String> = tree.iter().map(u32::to_string).collect();
+            let _ = Command::new("sh")
+                .args(["-c", &format!("kill -9 {} 2>/dev/null", list.join(" "))])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// The processes started by `pid`, and by those, and so on.
+#[cfg(unix)]
+fn descendants(pid: u32) -> Vec<u32> {
+    let pairs = process_parents();
+    let mut found = Vec::new();
+    let mut frontier = vec![pid];
+    while let Some(parent) = frontier.pop() {
+        for &(child, of) in &pairs {
+            if of == parent && !found.contains(&child) && child != pid {
+                found.push(child);
+                frontier.push(child);
+            }
+        }
+    }
+    found
+}
+
+/// (process, its parent) for every process: from `/proc` on Linux (the VM
+/// has no `ps` to spare), from `ps` elsewhere.
+#[cfg(unix)]
+fn process_parents() -> Vec<(u32, u32)> {
+    let mut pairs = Vec::new();
+    if let Ok(entries) = std::fs::read_dir("/proc") {
+        for entry in entries.flatten() {
+            let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse().ok()) else {
+                continue;
+            };
+            let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+                continue;
+            };
+            // `pid (name) state ppid ...`; the name may hold spaces or `)`.
+            let ppid = stat
+                .rsplit_once(')')
+                .and_then(|(_, rest)| rest.split_whitespace().nth(1))
+                .and_then(|p| p.parse().ok());
+            if let Some(ppid) = ppid {
+                pairs.push((pid, ppid));
+            }
+        }
+    }
+    if pairs.is_empty()
+        && let Ok(out) = Command::new("ps").args(["-A", "-o", "pid=,ppid="]).output()
+    {
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            let mut parts = line.split_whitespace().filter_map(|p| p.parse().ok());
+            if let (Some(pid), Some(ppid)) = (parts.next(), parts.next()) {
+                pairs.push((pid, ppid));
+            }
+        }
+    }
+    pairs
 }
 
 type Reader = (Arc<Mutex<(Vec<u8>, bool)>>, thread::JoinHandle<()>);
@@ -279,6 +361,41 @@ mod tests {
         assert!(out.timed_out);
         assert!(!out.success());
         assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn programs_it_started_are_ended_too() {
+        let (dir, body) = body();
+        // A shell that starts a long program in the background and waits.
+        let out = body
+            .exec(
+                &Exec::shell("sleep 30 & echo $! > child.pid; wait")
+                    .timeout(Duration::from_millis(500)),
+            )
+            .unwrap();
+        assert!(out.timed_out);
+        let pid: u32 = std::fs::read_to_string(dir.path().join("workspace/child.pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        // Ended: gone, or a zombie waiting for a parent that never reaps.
+        let alive = || {
+            Command::new("ps")
+                .args(["-o", "stat=", "-p", &pid.to_string()])
+                .output()
+                .map(|o| {
+                    let stat = String::from_utf8_lossy(&o.stdout).trim().to_owned();
+                    !stat.is_empty() && !stat.starts_with('Z')
+                })
+                .unwrap_or(false)
+        };
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while alive() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!alive(), "the background `sleep` was left running");
     }
 
     #[test]
