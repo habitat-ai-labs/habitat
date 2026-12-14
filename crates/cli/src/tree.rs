@@ -20,9 +20,10 @@ use crate::{
 };
 use habitat_core::definition::{self, AgentDefinition};
 use habitat_core::grants::{Grants, Permission};
-use habitat_core::history::{self, History, Manifest};
+use habitat_core::history::{self, History, Manifest, Waiting};
 use habitat_core::{LifecycleState, LogEntry, when};
 use habitat_runtime::lifecycle::{self, Ending};
+use serde::Serialize;
 use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -103,7 +104,7 @@ pub fn spawn(
             LogEntry::ModelCall { response, .. } => response["cost_usd"].as_f64(),
             _ => None,
         })
-        .sum();
+        .fold(0.0, |total, cost| total + cost);
     let left = parent_manifest.limits.budget_usd - spent - history::set_aside_usd(&records);
     if left <= 0.0 {
         return Err(format!(
@@ -411,11 +412,15 @@ pub fn print_tree(root: &Path) -> Result<(), Box<dyn Error>> {
 }
 
 fn print_branch(all: &[Manifest], manifest: &Manifest, lead: &str, indent: &str) {
-    let wake = manifest
-        .wake_at
-        .as_ref()
-        .map(|at| format!(" until {at}"))
-        .unwrap_or_default();
+    let wake = match (&manifest.waiting, &manifest.wake_at) {
+        (Some(w), Some(at)) => format!(
+            " waiting for {} child{} until {at}",
+            w.children.len(),
+            if w.children.len() == 1 { "" } else { "ren" }
+        ),
+        (None, Some(at)) => format!(" until {at}"),
+        _ => String::new(),
+    };
     let label = format!("{lead}{}", manifest.name);
     println!("{label:<32} {:?}{wake}", manifest.state);
     let children: Vec<&Manifest> = all
@@ -436,6 +441,300 @@ fn print_branch(all: &[Manifest], manifest: &Manifest, lead: &str, indent: &str)
             &format!("{indent}{more}"),
         );
     }
+}
+
+/// Whether an agent has ended: retired, moved away or gone.
+pub fn ended(root: &Path, name: &str) -> bool {
+    History::open(root, name)
+        .and_then(|h| h.manifest())
+        .ok()
+        .is_none_or(|m| matches!(m.state, LifecycleState::Retired | LifecycleState::Moving))
+}
+
+/// Whether a wait is over: all its children ended, or one with `any`.
+pub fn wait_over(root: &Path, waiting: &Waiting) -> bool {
+    let mut ends = waiting.children.iter().map(|c| ended(root, c));
+    if waiting.any {
+        ends.any(|e| e)
+    } else {
+        ends.all(|e| e)
+    }
+}
+
+/// The children of `parent` to wait for or read: the ones named (each must
+/// be its child), or else all whose results it has not received yet.
+pub fn pick_children(
+    root: &Path,
+    parent: &History,
+    named: &[String],
+) -> Result<Vec<String>, Box<dyn Error>> {
+    let name = parent.manifest()?.name;
+    let children = History::children(root, &name)?;
+    if let Some(stranger) = named.iter().find(|n| !children.contains(n)) {
+        return Err(format!("`{stranger}` is not a child of `{name}`").into());
+    }
+    if !named.is_empty() {
+        return Ok(named.to_vec());
+    }
+    let records = parent.records()?;
+    Ok(children
+        .into_iter()
+        .filter(|c| !history::collected(&records, c))
+        .collect())
+}
+
+/// What a child left its parent.
+#[derive(Debug, Serialize)]
+pub struct ChildResult {
+    pub child: String,
+    /// `born`, `working`, `sleeping`, `moving` or `retired`.
+    pub state: String,
+    /// Whether it ended (retired or moved away).
+    pub ended: bool,
+    /// How it ended, from its legacy: "Goal met. ...", "Stopped ...".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<String>,
+    pub spent_usd: f64,
+    pub budget_usd: f64,
+    /// What came back to the parent's budget, once it ended.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub returned_usd: Option<f64>,
+    /// Where its files are, in the parent's workspace.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
+    /// Files copied there, relative to it.
+    pub files: Vec<String>,
+    /// Exports it declared that did not exist.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub missing: Vec<String>,
+}
+
+impl ChildResult {
+    /// One line for a person, and one for the files.
+    pub fn describe(&self, parent: &str) -> String {
+        let mut text = format!("`{}`  ", self.child);
+        match &self.outcome {
+            Some(outcome) => text.push_str(outcome),
+            None => text.push_str(&format!("still {} (not ended)", self.state)),
+        }
+        text.push_str(&format!(
+            "\n  spent ${:.4} of ${:.2}",
+            self.spent_usd, self.budget_usd
+        ));
+        if let Some(back) = self.returned_usd {
+            text.push_str(&format!("; ${back:.2} back to `{parent}`"));
+        }
+        if let Some(folder) = &self.folder {
+            text.push_str(&format!("\n  files in {folder}: {}", self.files.join(", ")));
+        }
+        if !self.missing.is_empty() {
+            text.push_str(&format!(
+                "\n  exports not found: {}",
+                self.missing.join(", ")
+            ));
+        }
+        text
+    }
+}
+
+/// Reads what `child` left and, the first time after it ended, gives it to
+/// its parent: the budget it did not spend, and its legacy and exported
+/// files under `children/<child>/` in the parent's workspace. The parent
+/// must not be running.
+pub fn collect(
+    root: &Path,
+    parent: &mut History,
+    child: &str,
+) -> Result<ChildResult, Box<dyn Error>> {
+    let history = History::open(root, child)?;
+    let manifest = history.manifest()?;
+    let records = history.records()?;
+    let spent_usd: f64 = records
+        .iter()
+        .filter_map(|r| match &r.entry {
+            LogEntry::ModelCall { response, .. } => response["cost_usd"].as_f64(),
+            _ => None,
+        })
+        .fold(0.0, |total, cost| total + cost);
+    let budget_usd = manifest.limits.budget_usd;
+    let ended = matches!(
+        manifest.state,
+        LifecycleState::Retired | LifecycleState::Moving
+    );
+    let state = serde_json::to_value(manifest.state)?
+        .as_str()
+        .unwrap_or("?")
+        .to_owned();
+    let mut result = ChildResult {
+        child: child.to_owned(),
+        state,
+        ended,
+        outcome: None,
+        spent_usd,
+        budget_usd,
+        returned_usd: None,
+        folder: None,
+        files: Vec::new(),
+        missing: Vec::new(),
+    };
+    if !ended {
+        return Ok(result);
+    }
+    let legacy = records.iter().rev().find_map(|r| match &r.entry {
+        LogEntry::Legacy { text } => Some(text.clone()),
+        _ => None,
+    });
+    result.outcome = Some(
+        legacy
+            .as_deref()
+            .and_then(outcome_of)
+            .unwrap_or_else(|| "moved away from this machine".to_owned()),
+    );
+    let folder = format!("children/{child}");
+    result.folder = Some(format!("{folder}/"));
+    let dest = parent.dir().join("workspace").join(&folder);
+    let parent_records = parent.records()?;
+    if history::collected(&parent_records, child) {
+        // Already given: list what is there.
+        if dest.is_dir() {
+            result.files = list_files(&dest, &dest)?;
+        }
+        result.returned_usd = parent_records.iter().find_map(|r| match &r.entry {
+            LogEntry::Collected {
+                child: c,
+                returned_usd,
+                ..
+            } if c == child => Some(*returned_usd),
+            _ => None,
+        });
+        return Ok(result);
+    }
+
+    std::fs::create_dir_all(&dest)?;
+    if let Some(text) = &legacy {
+        std::fs::write(dest.join("legacy.md"), text)?;
+        result.files.push("legacy.md".to_owned());
+    }
+    let exports = history
+        .instructions()?
+        .and_then(|text| AgentDefinition::parse(&text).ok())
+        .and_then(|def| def.exports)
+        .unwrap_or_default();
+    let workspace = history.dir().join("workspace");
+    for export in &exports {
+        let relative = export.trim().trim_end_matches(['/', '\\']);
+        if !definition::valid_export(relative) {
+            continue;
+        }
+        let from = workspace.join(relative);
+        let to = dest.join(relative);
+        let meta = match std::fs::symlink_metadata(&from) {
+            Ok(meta) if !meta.file_type().is_symlink() => meta,
+            _ => {
+                result.missing.push(export.clone());
+                continue;
+            }
+        };
+        if meta.is_dir() {
+            copy_dir(&from, &to)?;
+        } else {
+            if let Some(dir) = to.parent() {
+                std::fs::create_dir_all(dir)?;
+            }
+            std::fs::copy(&from, &to)?;
+        }
+    }
+    result.files = list_files(&dest, &dest)?;
+    let returned = (budget_usd - spent_usd).max(0.0);
+    parent.append(LogEntry::Collected {
+        child: child.to_owned(),
+        returned_usd: returned,
+        files: result.files.clone(),
+    })?;
+    result.returned_usd = Some(returned);
+    Ok(result)
+}
+
+/// The outcome line of a legacy, without its Markdown bold.
+fn outcome_of(legacy: &str) -> Option<String> {
+    let rest = legacy.split("## Outcome\n").nth(1)?;
+    let line = rest.lines().find(|l| !l.trim().is_empty())?;
+    Some(line.replace("**", "").trim().to_owned())
+}
+
+fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        let target = to.join(entry.file_name());
+        if kind.is_dir() {
+            copy_dir(&entry.path(), &target)?;
+        } else if kind.is_file() {
+            std::fs::copy(entry.path(), target)?;
+        }
+    }
+    Ok(())
+}
+
+/// Files under `dir`, relative to `base`, with `/`, sorted.
+fn list_files(dir: &Path, base: &Path) -> std::io::Result<Vec<String>> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if entry.file_type()?.is_dir() {
+            files.extend(list_files(&path, base)?);
+        } else if let Ok(relative) = path.strip_prefix(base) {
+            let parts: Vec<String> = relative
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect();
+            files.push(parts.join("/"));
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
+/// Gives `parent` what its children that ended left it, if it has not
+/// received it yet. Returns what to tell the agent, if anything came.
+pub fn collect_ended(root: &Path, parent: &mut History) -> Result<Option<String>, Box<dyn Error>> {
+    let name = parent.manifest()?.name;
+    let records = parent.records()?;
+    let mut lines = Vec::new();
+    let mut back = 0.0;
+    for child in History::children(root, &name)? {
+        if history::collected(&records, &child) || !ended(root, &child) {
+            continue;
+        }
+        let result = collect(root, parent, &child)?;
+        back += result.returned_usd.unwrap_or(0.0);
+        let files = if result.files.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " Its files are in {}: {}.",
+                result.folder.as_deref().unwrap_or(""),
+                result.files.join(", ")
+            )
+        };
+        lines.push(format!(
+            "- `{child}`: {}.{files}",
+            result
+                .outcome
+                .as_deref()
+                .unwrap_or("ended")
+                .trim_end_matches('.')
+        ));
+    }
+    if lines.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(format!(
+        "Agents you spawned have ended since your last step:\n{}\n${back:.2} of the budget you set aside for them came back to you.",
+        lines.join("\n")
+    )))
 }
 
 #[cfg(test)]

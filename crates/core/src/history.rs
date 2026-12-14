@@ -64,6 +64,20 @@ pub struct Manifest {
     /// than its parent does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<String>,
+    /// While it sleeps waiting for its children: which, and whether any
+    /// one of them is enough. `wake_at` is when it stops waiting anyway.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting: Option<Waiting>,
+}
+
+/// What a sleeping agent waits for, besides its wake time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Waiting {
+    /// Its children it waits for, by name.
+    pub children: Vec<String>,
+    /// Wake when the first of them ends, instead of all.
+    #[serde(default)]
+    pub any: bool,
 }
 
 /// One line of the log: an entry plus its sequence number and timestamp.
@@ -112,6 +126,7 @@ impl History {
             wake_at: None,
             inputs: BTreeMap::new(),
             parent: None,
+            waiting: None,
         };
         write_manifest(&dir, &manifest)?;
 
@@ -283,6 +298,28 @@ impl History {
         let mut manifest = self.manifest()?;
         manifest.state = LifecycleState::Sleeping;
         manifest.wake_at = Some(until.to_owned());
+        manifest.waiting = None;
+        write_manifest(&self.dir, &manifest)
+    }
+
+    /// Puts the agent to sleep until `children` end (all, or `any` one), or
+    /// until `until` (RFC 3339), whichever comes first.
+    pub fn wait(&mut self, children: &[String], any: bool, until: &str) -> Result<(), CoreError> {
+        self.append(LogEntry::Wait {
+            children: children.to_vec(),
+            any,
+            until: until.to_owned(),
+        })?;
+        self.append(LogEntry::State {
+            state: LifecycleState::Sleeping,
+        })?;
+        let mut manifest = self.manifest()?;
+        manifest.state = LifecycleState::Sleeping;
+        manifest.wake_at = Some(until.to_owned());
+        manifest.waiting = Some(Waiting {
+            children: children.to_vec(),
+            any,
+        });
         write_manifest(&self.dir, &manifest)
     }
 
@@ -294,6 +331,7 @@ impl History {
         let mut manifest = self.manifest()?;
         manifest.state = LifecycleState::Working;
         manifest.wake_at = None;
+        manifest.waiting = None;
         write_manifest(&self.dir, &manifest)
     }
 
@@ -397,16 +435,26 @@ impl History {
     }
 }
 
-/// Dollars the agent set aside for the children it spawned: part of its
-/// budget it can no longer spend itself.
+/// Dollars of the agent's budget gone to the children it spawned: set aside
+/// for them, less what those that ended gave back (so what they spent stays
+/// counted). Part of its budget it cannot spend itself.
 pub fn set_aside_usd(records: &[Record]) -> f64 {
     records
         .iter()
         .map(|r| match &r.entry {
             LogEntry::Spawned { budget_usd, .. } => *budget_usd,
+            LogEntry::Collected { returned_usd, .. } => -returned_usd,
             _ => 0.0,
         })
-        .sum()
+        .sum::<f64>()
+        .max(0.0)
+}
+
+/// Whether the agent already received what `child` left.
+pub fn collected(records: &[Record], child: &str) -> bool {
+    records
+        .iter()
+        .any(|r| matches!(&r.entry, LogEntry::Collected { child: c, .. } if c == child))
 }
 
 pub fn validate_name(name: &str) -> Result<(), CoreError> {
@@ -575,6 +623,25 @@ mod tests {
             vec!["helper"]
         );
         assert_eq!(set_aside_usd(&parent.records().unwrap()), 0.5);
+        parent
+            .append(LogEntry::Collected {
+                child: "helper".into(),
+                returned_usd: 0.2,
+                files: Vec::new(),
+            })
+            .unwrap();
+        let records = parent.records().unwrap();
+        assert!((set_aside_usd(&records) - 0.3).abs() < 1e-9, "given back");
+        assert!(collected(&records, "helper"));
+
+        parent
+            .wait(&["helper".to_owned()], false, "2099-01-01T00:00:00Z")
+            .unwrap();
+        let manifest = parent.manifest().unwrap();
+        assert_eq!(manifest.state, LifecycleState::Sleeping);
+        assert_eq!(manifest.waiting.unwrap().children, vec!["helper"]);
+        parent.wake().unwrap();
+        assert_eq!(parent.manifest().unwrap().waiting, None);
         child.set_state(LifecycleState::Working).unwrap();
         assert!(
             child.set_parent("lead", &parent_id).is_err(),

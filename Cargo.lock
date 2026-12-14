@@ -829,6 +829,7 @@ dependencies = [
  "habitat-minds",
  "habitat-runtime",
  "rpassword",
+ "serde",
  "serde_json",
  "tempfile",
 ]

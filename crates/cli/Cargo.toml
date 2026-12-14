@@ -22,6 +22,7 @@ habitat-minds.workspace = true
 habitat-broker.workspace = true
 habitat-bodies = { workspace = true, features = ["net"] }
 clap.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 rpassword.workspace = true
 

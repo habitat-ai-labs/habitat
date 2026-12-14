@@ -68,6 +68,9 @@ pub struct AgentDefinition {
     /// Names of the values it needs when created (`--input name=value`),
     /// written `{{name}}` in its goal, done condition or prompt.
     pub inputs: Option<Vec<String>>,
+    /// Files or folders in its workspace that its parent receives when it
+    /// ends (`habitat result`), relative to the workspace.
+    pub exports: Option<Vec<String>>,
     /// The author's prompt: everything after the frontmatter.
     pub body: String,
 }
@@ -92,6 +95,7 @@ pub const KEYS: &[&str] = &[
     "max_steps",
     "max_tokens",
     "inputs",
+    "exports",
 ];
 
 #[derive(Debug, Clone, PartialEq)]
@@ -190,6 +194,15 @@ impl AgentDefinition {
                     }
                     def.inputs = Some(names);
                 }
+                "exports" => {
+                    let paths = list()?;
+                    if let Some(path) = paths.iter().find(|p| !valid_export(p)) {
+                        return Err(bad(&format!(
+                            "`{path}` is not a path inside the workspace; write it relative, without `..`"
+                        )));
+                    }
+                    def.exports = Some(paths);
+                }
                 "max_tokens" => {
                     def.max_tokens = Some(
                         text()?
@@ -209,6 +222,16 @@ impl AgentDefinition {
         }
         Ok(def)
     }
+}
+
+/// Whether `path` names something inside the workspace: relative, with no
+/// `..` and no drive.
+pub fn valid_export(path: &str) -> bool {
+    let path = path.trim();
+    !path.is_empty()
+        && !path.starts_with(['/', '\\'])
+        && !path.contains(':')
+        && path.split(['/', '\\']).all(|part| part != "..")
 }
 
 /// Whether `name` can name an input: a-z, 0-9, `_` and `-`, up to 64.
@@ -530,6 +553,22 @@ mod tests {
             def.mind.as_deref(),
             Some("openrouter/deepseek/deepseek-v4.1-flash-1017, ollama/qwen3")
         );
+    }
+
+    #[test]
+    fn exports_stay_inside_the_workspace() {
+        let def = AgentDefinition::parse("---\nexports: [report.md, out/]\n---\n").unwrap();
+        assert_eq!(def.exports, Some(vec!["report.md".into(), "out/".into()]));
+        for bad in [
+            "/etc/passwd",
+            "../up",
+            "a/../../b",
+            "C:\\x",
+            "\\\\server\\x",
+        ] {
+            assert!(!valid_export(bad), "{bad}");
+        }
+        assert!(AgentDefinition::parse("---\nexports: [../x]\n---\n").is_err());
     }
 
     #[test]

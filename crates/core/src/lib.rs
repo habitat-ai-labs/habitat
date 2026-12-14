@@ -139,6 +139,20 @@ pub enum LogEntry {
     },
     /// This agent was made by a parent agent, which it works for.
     SpawnedBy { parent: String, parent_id: String },
+    /// The agent sleeps until its children end: all of them, or the first
+    /// (`any`), or until a time, whichever comes first.
+    Wait {
+        children: Vec<String>,
+        any: bool,
+        until: String,
+    },
+    /// The agent received what a child that ended left it: the budget it did
+    /// not spend, and the files it exported (under `children/<child>/`).
+    Collected {
+        child: String,
+        returned_usd: f64,
+        files: Vec<String>,
+    },
 }
 
 /// Errors from core types.

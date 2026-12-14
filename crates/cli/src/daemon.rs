@@ -111,8 +111,12 @@ impl Supervisor {
             }
             let manifest = History::open(&self.root, &name).and_then(|h| h.manifest());
             let Ok(m) = manifest else { continue };
+            let children_done = m
+                .waiting
+                .as_ref()
+                .is_some_and(|w| crate::tree::wait_over(&self.root, w));
             if m.state == LifecycleState::Sleeping
-                && m.wake_at.as_deref().is_none_or(when::has_passed)
+                && (children_done || m.wake_at.as_deref().is_none_or(when::has_passed))
             {
                 due.push((m.wake_at.unwrap_or_default(), name));
             } else if m.state == LifecycleState::Born && m.parent.is_some() && m.mind.is_some() {
@@ -162,7 +166,16 @@ impl Supervisor {
         };
         let manifest = history.manifest();
         let started = match manifest.as_ref().map(|m| (m.state, m.parent.clone())) {
-            Ok((LifecycleState::Sleeping, _)) => history.wake().map(|()| "wakes up".to_owned()),
+            Ok((LifecycleState::Sleeping, _)) => {
+                let waited = manifest.as_ref().is_ok_and(|m| m.waiting.is_some());
+                history.wake().map(|()| {
+                    if waited {
+                        "wakes up: the children it waited for ended".to_owned()
+                    } else {
+                        "wakes up".to_owned()
+                    }
+                })
+            }
             // Marked as working now, so a run that fails early is not
             // started again at every check.
             Ok((LifecycleState::Born, Some(parent))) => history

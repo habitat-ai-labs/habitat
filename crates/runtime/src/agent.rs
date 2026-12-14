@@ -36,6 +36,9 @@ pub struct AgentConfig {
     /// continues earlier ones: what changed around it since (a new VM, a
     /// new machine). Not told on a fresh start.
     pub resume_note: Option<String>,
+    /// Told to the agent once, before its first new step, whether or not it
+    /// ran before: what happened while it waited (its children's results).
+    pub news: Option<String>,
 }
 
 impl AgentConfig {
@@ -58,6 +61,7 @@ impl Default for AgentConfig {
             keep_recent: 2,
             allowed_tools: None,
             resume_note: None,
+            news: None,
         }
     }
 }
@@ -287,6 +291,7 @@ pub fn run(
     // Whether this run replayed earlier steps, and has told the agent so.
     let mut replayed_any = false;
     let mut noted = false;
+    let mut told_news = config.news.as_deref();
 
     loop {
         if step > config.max_steps {
@@ -369,6 +374,9 @@ pub fn run(
                 {
                     noted = true;
                     tell(&mut messages, note);
+                }
+                if let Some(news) = told_news.take() {
+                    tell(&mut messages, news);
                 }
                 let request = ModelRequest {
                     system: Some(system),
@@ -871,6 +879,33 @@ mod tests {
             runner.history().manifest().unwrap().state,
             LifecycleState::Working
         );
+    }
+
+    #[test]
+    fn news_is_told_on_a_first_run_too() {
+        let root = tempfile::tempdir().unwrap();
+        let tools: Vec<Box<dyn Tool>> = vec![Box::new(Counter(Rc::default()))];
+        let config = AgentConfig {
+            news: Some("NEWS: `w1` met its goal".into()),
+            ..AgentConfig::default()
+        };
+        let mind = Scripted::new(script());
+        let mut runner = Runner::new(agent(root.path())).unwrap();
+        run(&mut runner, &mind, &spec(), &tools, &config, &mut |_| {}).unwrap();
+        let seen = mind.seen.borrow();
+        assert!(
+            seen[0].messages[0]
+                .text()
+                .contains("NEWS: `w1` met its goal")
+        );
+        let told = seen
+            .last()
+            .unwrap()
+            .messages
+            .iter()
+            .filter(|m| m.text().contains("NEWS"))
+            .count();
+        assert_eq!(told, 1, "once");
     }
 
     #[test]

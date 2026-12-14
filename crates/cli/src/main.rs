@@ -166,6 +166,37 @@ enum Command {
         #[arg(long, value_name = "N", requires = "spawn")]
         max_depth: Option<u32>,
     },
+    /// Wait until PARENT's children end: here, until they do (for a script or
+    /// a terminal), or with --sleep, by putting PARENT to sleep without a body
+    /// until they do; the daemon then wakes it, and it is told what they left.
+    Wait {
+        /// The agent whose children to wait for.
+        parent: String,
+        /// Children to wait for. Default: all whose results it has not received.
+        children: Vec<String>,
+        /// Stop waiting when the first of them ends, instead of all.
+        #[arg(long)]
+        any: bool,
+        /// Stop waiting after this long (`30m`, `2h`, `1d`) or at this time.
+        /// Default: here, no limit; with --sleep, the end of PARENT's lifetime.
+        #[arg(long, value_name = "WHEN")]
+        timeout: Option<String>,
+        /// Put PARENT to sleep until then instead of waiting here.
+        #[arg(long)]
+        sleep: bool,
+    },
+    /// Show what PARENT's children left, and give it to PARENT once they end:
+    /// the budget they did not spend, and their legacy and exported files
+    /// (`exports` in their definition) under `children/<name>/` in its workspace.
+    Result {
+        /// The agent the children work for.
+        parent: String,
+        /// Children to read. Default: all of them.
+        children: Vec<String>,
+        /// Print JSON, one object per child, for scripts.
+        #[arg(long)]
+        json: bool,
+    },
     /// Update an agent's definition, default mind or domains. Every change is kept in the log.
     Set {
         /// Name of the agent.
@@ -661,6 +692,42 @@ fn execute(command: Command, root: &std::path::Path) -> Result<ExitCode, Box<dyn
             };
             return tree::spawn(root, &parent, name, spec, reach);
         }
+        Command::Wait {
+            parent,
+            children,
+            any,
+            timeout,
+            sleep,
+        } => return wait_command(root, &parent, &children, any, timeout.as_deref(), sleep),
+        Command::Result {
+            parent,
+            children,
+            json,
+        } => {
+            let mut history = History::open(root, &parent)?;
+            let _lock = lock_run(&history).map_err(|_| {
+                format!("`{parent}` is running right now; read its children's results when it is not running")
+            })?;
+            let names = if children.is_empty() {
+                History::children(root, &parent)?
+            } else {
+                tree::pick_children(root, &history, &children)?
+            };
+            if names.is_empty() && !json {
+                println!("`{parent}` has no children.");
+            }
+            let mut results = Vec::new();
+            for child in &names {
+                results.push(tree::collect(root, &mut history, child)?);
+            }
+            if json {
+                println!("{}", serde_json::to_string_pretty(&results)?);
+            } else {
+                for result in &results {
+                    println!("{}", result.describe(&parent));
+                }
+            }
+        }
         Command::Set {
             name,
             from,
@@ -761,6 +828,14 @@ fn execute(command: Command, root: &std::path::Path) -> Result<ExitCode, Box<dyn
             if let Some(parent) = &manifest.parent {
                 println!("Parent:   {parent}");
             }
+            if let Some(waiting) = &manifest.waiting {
+                println!(
+                    "Waiting:  for {} of {} until {}",
+                    if waiting.any { "any" } else { "all" },
+                    waiting.children.join(", "),
+                    manifest.wake_at.as_deref().unwrap_or("?")
+                );
+            }
             let children = History::children(root, &name)?;
             if !children.is_empty() {
                 let list: Vec<String> = children
@@ -839,7 +914,9 @@ fn execute(command: Command, root: &std::path::Path) -> Result<ExitCode, Box<dyn
             );
             let set_aside = habitat_core::history::set_aside_usd(&records);
             if set_aside > 0.0 {
-                println!("Set aside: ${set_aside:.2} for its children");
+                println!(
+                    "Given:    ${set_aside:.2} of its budget to its children (set aside or spent)"
+                );
             }
         }
         Command::Memory { name } => {
@@ -2042,18 +2119,32 @@ fn run_agent(
             );
             return Ok(ExitCode::from(2));
         }
-        LifecycleState::Sleeping => match &manifest.wake_at {
-            Some(at) if !when::has_passed(at) => {
-                println!(
-                    "`{name}` is asleep until {at}. Run it after that, or wake it now with `habitat wake {name}`."
-                );
-                return Ok(ExitCode::SUCCESS);
+        LifecycleState::Sleeping => {
+            let children_done = manifest
+                .waiting
+                .as_ref()
+                .is_some_and(|w| tree::wait_over(root, w));
+            match (&manifest.wake_at, &manifest.waiting) {
+                (Some(at), Some(waiting)) if !children_done && !when::has_passed(at) => {
+                    println!(
+                        "`{name}` waits for {} of its children ({}) until {at}. The daemon wakes it when they end; or wake it now with `habitat wake {name}`.",
+                        if waiting.any { "any" } else { "all" },
+                        waiting.children.join(", ")
+                    );
+                    return Ok(ExitCode::SUCCESS);
+                }
+                (Some(at), None) if !when::has_passed(at) => {
+                    println!(
+                        "`{name}` is asleep until {at}. Run it after that, or wake it now with `habitat wake {name}`."
+                    );
+                    return Ok(ExitCode::SUCCESS);
+                }
+                _ => {
+                    history.wake()?;
+                    println!("`{name}` wakes up.");
+                }
             }
-            _ => {
-                history.wake()?;
-                println!("`{name}` wakes up.");
-            }
-        },
+        }
         _ => {}
     }
     if let Some(reason) = lifecycle::stop_request(history.dir()) {
@@ -2064,6 +2155,11 @@ fn run_agent(
         );
         stop_tree_below(root, name, "was stopped");
         return Ok(ExitCode::SUCCESS);
+    }
+    // What its children left while it was away, given before it runs.
+    let news = tree::collect_ended(root, &mut history)?;
+    if let Some(news) = &news {
+        println!("{news}");
     }
     let Some(spec) = mind.or(manifest.mind.clone()) else {
         eprintln!(
@@ -2441,6 +2537,7 @@ fn run_agent(
             .unwrap_or_else(|| habitat_minds::default_max_tokens(published().max_output)),
         allowed_tools,
         resume_note: resume_note(&runner.history().records()?, kind == "vm", &today),
+        news,
         ..defaults
     };
     // Steps replayed from the log are summed up in one line; the full
@@ -2497,6 +2594,83 @@ fn run_agent(
             );
             Ok(ExitCode::from(3))
         }
+    }
+}
+
+/// `habitat wait`: here until the children end, or `--sleep` to put the
+/// parent to sleep until they do.
+fn wait_command(
+    root: &std::path::Path,
+    parent: &str,
+    named: &[String],
+    any: bool,
+    timeout: Option<&str>,
+    sleep: bool,
+) -> Result<ExitCode, Box<dyn Error>> {
+    let mut history = History::open(root, parent)?;
+    let manifest = history.manifest()?;
+    refuse_if(
+        &manifest,
+        &[LifecycleState::Retired, LifecycleState::Moving],
+        "wait for the children of",
+    )?;
+    let children = tree::pick_children(root, &history, named)?;
+    if children.is_empty() {
+        return Err(format!(
+            "`{parent}` has no children to wait for (all their results were received; see `habitat result {parent}`)"
+        )
+        .into());
+    }
+    let waiting = habitat_core::history::Waiting {
+        children: children.clone(),
+        any,
+    };
+    let how = if any { "any" } else { "all" };
+    if sleep {
+        let _lock = lock_run(&history)?;
+        let until = match timeout {
+            Some(t) => when::parse(t, when::now())?,
+            None => when::lifetime_end(&history.lifetime_start()?, manifest.limits.ttl_days)
+                .unwrap_or_else(when::now),
+        };
+        let until = when::format(until);
+        history.wait(&children, any, &until)?;
+        println!(
+            "`{parent}` sleeps until {how} of {} end, or until {until}. The daemon wakes it then, and it is told what they left.",
+            children.join(", ")
+        );
+        return Ok(ExitCode::SUCCESS);
+    }
+    let deadline = timeout.map(|t| when::parse(t, when::now())).transpose()?;
+    println!(
+        "Waiting for {how} of {} (the daemon runs them; Ctrl+C stops waiting, not them).",
+        children.join(", ")
+    );
+    let mut seen = std::collections::BTreeSet::new();
+    loop {
+        for child in &children {
+            if !seen.contains(child) && tree::ended(root, child) {
+                seen.insert(child.clone());
+                let state = History::open(root, child)
+                    .and_then(|h| h.manifest())
+                    .map(|m| format!("{:?}", m.state).to_lowercase())
+                    .unwrap_or_else(|_| "gone".into());
+                println!("`{child}` ended ({state})");
+            }
+        }
+        if tree::wait_over(root, &waiting) {
+            println!("Done. What they left: habitat result {parent}");
+            return Ok(ExitCode::SUCCESS);
+        }
+        if deadline.is_some_and(|d| when::now() >= d) {
+            println!(
+                "Stopped waiting: {} of {} ended. They keep working.",
+                seen.len(),
+                children.len()
+            );
+            return Ok(ExitCode::from(3));
+        }
+        std::thread::sleep(Duration::from_secs(2));
     }
 }
 
@@ -2824,6 +2998,23 @@ fn summarize(record: &Record) -> String {
             child, budget_usd, ..
         } => format!("spawned    `{child}` with ${budget_usd:.2} of its budget"),
         LogEntry::SpawnedBy { parent, .. } => format!("spawned by `{parent}`"),
+        LogEntry::Wait {
+            children,
+            any,
+            until,
+        } => format!(
+            "wait       for {} of {} until {until}",
+            if *any { "any" } else { "all" },
+            children.join(", ")
+        ),
+        LogEntry::Collected {
+            child,
+            returned_usd,
+            files,
+        } => format!(
+            "collected  `{child}`: ${returned_usd:.2} back, {} file(s)",
+            files.len()
+        ),
     };
     format!("{:>5}  {}  {detail}", record.seq, record.at)
 }
@@ -4465,5 +4656,217 @@ mod tests {
         assert!(!log.contains("`lead` wakes"), "{log}");
         let w1 = History::open(&root, "w1").unwrap().manifest().unwrap();
         assert_eq!(w1.state, LifecycleState::Working, "not started again");
+    }
+
+    fn retire_of(name: &str) -> Command {
+        Command::Retire {
+            name: name.into(),
+            reason: Some("done here".into()),
+        }
+    }
+
+    #[test]
+    fn a_child_that_ended_gives_back_its_unspent_budget_and_its_files() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("agents");
+        let run = |command: Command| execute(command, &root);
+        lead(&root, Vec::new());
+        assert_eq!(
+            run(grant_of("lead", false, true, None)).unwrap(),
+            ExitCode::SUCCESS
+        );
+        let def = home.path().join("city.md");
+        std::fs::write(
+            &def,
+            "---\nname: city\ngoal: Weather of {{city}}\ndone_when: report.md\ninputs: [city]\n\
+             budget_usd: 0.5\nexports: [report.md, out/, missing.txt]\n---\nGo.\n",
+        )
+        .unwrap();
+        let mut spawn = spawn_of("lead", Some("w1"), None, false);
+        if let Command::Spawn {
+            from,
+            goal,
+            done,
+            inputs,
+            ..
+        } = &mut spawn
+        {
+            *from = Some(def.clone());
+            *goal = None;
+            *done = None;
+            *inputs = vec!["city=Lima".into()];
+        }
+        assert_eq!(run(spawn).unwrap(), ExitCode::SUCCESS);
+
+        // It works: spends 10 cents and writes files.
+        let mut w1 = History::open(&root, "w1").unwrap();
+        w1.append(LogEntry::ModelCall {
+            step: 1,
+            mind: "openrouter/vendor/model".into(),
+            request_digest: "sha256:x".into(),
+            response: serde_json::json!({"text": "", "tool_calls": [], "cost_usd": 0.1}),
+            purpose: None,
+        })
+        .unwrap();
+        let workspace = w1.dir().join("workspace");
+        std::fs::create_dir_all(workspace.join("out")).unwrap();
+        std::fs::write(workspace.join("report.md"), "Lima: 19°C").unwrap();
+        std::fs::write(workspace.join("out").join("days.csv"), "mon,19").unwrap();
+        std::fs::write(workspace.join("scratch.txt"), "not exported").unwrap();
+
+        // Not ended yet: shown, nothing given.
+        assert_eq!(
+            run(Command::Result {
+                parent: "lead".into(),
+                children: Vec::new(),
+                json: false,
+            })
+            .unwrap(),
+            ExitCode::SUCCESS
+        );
+        let records = || History::open(&root, "lead").unwrap().records().unwrap();
+        assert!(!habitat_core::history::collected(&records(), "w1"));
+        assert_eq!(habitat_core::history::set_aside_usd(&records()), 0.5);
+
+        assert_eq!(run(retire_of("w1")).unwrap(), ExitCode::SUCCESS);
+        assert_eq!(
+            run(Command::Wait {
+                parent: "lead".into(),
+                children: Vec::new(),
+                any: false,
+                timeout: Some("1m".into()),
+                sleep: false,
+            })
+            .unwrap(),
+            ExitCode::SUCCESS,
+            "it already ended"
+        );
+        for _ in 0..2 {
+            let result = run(Command::Result {
+                parent: "lead".into(),
+                children: vec!["w1".into()],
+                json: true,
+            });
+            assert_eq!(result.unwrap(), ExitCode::SUCCESS);
+        }
+        let got = root
+            .join("lead")
+            .join("workspace")
+            .join("children")
+            .join("w1");
+        assert_eq!(
+            std::fs::read_to_string(got.join("report.md")).unwrap(),
+            "Lima: 19°C"
+        );
+        assert!(got.join("out").join("days.csv").exists());
+        assert!(got.join("legacy.md").exists());
+        assert!(!got.join("scratch.txt").exists(), "only what it exports");
+        let given: Vec<f64> = records()
+            .iter()
+            .filter_map(|r| match &r.entry {
+                LogEntry::Collected { returned_usd, .. } => Some(*returned_usd),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(given.len(), 1, "given once");
+        assert!((given[0] - 0.4).abs() < 1e-9);
+        // What it spent stays counted against the parent's budget.
+        assert!((habitat_core::history::set_aside_usd(&records()) - 0.1).abs() < 1e-9);
+
+        let err = run(Command::Wait {
+            parent: "lead".into(),
+            children: Vec::new(),
+            any: false,
+            timeout: None,
+            sleep: false,
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("no children to wait for"), "{err}");
+        let err = run(Command::Wait {
+            parent: "lead".into(),
+            children: vec!["stranger".into()],
+            any: false,
+            timeout: None,
+            sleep: false,
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("not a child of `lead`"), "{err}");
+    }
+
+    #[test]
+    fn a_parent_sleeps_until_its_children_end_then_the_daemon_wakes_it() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("agents");
+        let run = |command: Command| execute(command, &root);
+        lead(&root, Vec::new());
+        assert_eq!(
+            run(grant_of("lead", false, true, None)).unwrap(),
+            ExitCode::SUCCESS
+        );
+        for name in ["w1", "w2"] {
+            assert_eq!(
+                run(spawn_of("lead", Some(name), Some(0.25), false)).unwrap(),
+                ExitCode::SUCCESS
+            );
+        }
+        let wait = |any| Command::Wait {
+            parent: "lead".into(),
+            children: Vec::new(),
+            any,
+            timeout: Some("3d".into()),
+            sleep: true,
+        };
+        assert_eq!(run(wait(false)).unwrap(), ExitCode::SUCCESS);
+        let lead_manifest = || History::open(&root, "lead").unwrap().manifest().unwrap();
+        let waiting = lead_manifest().waiting.unwrap();
+        assert_eq!(waiting.children, vec!["w1", "w2"]);
+        assert!(!tree::wait_over(&root, &waiting));
+
+        // Before they end, running it says it waits.
+        let limits = || RunLimits {
+            max_steps: None,
+            compact_at: None,
+            reasoning: None,
+            body: Some("host".into()),
+            browser: None,
+            memory: None,
+        };
+        assert_eq!(
+            run_agent(&root, "lead", None, None, None, limits(), Vec::new()).unwrap(),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(lead_manifest().state, LifecycleState::Sleeping);
+
+        assert_eq!(run(retire_of("w1")).unwrap(), ExitCode::SUCCESS);
+        assert!(!tree::wait_over(&root, &waiting), "w2 still works");
+        assert!(tree::wait_over(
+            &root,
+            &habitat_core::history::Waiting {
+                children: waiting.children.clone(),
+                any: true
+            }
+        ));
+        assert_eq!(run(retire_of("w2")).unwrap(), ExitCode::SUCCESS);
+
+        let mut supervisor = daemon::Supervisor::new(&root, daemon::this_program(), u64::MAX, None);
+        supervisor.serve(Duration::from_secs(60), true);
+        let log = std::fs::read_to_string(home.path().join("daemon.log")).unwrap();
+        assert!(
+            log.contains("`lead` wakes up: the children it waited for ended"),
+            "{log}"
+        );
+        assert_eq!(lead_manifest().state, LifecycleState::Working);
+        assert_eq!(lead_manifest().waiting, None);
+
+        // Its next run is told what they left, once.
+        let mut history = History::open(&root, "lead").unwrap();
+        let news = tree::collect_ended(&root, &mut history).unwrap().unwrap();
+        assert!(
+            news.contains("- `w1`: Retired by its owner. done here"),
+            "{news}"
+        );
+        assert!(news.contains("$0.50 of the budget"), "{news}");
+        assert!(news.contains("children/w2/: legacy.md"), "{news}");
+        assert_eq!(tree::collect_ended(&root, &mut history).unwrap(), None);
     }
 }
