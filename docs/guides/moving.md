@@ -36,6 +36,37 @@ Then, on the server, `habitat run notes` continues it from its last step.
   here, or copy the file to the server and import it there.
 - The server's own `habitat setup` prepares VMs there (QEMU, KVM).
 
+## Between Windows, macOS and Linux
+
+An agent moves between any of them, both ways: a Windows laptop, a Mac, a
+Linux server. Its history and workspace travel; the rest belongs to each
+machine. `habitat import` says what changed on the way:
+
+```text
+`notes` (agt_01...) arrived, Sleeping. History: C:\Users\ana\.habitat\agents\notes
+It comes from macOS (aarch64) with Habitat 0.6.0.
+Programs built there for aarch64 do not run on this x86_64 machine; if its workspace has any, it builds them again.
+1 file name(s) cannot exist on this system and were renamed:
+  workspace/report: v1.md -> workspace/report_ v1.md
+Permissions stay with each machine. It had these on the old one; give them again here if it still needs them:
+  habitat grant notes --read <folder here>   (there: /Users/ana/docs)
+Only its history and workspace travel: whatever it installed elsewhere in its old body is installed again when it needs it.
+```
+
+- **Travels:** the history (every step, its memory, its legacy) and the
+  workspace.
+- **Stays with the machine:** permissions, secrets and MCP servers. The
+  import prints the commands to give them again.
+- **Does not travel:** links in the workspace (they point at places on the old
+  machine), and anything installed in the old body outside the workspace.
+- **Renamed:** file names the new system cannot hold, such as a `:` on
+  Windows, or two names that differ only in case on macOS or Windows.
+- **Different processor:** a Mac with Apple silicon is `aarch64`, most
+  Windows laptops and servers are `x86_64`. Text, data and scripts work on
+  both; programs compiled in the workspace must be built again.
+- Use the same Habitat version on both machines when you can; the import
+  warns when the bundle comes from a newer one.
+
 ## Encryption
 
 Bundles are encrypted with [age](https://age-encryption.org). Two ways to

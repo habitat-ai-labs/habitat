@@ -98,15 +98,21 @@ resuming may spend money, so it waits for the owner.
 ## Moving
 
 `habitat move NAME --to agent.habitat` writes a **bundle**: a `.tar.gz` with
-`bundle.json` (format, agent id, name, time) and the agent folder, encrypted
-by default (see below). Moving is
+`bundle.json` (format, agent id, name, time, the machine it left and the
+links it left out) and the agent folder, encrypted by default (see below). Moving is
 exclusive: before writing, the source records the move and switches to
 `moving`, so it refuses to run, sleep or change. `habitat import` on the
 other machine unpacks it, records the arrival and restores the state it had
 before leaving (an agent that was sleeping keeps sleeping).
 
-Safety: entries outside the agent folder, links and special files are
-rejected. An agent can come back to a machine it left: the old `moving` copy
+Only plain files and folders travel. Links are left out when the bundle is
+written, because they point at places on the old machine, and listed in
+`bundle.json`. On import, entries outside the agent folder, links and special
+files are rejected, and names that cannot exist on this machine are renamed:
+characters Windows forbids (`<>:"/\|?*`), a trailing dot or space, and
+reserved names (`CON`, `nul.txt`) on Windows; a second name that differs from
+another only in case on macOS and Windows gets a number (`report (2).md`).
+`habitat import` lists every rename. An agent can come back to a machine it left: the old `moving` copy
 with the same id is replaced, but only after the bundle unpacked cleanly, so
 a wrong passphrase or a damaged file never loses the copy that stayed.
 Any other agent with the same name blocks the import.
