@@ -49,6 +49,7 @@ Flags given to `create` win over the file.
 | `context_window` | The model's context window, for providers that do not publish it |
 | `max_steps` | Stop after this many steps per run |
 | `max_tokens` | The most tokens one answer may have (default: what the model allows, up to 16384) |
+| `inputs` | Names of the values it is created with, written `{{name}}` in its goal, done condition or prompt (see below) |
 
 Unknown keys are an error, so typos do not pass silently. Full format:
 [Agent definition](../architecture/agent-definition.md).
@@ -87,3 +88,31 @@ habitat mutate hn-digest --from show-hn.md   # new goal and prompt together
 ```
 
 Every change is kept in the agent's log.
+
+## One definition, many agents
+
+A definition can name the values each agent is created with, and use them as
+`{{name}}`:
+
+```markdown
+---
+name: support
+inputs: [ticket, customer]
+goal: Answer ticket {{ticket}} for {{customer}}
+done_when: reply-{{ticket}}.md is written
+---
+Be kind to {{customer}}.
+```
+
+```bash
+habitat create support-1234 --from support.md --input ticket=1234 --input customer=Acme
+habitat create support-1235 --from support.md --input ticket=1235 --input customer=Globex
+```
+
+Each agent has its own history, budget and lifetime. Its values are filled in
+when it is created, shown to it in its prompt, listed by `habitat status`, and
+travel with it. A missing value, or one the definition does not list, stops
+`create` before anything is made. Placeholders that are not input names, such
+as `{{secret:github}}`, are left as they are. `--input` also fills `--goal`
+and `--done` given as flags.
+

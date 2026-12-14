@@ -40,6 +40,7 @@ Options:
       --ttl-days <TTL_DAYS>    Maximum lifetime in days (default 30)
       --mind <MIND>            Default mind, for example `openrouter/<vendor>/<model>`
       --allow-domain <DOMAIN>  A domain its work needs (subdomains included); `*` for any. Repeat for more. Saved in its definition, so it travels with the agent
+      --input <NAME=VALUE>     A value it is created with, `name=value`: filled in where its goal, done condition or definition say `{{name}}`, and shown to it. Repeat for more. One definition, many agents: one per ticket, per customer, per file
 ```
 
 ### `habitat set`
