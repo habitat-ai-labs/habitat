@@ -3119,7 +3119,10 @@ mod tests {
             !root.join("clima").exists(),
             "nothing is created on a bad domain"
         );
-        run(create(vec!["api.open-meteo.com".into()])).unwrap();
+        assert_eq!(
+            run(create(vec!["api.open-meteo.com".into()])).unwrap(),
+            ExitCode::SUCCESS
+        );
         let saved = |root: &std::path::Path| {
             let text = History::open(root, "clima")
                 .unwrap()
@@ -3130,26 +3133,26 @@ mod tests {
         };
         assert_eq!(saved(&root), Some(vec!["api.open-meteo.com".into()]));
 
-        run(Command::Set {
+        let set = run(Command::Set {
             name: "clima".into(),
             from: None,
             mind: None,
             allow_domains: vec!["api.open-meteo.com".into(), "wttr.in".into()],
-        })
-        .unwrap();
+        });
+        assert_eq!(set.unwrap(), ExitCode::SUCCESS);
         assert_eq!(
             saved(&root),
             Some(vec!["api.open-meteo.com".into(), "wttr.in".into()])
         );
 
-        run(Command::Move {
+        let moved = run(Command::Move {
             name: "clima".into(),
             to: home.path().join("clima.habitat").display().to_string(),
             install: false,
             recipients: Vec::new(),
             no_encrypt: true,
-        })
-        .unwrap();
+        });
+        assert_eq!(moved.unwrap(), ExitCode::SUCCESS);
         let other = tempfile::tempdir().unwrap();
         let arrival = bundle::move_in(
             other.path(),
