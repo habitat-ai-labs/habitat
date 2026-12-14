@@ -435,13 +435,36 @@ impl History {
     }
 }
 
+/// Key under which a tool result carries log entries: a tool that changes
+/// its agent's own history (`agent.spawn`, `agent.result`) records the change
+/// in its result, so the step and its effect are one record, written once.
+pub const RECORDED: &str = "recorded";
+
+/// The log's entries, with the entries tools recorded in their results
+/// (under [`RECORDED`]) right after the tool call that made them.
+pub fn effects(records: &[Record]) -> Vec<LogEntry> {
+    let mut entries = Vec::new();
+    for record in records {
+        entries.push(record.entry.clone());
+        if let LogEntry::ToolCall { result, .. } = &record.entry
+            && let Some(list) = result.get(RECORDED).and_then(|v| v.as_array())
+        {
+            entries.extend(
+                list.iter()
+                    .filter_map(|v| serde_json::from_value::<LogEntry>(v.clone()).ok()),
+            );
+        }
+    }
+    entries
+}
+
 /// Dollars of the agent's budget gone to the children it spawned: set aside
 /// for them, less what those that ended gave back (so what they spent stays
 /// counted). Part of its budget it cannot spend itself.
 pub fn set_aside_usd(records: &[Record]) -> f64 {
-    records
+    effects(records)
         .iter()
-        .map(|r| match &r.entry {
+        .map(|entry| match entry {
             LogEntry::Spawned { budget_usd, .. } => *budget_usd,
             LogEntry::Collected { returned_usd, .. } => -returned_usd,
             _ => 0.0,
@@ -452,9 +475,16 @@ pub fn set_aside_usd(records: &[Record]) -> f64 {
 
 /// Whether the agent already received what `child` left.
 pub fn collected(records: &[Record], child: &str) -> bool {
-    records
+    effects(records)
         .iter()
-        .any(|r| matches!(&r.entry, LogEntry::Collected { child: c, .. } if c == child))
+        .any(|e| matches!(e, LogEntry::Collected { child: c, .. } if c == child))
+}
+
+/// Whether the agent recorded spawning `child`.
+pub fn spawned(records: &[Record], child: &str) -> bool {
+    effects(records)
+        .iter()
+        .any(|e| matches!(e, LogEntry::Spawned { child: c, .. } if c == child))
 }
 
 pub fn validate_name(name: &str) -> Result<(), CoreError> {
@@ -633,6 +663,22 @@ mod tests {
         let records = parent.records().unwrap();
         assert!((set_aside_usd(&records) - 0.3).abs() < 1e-9, "given back");
         assert!(collected(&records, "helper"));
+
+        // The same, recorded by a tool in its result.
+        parent
+            .append(LogEntry::ToolCall {
+                step: 1,
+                tool: "agent.spawn".into(),
+                idempotency_key: "k".into(),
+                result: serde_json::json!({
+                    "spawned": "other",
+                    RECORDED: [{"kind": "spawned", "child": "other", "child_id": "agt_y", "budget_usd": 0.25}],
+                }),
+            })
+            .unwrap();
+        let records = parent.records().unwrap();
+        assert!(spawned(&records, "other"));
+        assert!((set_aside_usd(&records) - 0.55).abs() < 1e-9);
 
         parent
             .wait(&["helper".to_owned()], false, "2099-01-01T00:00:00Z")

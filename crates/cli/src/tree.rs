@@ -47,7 +47,23 @@ pub struct ChildReach {
     pub spawn: Option<(Option<u32>, Option<u32>)>,
 }
 
-/// `habitat spawn`: makes a child for `parent`.
+/// A child made by [`make_child`].
+#[derive(Debug)]
+pub struct Child {
+    pub name: String,
+    pub child_id: String,
+    pub budget_usd: f64,
+    /// What its parent has left to give after it, when known.
+    pub parent_left_usd: Option<f64>,
+    pub granted: Vec<Permission>,
+    pub notes: Vec<String>,
+    pub has_mind: bool,
+    /// What the parent's log must record, unless it is there already (the
+    /// child was spawned before): one `spawned` entry.
+    pub record: Option<LogEntry>,
+}
+
+/// `habitat spawn`: makes a child for `parent`, which must not be running.
 pub fn spawn(
     root: &Path,
     parent: &str,
@@ -56,15 +72,72 @@ pub fn spawn(
     reach_wanted: ChildReach,
 ) -> Result<ExitCode, Box<dyn Error>> {
     let mut parent_history = History::open(root, parent)?;
+    let _lock = lock_run(&parent_history).map_err(|_| {
+        format!("`{parent}` is running right now; spawn its children while it is not running")
+    })?;
+    let child = match make_child(root, &parent_history, name, spec, reach_wanted, None)? {
+        Ok(child) => child,
+        Err(usage) => {
+            eprintln!("habitat spawn: {usage}");
+            return Ok(ExitCode::from(2));
+        }
+    };
+    let Some(record) = child.record else {
+        println!(
+            "`{}` is already a child of `{parent}`; nothing to do.",
+            child.name
+        );
+        return Ok(ExitCode::SUCCESS);
+    };
+    parent_history.append(record)?;
+    let name = &child.name;
+    let left = child
+        .parent_left_usd
+        .map(|left| format!("; `{parent}` has ${left:.2} left"))
+        .unwrap_or_default();
+    println!(
+        "Spawned `{name}` ({}) for `{parent}`, with ${:.2} of its budget{left}.",
+        child.child_id, child.budget_usd
+    );
+    for permission in &child.granted {
+        println!("granted  {permission}");
+    }
+    for note in &child.notes {
+        println!("note: {note}");
+    }
+    if child.has_mind {
+        println!(
+            "The daemon starts it when there is room (`habitat daemon`), or run it now: habitat run {name}"
+        );
+    } else {
+        println!(
+            "Next: give it a mind with `habitat set {name} --mind <provider>/<model>`, then the daemon starts it."
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Makes a child for `parent` under the tree's rules, without writing to the
+/// parent's log: the caller records [`Child::record`] (the CLI appends it;
+/// `agent.spawn` puts it in its result). A child with that name already
+/// spawned by `parent` is not made again. `number` names an unnamed child
+/// (`PARENT-<definition>-N`); by default, how many it spawned plus one. The
+/// inner error is a usage message.
+pub fn make_child(
+    root: &Path,
+    parent_history: &History,
+    name: Option<String>,
+    spec: NewAgent,
+    reach_wanted: ChildReach,
+    number: Option<u64>,
+) -> Result<Result<Child, String>, Box<dyn Error>> {
     let parent_manifest = parent_history.manifest()?;
+    let parent = parent_manifest.name.as_str();
     refuse_if(
         &parent_manifest,
         &[LifecycleState::Retired, LifecycleState::Moving],
         "spawn a child for",
     )?;
-    let _lock = lock_run(&parent_history).map_err(|_| {
-        format!("`{parent}` is running right now; spawn its children while it is not running")
-    })?;
     let parent_id = parent_manifest.agent_id.0.clone();
     let mut grants = Grants::open(&grants_path(root))?;
     let Some((most, levels)) = grants.spawn_of(&parent_id) else {
@@ -73,23 +146,16 @@ pub fn spawn(
         )
         .into());
     };
-
-    // Spawning a child it already has does nothing, so a script that
-    // spawns by name can run again safely.
+    let records = parent_history.records()?;
     if let Some(name) = &name
-        && let Ok(existing) = History::open(root, name)
+        && let Some(existing) = existing_child(root, parent, &records, name)?
     {
-        if existing.manifest()?.parent.as_deref() == Some(parent) {
-            println!("`{name}` is already a child of `{parent}`; nothing to do.");
-            return Ok(ExitCode::SUCCESS);
-        }
-        return Err(format!("agent `{name}` already exists").into());
+        return Ok(Ok(existing));
     }
 
-    let records = parent_history.records()?;
-    let spawned = records
+    let spawned = history::effects(&records)
         .iter()
-        .filter(|r| matches!(r.entry, LogEntry::Spawned { .. }))
+        .filter(|e| matches!(e, LogEntry::Spawned { .. }))
         .count() as u32;
     if spawned >= most {
         return Err(format!(
@@ -108,14 +174,14 @@ pub fn spawn(
     let left = parent_manifest.limits.budget_usd - spent - history::set_aside_usd(&records);
     if left <= 0.0 {
         return Err(format!(
-            "`{parent}` has no budget left for a child (${:.2} of ${:.2} spent or set aside). \
+            "`{parent}` has no budget left for a child (${:.2} of ${:.2} spent or given to children). \
              Add to it with `habitat mutate {parent} --add-budget USD`.",
             parent_manifest.limits.budget_usd - left.max(0.0),
             parent_manifest.limits.budget_usd
         )
         .into());
     }
-    let days_left = days_left(&parent_history, &parent_manifest)?;
+    let days_left = days_left(parent_history, &parent_manifest)?;
     let defaults = Defaults {
         budget_usd: DEFAULT_CHILD_BUDGET_USD.min(left),
         ttl_days: days_left,
@@ -123,19 +189,26 @@ pub fn spawn(
     };
     let mut made = match prepare_agent(spec, &defaults)? {
         Ok(made) => made,
-        Err(usage) => {
-            eprintln!("habitat spawn: {usage}");
-            return Ok(ExitCode::from(2));
+        Err(usage) => return Ok(Err(usage)),
+    };
+    let name = match name {
+        Some(name) => name,
+        None => {
+            let base = made.def.name.as_deref().unwrap_or("child");
+            let name = format!(
+                "{parent}-{base}-{}",
+                number.unwrap_or(u64::from(spawned) + 1)
+            );
+            if let Some(existing) = existing_child(root, parent, &records, &name)? {
+                return Ok(Ok(existing));
+            }
+            name
         }
     };
-    let name = name.unwrap_or_else(|| {
-        let base = made.def.name.as_deref().unwrap_or("child");
-        format!("{parent}-{base}-{}", spawned + 1)
-    });
     if made.limits.budget_usd > left + 1e-9 {
         return Err(format!(
             "`{name}` would get ${:.2}, but `{parent}` has ${left:.2} left to give. \
-             Pass a smaller --budget.",
+             Ask for a smaller budget.",
             made.limits.budget_usd
         )
         .into());
@@ -148,7 +221,7 @@ pub fn spawn(
         ));
         made.limits.ttl_days = days_left;
     }
-    limit_domains(&parent_history, &mut made, &name, parent)?;
+    limit_domains(parent_history, &mut made, &name, parent)?;
 
     let mut wanted = reach_wanted.permissions;
     if let Some((children, depth)) = reach_wanted.spawn {
@@ -173,34 +246,54 @@ pub fn spawn(
     let mut child = make_agent(root, &name, &made)?;
     let child_id = child.manifest()?.agent_id.0;
     child.set_parent(parent, &parent_id)?;
-    parent_history.append(LogEntry::Spawned {
-        child: name.clone(),
-        child_id: child_id.clone(),
-        budget_usd: made.limits.budget_usd,
-    })?;
     let granted = grants.grant(&mut child, &wanted, &host_label())?;
+    Ok(Ok(Child {
+        record: Some(LogEntry::Spawned {
+            child: name.clone(),
+            child_id: child_id.clone(),
+            budget_usd: made.limits.budget_usd,
+        }),
+        name,
+        child_id,
+        budget_usd: made.limits.budget_usd,
+        parent_left_usd: Some(left - made.limits.budget_usd),
+        granted,
+        notes,
+        has_mind: made.mind.is_some(),
+    }))
+}
 
-    println!(
-        "Spawned `{name}` ({child_id}) for `{parent}`, with ${:.2} of its budget; `{parent}` has ${:.2} left.",
-        made.limits.budget_usd,
-        left - made.limits.budget_usd
-    );
-    for permission in &granted {
-        println!("granted  {permission}");
+/// A child of `parent` named `name` that already exists. If the parent's
+/// log does not record it yet (it was made, then the parent stopped before
+/// recording it), it comes with its record.
+fn existing_child(
+    root: &Path,
+    parent: &str,
+    records: &[history::Record],
+    name: &str,
+) -> Result<Option<Child>, Box<dyn Error>> {
+    let Ok(existing) = History::open(root, name) else {
+        return Ok(None);
+    };
+    let manifest = existing.manifest()?;
+    if manifest.parent.as_deref() != Some(parent) {
+        return Err(format!("agent `{name}` already exists").into());
     }
-    for note in notes {
-        println!("note: {note}");
-    }
-    if made.mind.is_none() {
-        println!(
-            "Next: give it a mind with `habitat set {name} --mind <provider>/<model>`, then the daemon starts it."
-        );
-    } else {
-        println!(
-            "The daemon starts it when there is room (`habitat daemon`), or run it now: habitat run {name}"
-        );
-    }
-    Ok(ExitCode::SUCCESS)
+    let record = (!history::spawned(records, name)).then(|| LogEntry::Spawned {
+        child: name.to_owned(),
+        child_id: manifest.agent_id.0.clone(),
+        budget_usd: manifest.limits.budget_usd,
+    });
+    Ok(Some(Child {
+        name: name.to_owned(),
+        child_id: manifest.agent_id.0,
+        budget_usd: manifest.limits.budget_usd,
+        parent_left_usd: None,
+        granted: Vec::new(),
+        notes: Vec::new(),
+        has_mind: manifest.mind.is_some(),
+        record,
+    }))
 }
 
 /// Whole days left in the agent's lifetime, at least one.
@@ -540,12 +633,26 @@ impl ChildResult {
 /// Reads what `child` left and, the first time after it ended, gives it to
 /// its parent: the budget it did not spend, and its legacy and exported
 /// files under `children/<child>/` in the parent's workspace. The parent
-/// must not be running.
+/// must not be running: this writes to its log.
 pub fn collect(
     root: &Path,
     parent: &mut History,
     child: &str,
 ) -> Result<ChildResult, Box<dyn Error>> {
+    let (result, record) = gather(root, parent, child)?;
+    if let Some(record) = record {
+        parent.append(record)?;
+    }
+    Ok(result)
+}
+
+/// Like [`collect`], without writing to the parent's log: the caller
+/// records the `collected` entry it returns, the first time.
+pub fn gather(
+    root: &Path,
+    parent: &History,
+    child: &str,
+) -> Result<(ChildResult, Option<LogEntry>), Box<dyn Error>> {
     let history = History::open(root, child)?;
     let manifest = history.manifest()?;
     let records = history.records()?;
@@ -578,7 +685,7 @@ pub fn collect(
         missing: Vec::new(),
     };
     if !ended {
-        return Ok(result);
+        return Ok((result, None));
     }
     let legacy = records.iter().rev().find_map(|r| match &r.entry {
         LogEntry::Legacy { text } => Some(text.clone()),
@@ -599,15 +706,17 @@ pub fn collect(
         if dest.is_dir() {
             result.files = list_files(&dest, &dest)?;
         }
-        result.returned_usd = parent_records.iter().find_map(|r| match &r.entry {
-            LogEntry::Collected {
-                child: c,
-                returned_usd,
-                ..
-            } if c == child => Some(*returned_usd),
-            _ => None,
-        });
-        return Ok(result);
+        result.returned_usd = history::effects(&parent_records)
+            .iter()
+            .find_map(|e| match e {
+                LogEntry::Collected {
+                    child: c,
+                    returned_usd,
+                    ..
+                } if c == child => Some(*returned_usd),
+                _ => None,
+            });
+        return Ok((result, None));
     }
 
     std::fs::create_dir_all(&dest)?;
@@ -646,13 +755,13 @@ pub fn collect(
     }
     result.files = list_files(&dest, &dest)?;
     let returned = (budget_usd - spent_usd).max(0.0);
-    parent.append(LogEntry::Collected {
+    result.returned_usd = Some(returned);
+    let record = LogEntry::Collected {
         child: child.to_owned(),
         returned_usd: returned,
         files: result.files.clone(),
-    })?;
-    result.returned_usd = Some(returned);
-    Ok(result)
+    };
+    Ok((result, Some(record)))
 }
 
 /// The outcome line of a legacy, without its Markdown bold.

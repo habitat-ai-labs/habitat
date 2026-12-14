@@ -5,6 +5,7 @@
 //! mutate, retire with a legacy, and move to another machine as a bundle.
 //! Bodies (microVMs) are not built yet: tools run in this process.
 
+mod agent_tools;
 mod daemon;
 mod demo;
 mod remote;
@@ -622,6 +623,7 @@ fn execute(command: Command, root: &std::path::Path) -> Result<ExitCode, Box<dyn
         } => {
             let spec = NewAgent {
                 from,
+                text: None,
                 goal,
                 done,
                 budget,
@@ -678,6 +680,7 @@ fn execute(command: Command, root: &std::path::Path) -> Result<ExitCode, Box<dyn
         } => {
             let spec = NewAgent {
                 from,
+                text: None,
                 goal,
                 done,
                 budget,
@@ -1538,6 +1541,8 @@ fn move_over_ssh(
 #[derive(Debug, Default)]
 struct NewAgent {
     from: Option<PathBuf>,
+    /// A definition's text, when it does not come from a file.
+    text: Option<String>,
     goal: Option<String>,
     done: Option<String>,
     budget: Option<f64>,
@@ -1586,17 +1591,20 @@ fn prepare_agent(
 ) -> Result<Result<Prepared, String>, Box<dyn Error>> {
     // Check every input before creating anything.
     let values = parse_inputs(&spec.inputs)?;
-    let (text, def) = match &spec.from {
-        Some(path) => {
-            let raw = read_definition(path)?;
+    let source = match (&spec.from, spec.text) {
+        (Some(path), _) => Some((read_definition(path)?, path.display().to_string())),
+        (None, Some(text)) => Some((text, "definition".to_owned())),
+        (None, None) => None,
+    };
+    let (text, def) = match source {
+        Some((raw, label)) => {
             let declared = AgentDefinition::parse(&raw)
-                .map_err(|e| format!("{}: {e}", path.display()))?
+                .map_err(|e| format!("{label}: {e}"))?
                 .inputs;
             check_inputs(declared.as_deref(), &values)?;
-            let text = definition::fill_inputs(&raw, &values)
-                .map_err(|e| format!("{}: {e}", path.display()))?;
-            let def =
-                AgentDefinition::parse(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+            let text =
+                definition::fill_inputs(&raw, &values).map_err(|e| format!("{label}: {e}"))?;
+            let def = AgentDefinition::parse(&text).map_err(|e| format!("{label}: {e}"))?;
             (Some(text), def)
         }
         None => (None, AgentDefinition::default()),
@@ -2468,6 +2476,20 @@ fn run_agent(
                 reached.join(", ")
             ));
         }
+    }
+    let spawn_grant = Grants::open(&grants_path(root))?.spawn_of(&manifest.agent_id.0);
+    if let Some((children, depth)) = spawn_grant
+        && allowed_tools
+            .as_ref()
+            .is_none_or(|list| tool_allowed(list, agent_tools::SPAWN))
+    {
+        available.extend(agent_tools::tools(root, name));
+        body_fact.push_str(&format!(
+            " You may spawn child agents to share the work (agent.spawn, then agent.wait and \
+             agent.result): up to {children} in all, {depth} level{} below you; each gets part of your \
+             budget and only permissions you hold.",
+            if depth == 1 { "" } else { "s" }
+        ));
     }
     let tools: Vec<_> = available
         .into_iter()
@@ -4868,5 +4890,102 @@ mod tests {
         assert!(news.contains("$0.50 of the budget"), "{news}");
         assert!(news.contains("children/w2/: legacy.md"), "{news}");
         assert_eq!(tree::collect_ended(&root, &mut history).unwrap(), None);
+    }
+
+    #[test]
+    fn an_agent_spawns_waits_and_reads_results_with_its_tools_never_twice() {
+        use habitat_core::history::{RECORDED, set_aside_usd};
+        use habitat_runtime::StepContext;
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("agents");
+        lead(&root, Vec::new());
+        assert_eq!(
+            execute(grant_of("lead", false, true, None), &root).unwrap(),
+            ExitCode::SUCCESS
+        );
+        let tools = agent_tools::tools(&root, "lead");
+        let tool = |name: &str| tools.iter().find(|t| t.spec().name == name).unwrap();
+        let ctx = |step| StepContext {
+            step,
+            idempotency_key: format!("k:{step}"),
+            resumed: false,
+        };
+        let record = |step, tool: &str, result: &serde_json::Value| {
+            History::open(&root, "lead")
+                .unwrap()
+                .append(LogEntry::ToolCall {
+                    step,
+                    tool: tool.into(),
+                    idempotency_key: format!("k:{step}"),
+                    result: result.clone(),
+                })
+                .unwrap();
+        };
+        let ask = serde_json::json!({
+            "goal": "Weather of Lima",
+            "done_when": "report.md",
+            "budget_usd": 0.4,
+            "instructions": "Write report.md.",
+        });
+
+        let mut shell = ask.clone();
+        shell["permissions"] = serde_json::json!(["shell"]);
+        let err = tool("agent.spawn").call(&ctx(3), &shell).unwrap_err();
+        assert!(err.contains("cannot get shell"), "{err}");
+
+        let first = tool("agent.spawn").call(&ctx(3), &ask).unwrap();
+        assert_eq!(first["spawned"], "lead-child-3");
+        assert!(first[RECORDED].is_array());
+        // The parent stopped before recording the step: run again, the same
+        // child comes back with its record, and no second child is made.
+        let again = tool("agent.spawn").call(&ctx(3), &ask).unwrap();
+        assert_eq!(again["spawned"], "lead-child-3");
+        assert!(again[RECORDED].is_array());
+        assert_eq!(History::list(&root).unwrap().len(), 2);
+        record(3, "agent.spawn", &again);
+        let third = tool("agent.spawn").call(&ctx(3), &ask).unwrap();
+        assert_eq!(third["already"], true);
+        assert!(third.get(RECORDED).is_none());
+        let lead_records = || History::open(&root, "lead").unwrap().records().unwrap();
+        assert!((set_aside_usd(&lead_records()) - 0.4).abs() < 1e-9);
+        let child = History::open(&root, "lead-child-3").unwrap();
+        assert_eq!(
+            child.instructions().unwrap().as_deref(),
+            Some("Write report.md.")
+        );
+
+        let waiting = tool("agent.wait")
+            .call(&ctx(4), &serde_json::json!({}))
+            .unwrap();
+        assert_eq!(waiting["waiting_for"], serde_json::json!(["lead-child-3"]));
+        assert!(waiting["until"].is_string());
+
+        assert_eq!(
+            execute(retire_of("lead-child-3"), &root).unwrap(),
+            ExitCode::SUCCESS
+        );
+        let waiting = tool("agent.wait")
+            .call(&ctx(5), &serde_json::json!({}))
+            .unwrap();
+        assert_eq!(
+            waiting["already_ended"],
+            serde_json::json!(["lead-child-3"])
+        );
+
+        let got = tool("agent.result")
+            .call(&ctx(6), &serde_json::json!({}))
+            .unwrap();
+        assert_eq!(got["children"][0]["returned_usd"], 0.4);
+        assert!(got[RECORDED].is_array());
+        record(6, "agent.result", &got);
+        let again = tool("agent.result")
+            .call(&ctx(7), &serde_json::json!({}))
+            .unwrap();
+        assert!(again.get(RECORDED).is_none(), "given back once");
+        assert!(set_aside_usd(&lead_records()).abs() < 1e-9);
+        assert!(
+            root.join("lead/workspace/children/lead-child-3/legacy.md")
+                .exists()
+        );
     }
 }

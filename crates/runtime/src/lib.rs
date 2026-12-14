@@ -235,6 +235,12 @@ impl Runner {
         Ok(self.history.sleep(until, reason)?)
     }
 
+    /// Puts the agent to sleep until its `children` end (all, or `any`), or
+    /// until `until` (RFC 3339).
+    pub fn wait(&mut self, children: &[String], any: bool, until: &str) -> Result<(), RunError> {
+        Ok(self.history.wait(children, any, until)?)
+    }
+
     /// Dollars spent on models, from answers whose cost is known.
     pub fn spent_usd(&self) -> f64 {
         self.spent_usd
@@ -394,6 +400,10 @@ impl Runner {
             },
         };
         self.history.append(entry)?;
+        if result.get(habitat_core::history::RECORDED).is_some() {
+            // It spawned a child or got one's budget back.
+            self.set_aside_usd = habitat_core::history::set_aside_usd(&self.history.records()?);
+        }
         self.commit(step, tool, result.clone(), digest);
         Ok(if resumed {
             Outcome::Resumed(result)
@@ -734,6 +744,23 @@ mod tests {
                 .was_replayed()
         );
         assert!(runner.model_step(3, &mind, "three", &ask("three")).is_err());
+    }
+
+    #[test]
+    fn a_tool_that_spawns_sets_money_aside_at_once() {
+        let root = tempfile::tempdir().unwrap();
+        let mut runner = Runner::new(new_agent(root.path())).unwrap();
+        runner
+            .step(1, "agent.spawn", Effect::External, "spawn", |_| {
+                Ok(serde_json::json!({
+                    "spawned": "helper",
+                    habitat_core::history::RECORDED: [{
+                        "kind": "spawned", "child": "helper", "child_id": "agt_x", "budget_usd": 0.4
+                    }],
+                }))
+            })
+            .unwrap();
+        assert!((runner.budget_left_usd() - 0.6).abs() < 1e-9);
     }
 
     #[test]

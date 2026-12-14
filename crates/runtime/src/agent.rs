@@ -10,7 +10,7 @@
 
 use crate::lifecycle::{self, Ending};
 use crate::memory::{self, Facts};
-use crate::tools::{self, FINISH, SLEEP, Tool};
+use crate::tools::{self, FINISH, SLEEP, Tool, WAIT};
 use crate::{Effect, Outcome, RunError, Runner};
 use habitat_core::when;
 use habitat_minds::{Message, Mind, ModelRequest, ModelResponse, Part, ToolCall, ToolSpec};
@@ -404,6 +404,7 @@ pub fn run(
         let mut results = Vec::new();
         let mut finished = None;
         let mut asleep = None;
+        let mut waiting = None;
         for call in &answer.tool_calls {
             let description = describe(call);
             let outcome = if call.name == FINISH {
@@ -462,6 +463,19 @@ pub fn run(
                     Ok(result.unwrap_or_else(|error| json!({"error": error})))
                 })?
             };
+            // A wait taken now ends the run; a replayed one already happened.
+            if call.name == WAIT
+                && !outcome.was_replayed()
+                && let Some(children) = outcome.value()["waiting_for"].as_array()
+                && let Some(until) = outcome.value()["until"].as_str()
+            {
+                let names: Vec<String> = children
+                    .iter()
+                    .filter_map(|c| c.as_str().map(str::to_owned))
+                    .collect();
+                let any = outcome.value()["any"].as_bool().unwrap_or(false);
+                waiting = Some((names, any, until.to_owned()));
+            }
             on_event(AgentEvent::Acted {
                 step,
                 call,
@@ -492,6 +506,10 @@ pub fn run(
             );
             runner.retire(&legacy)?;
             return Ok(AgentEnd::Finished { summary });
+        }
+        if let Some((children, any, until)) = waiting {
+            runner.wait(&children, any, &until)?;
+            return Ok(AgentEnd::Sleeping { until });
         }
         if let Some((until, reason)) = asleep {
             runner.sleep(&until, reason.as_deref())?;
@@ -879,6 +897,54 @@ mod tests {
             runner.history().manifest().unwrap().state,
             LifecycleState::Working
         );
+    }
+
+    /// A stand-in for `agent.wait`: always waits for `w1`.
+    struct FakeWait;
+
+    impl Tool for FakeWait {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: WAIT.into(),
+                description: "Waits.".into(),
+                input_schema: json!({"type": "object"}),
+            }
+        }
+        fn effect(&self) -> Effect {
+            Effect::Read
+        }
+        fn call(&self, _: &StepContext, _: &Value) -> Result<Value, String> {
+            Ok(json!({"waiting_for": ["w1"], "any": false, "until": "2099-01-01T00:00:00Z"}))
+        }
+    }
+
+    #[test]
+    fn waiting_for_children_ends_the_run_asleep_and_is_not_redone_on_resume() {
+        let root = tempfile::tempdir().unwrap();
+        let tools: Vec<Box<dyn Tool>> = vec![Box::new(FakeWait)];
+        let config = AgentConfig::default();
+        let mind = Scripted::new(vec![
+            vec![(WAIT, json!({}))],
+            vec![(FINISH, json!({"summary": "done"}))],
+        ]);
+        let mut runner = Runner::new(agent(root.path())).unwrap();
+        let end = run(&mut runner, &mind, &spec(), &tools, &config, &mut |_| {}).unwrap();
+        assert_eq!(
+            end,
+            AgentEnd::Sleeping {
+                until: "2099-01-01T00:00:00Z".into()
+            }
+        );
+        let manifest = runner.history().manifest().unwrap();
+        assert_eq!(manifest.state, LifecycleState::Sleeping);
+        assert_eq!(manifest.waiting.unwrap().children, vec!["w1"]);
+
+        // Woken, it replays the wait and goes on.
+        let mut history = History::open(root.path(), "worker").unwrap();
+        history.wake().unwrap();
+        let mut runner = Runner::new(history).unwrap();
+        let end = run(&mut runner, &mind, &spec(), &tools, &config, &mut |_| {}).unwrap();
+        assert!(matches!(end, AgentEnd::Finished { .. }));
     }
 
     #[test]

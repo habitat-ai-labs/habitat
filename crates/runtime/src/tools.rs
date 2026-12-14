@@ -30,6 +30,11 @@ pub const FINISH: &str = "finish";
 /// Name of the tool that puts the agent to sleep.
 pub const SLEEP: &str = "sleep";
 
+/// Name of the tool with which an agent sleeps until its children end. It
+/// returns `waiting_for` (names), `any` and `until`; the loop then ends the
+/// run with the agent asleep, as with `sleep`. Agents that may spawn get it.
+pub const WAIT: &str = "agent.wait";
+
 /// Most characters of a page or file returned to the model.
 pub const MAX_CONTENT_CHARS: usize = 20_000;
 
