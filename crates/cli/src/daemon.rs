@@ -1,0 +1,283 @@
+//! The daemon's supervisor: it wakes agents that are due and runs several at
+//! once, each in its own `habitat run` process, as many as this machine's
+//! memory allows. The rest wait in a queue, oldest wake time first.
+//!
+//! A run in its own process keeps agents apart: one that crashes or hangs
+//! does not take the others with it, its output goes to its own `run.log`,
+//! and the run lock still keeps it from running twice.
+
+use crate::{daemon_log, end_if_expired};
+use habitat_core::definition::AgentDefinition;
+use habitat_core::history::History;
+use habitat_core::{LifecycleState, when};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+/// Memory a VM needs beyond what it is given: QEMU itself.
+const VM_OVERHEAD_MIB: u64 = 64;
+/// What an agent on the host is counted as.
+const HOST_RESERVE_MIB: u64 = 64;
+
+/// Starts `habitat run NAME`, writing its output to `log`.
+pub type Launcher = Box<dyn Fn(&Path, &str, std::fs::File) -> std::io::Result<Child>>;
+
+/// The launcher the daemon uses: this same program, with the same home.
+#[cfg(not(test))]
+pub fn this_program() -> Launcher {
+    Box::new(|root, name, log| {
+        let home = root.parent().unwrap_or(root);
+        Command::new(std::env::current_exe()?)
+            .arg("--home")
+            .arg(home)
+            .args(["run", name])
+            .stdin(Stdio::null())
+            .stdout(log.try_clone()?)
+            .stderr(log)
+            .spawn()
+    })
+}
+
+struct Running {
+    name: String,
+    child: Child,
+    reserve_mib: u64,
+}
+
+/// Runs due agents, several at once.
+pub struct Supervisor {
+    root: PathBuf,
+    launcher: Launcher,
+    /// Memory the running agents may take together, in MiB.
+    budget_mib: u64,
+    /// At most this many at once, if set.
+    max_parallel: Option<usize>,
+    running: Vec<Running>,
+    /// Due agents waiting for room, in order.
+    queue: Vec<String>,
+    /// The agents already told they wait, so it is said once.
+    told_to_wait: Vec<String>,
+}
+
+impl Supervisor {
+    /// A supervisor for the agents under `root`.
+    pub fn new(
+        root: &Path,
+        launcher: Launcher,
+        budget_mib: u64,
+        max_parallel: Option<usize>,
+    ) -> Self {
+        Self {
+            root: root.to_owned(),
+            launcher,
+            budget_mib,
+            max_parallel,
+            running: Vec::new(),
+            queue: Vec::new(),
+            told_to_wait: Vec::new(),
+        }
+    }
+
+    /// True when nothing runs and nothing waits.
+    pub fn idle(&self) -> bool {
+        self.running.is_empty() && self.queue.is_empty()
+    }
+
+    /// Looks at every agent: ends those whose lifetime is over, queues those
+    /// that are due, and starts what fits.
+    pub fn scan(&mut self) {
+        let names = match History::list(&self.root) {
+            Ok(names) => names,
+            Err(e) => {
+                daemon_log(&self.root, &format!("cannot list agents: {e}"));
+                return;
+            }
+        };
+        let mut due = Vec::new();
+        for name in names {
+            if self.running.iter().any(|r| r.name == name) || self.queue.contains(&name) {
+                continue;
+            }
+            match end_if_expired(&self.root, &name) {
+                Ok(true) => {
+                    daemon_log(&self.root, &format!("`{name}` retired: its lifetime ended"));
+                    continue;
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    daemon_log(&self.root, &format!("`{name}`: {e}"));
+                    continue;
+                }
+            }
+            let manifest = History::open(&self.root, &name).and_then(|h| h.manifest());
+            if let Ok(m) = manifest
+                && m.state == LifecycleState::Sleeping
+                && m.wake_at.as_deref().is_none_or(when::has_passed)
+            {
+                due.push((m.wake_at.unwrap_or_default(), name));
+            }
+        }
+        due.sort();
+        self.queue.extend(due.into_iter().map(|(_, name)| name));
+        self.admit();
+    }
+
+    /// Starts queued agents while they fit. One always runs, whatever its
+    /// size, so a large agent is never stuck.
+    pub fn admit(&mut self) {
+        while let Some(name) = self.queue.first().cloned() {
+            let reserve = reserve_mib(&self.root, &name);
+            let used: u64 = self.running.iter().map(|r| r.reserve_mib).sum();
+            let full = self
+                .max_parallel
+                .is_some_and(|max| self.running.len() >= max.max(1))
+                || used + reserve > self.budget_mib;
+            if !self.running.is_empty() && full {
+                if !self.told_to_wait.contains(&name) {
+                    daemon_log(
+                        &self.root,
+                        &format!(
+                            "`{name}` waits: {} running, {used} of {} MiB in use, it needs {reserve} MiB",
+                            self.running.len(),
+                            self.budget_mib
+                        ),
+                    );
+                    self.told_to_wait.push(name);
+                }
+                return;
+            }
+            self.queue.remove(0);
+            self.told_to_wait.retain(|n| *n != name);
+            self.start(&name, reserve);
+        }
+    }
+
+    fn start(&mut self, name: &str, reserve_mib: u64) {
+        if let Ok(mut history) = History::open(&self.root, name)
+            && history
+                .manifest()
+                .is_ok_and(|m| m.state == LifecycleState::Sleeping)
+            && let Err(e) = history.wake()
+        {
+            daemon_log(&self.root, &format!("`{name}` cannot wake: {e}"));
+            return;
+        }
+        daemon_log(&self.root, &format!("`{name}` wakes up"));
+        let log_path = self.root.join(name).join("run.log");
+        let log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+            .and_then(|mut file| {
+                std::io::Write::write_all(
+                    &mut file,
+                    format!(
+                        "\n== run started by the daemon at {} ==\n",
+                        when::format(when::now())
+                    )
+                    .as_bytes(),
+                )?;
+                Ok(file)
+            });
+        match log.and_then(|file| (self.launcher)(&self.root, name, file)) {
+            Ok(child) => self.running.push(Running {
+                name: name.to_owned(),
+                child,
+                reserve_mib,
+            }),
+            Err(e) => daemon_log(&self.root, &format!("`{name}` cannot start: {e}")),
+        }
+    }
+
+    /// Notes the runs that ended, making room for the queue.
+    pub fn reap(&mut self) {
+        let mut ended = Vec::new();
+        self.running.retain_mut(|run| match run.child.try_wait() {
+            Ok(Some(status)) => {
+                ended.push((run.name.clone(), status.success(), status.code()));
+                false
+            }
+            Ok(None) => true,
+            Err(_) => {
+                ended.push((run.name.clone(), false, None));
+                false
+            }
+        });
+        for (name, ok, code) in ended {
+            let message = if ok {
+                format!("`{name}` finished its run")
+            } else {
+                let code = code.map(|c| format!(" (exit {c})")).unwrap_or_default();
+                format!(
+                    "`{name}` stopped early{code}; see `habitat log {name}` and {}",
+                    self.root.join(&name).join("run.log").display()
+                )
+            };
+            daemon_log(&self.root, &message);
+        }
+    }
+
+    /// Runs until stopped: reaps and starts every second, looks at every
+    /// agent every `interval`. With `once`, looks once and returns when every
+    /// run it started, and every agent that waited, is done.
+    pub fn serve(&mut self, interval: Duration, once: bool) {
+        let mut last_scan: Option<Instant> = None;
+        loop {
+            self.reap();
+            if last_scan.is_none_or(|t| !once && t.elapsed() >= interval) {
+                self.scan();
+                last_scan = Some(Instant::now());
+            } else {
+                self.admit();
+            }
+            if once && self.idle() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(if once { 100 } else { 1000 }));
+        }
+    }
+}
+
+/// For tests: a quick program in place of `habitat run`, so the test binary
+/// does not run itself. It lists the tests and exits.
+#[cfg(test)]
+pub fn this_program() -> Launcher {
+    Box::new(|_, _, log| {
+        Command::new(std::env::current_exe()?)
+            .arg("--list")
+            .stdin(Stdio::null())
+            .stdout(log.try_clone()?)
+            .stderr(log)
+            .spawn()
+    })
+}
+
+/// Memory to set aside for `name`'s run: its VM's memory and QEMU, or a
+/// little for an agent on the host.
+fn reserve_mib(root: &Path, name: &str) -> u64 {
+    let definition = History::open(root, name)
+        .and_then(|h| h.instructions())
+        .ok()
+        .flatten()
+        .and_then(|text| AgentDefinition::parse(&text).ok())
+        .unwrap_or_default();
+    if definition.runs_in.as_deref() == Some("host") {
+        return HOST_RESERVE_MIB;
+    }
+    let memory =
+        definition
+            .memory_mib
+            .unwrap_or(if definition.browser.as_deref() == Some("lightpanda") {
+                habitat_bodies::vm::BROWSER_MEMORY_MIB
+            } else {
+                habitat_bodies::vm::DEFAULT_MEMORY_MIB
+            });
+    u64::from(memory) + VM_OVERHEAD_MIB
+}
+
+/// Memory the daemon lets its agents take: half of this machine's, so the
+/// owner keeps the other half; 2 GiB when it cannot be read.
+pub fn default_budget_mib() -> (u64, Option<u64>) {
+    let total = habitat_bodies::total_memory_mib();
+    (total.map_or(2048, |t| (t / 2).max(512)), total)
+}

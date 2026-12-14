@@ -5,6 +5,7 @@
 //! mutate, retire with a legacy, and move to another machine as a bundle.
 //! Bodies (microVMs) are not built yet: tools run in this process.
 
+mod daemon;
 mod demo;
 mod remote;
 mod setup;
@@ -347,6 +348,10 @@ enum Command {
         /// Seconds between checks.
         #[arg(long, default_value_t = 60, value_name = "SECONDS")]
         interval: u64,
+        /// Run at most this many agents at once. Default: as many as fit in
+        /// half of this machine's memory, each counted at its VM's size.
+        #[arg(long, value_name = "N")]
+        max_parallel: Option<usize>,
     },
     /// Show where agents can run on this machine: the host, and which VM
     /// backends are ready or what each one is missing.
@@ -1130,23 +1135,33 @@ fn execute(command: Command, root: &std::path::Path) -> Result<ExitCode, Box<dyn
                 }
             }
         }
-        Command::Daemon { once, interval } => {
+        Command::Daemon {
+            once,
+            interval,
+            max_parallel,
+        } => {
+            let (budget, total) = daemon::default_budget_mib();
             if !once {
+                let memory = match total {
+                    Some(total) => {
+                        format!("{budget} MiB for agents (half of this machine's {total} MiB)")
+                    }
+                    None => format!("{budget} MiB for agents"),
+                };
+                let parallel = max_parallel
+                    .map(|n| format!(", at most {n} at once"))
+                    .unwrap_or_default();
                 daemon_log(
                     root,
                     &format!(
-                        "daemon started: checking {} every {interval}s",
+                        "daemon started: checking {} every {interval}s; {memory}{parallel}",
                         root.display()
                     ),
                 );
             }
-            loop {
-                daemon_tick(root);
-                if once {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_secs(interval.max(5)));
-            }
+            let mut supervisor =
+                daemon::Supervisor::new(root, daemon::this_program(), budget, max_parallel);
+            supervisor.serve(Duration::from_secs(interval.max(5)), once);
         }
         Command::Bodies => {
             print_bodies(root);
@@ -2508,61 +2523,6 @@ fn refuse_if(
     Ok(())
 }
 
-/// One pass of the daemon: retire agents past their lifetime, then run
-/// sleeping agents whose wake time has come. One agent's failure never stops
-/// the others.
-fn daemon_tick(root: &std::path::Path) {
-    let names = match History::list(root) {
-        Ok(names) => names,
-        Err(e) => {
-            daemon_log(root, &format!("cannot list agents: {e}"));
-            return;
-        }
-    };
-    for name in names {
-        match end_if_expired(root, &name) {
-            Ok(true) => {
-                daemon_log(root, &format!("`{name}` retired: its lifetime ended"));
-                continue;
-            }
-            Ok(false) => {}
-            Err(e) => {
-                daemon_log(root, &format!("`{name}`: {e}"));
-                continue;
-            }
-        }
-        let due = History::open(root, &name)
-            .and_then(|h| h.manifest())
-            .map(|m| {
-                m.state == LifecycleState::Sleeping
-                    && m.wake_at.as_deref().is_none_or(when::has_passed)
-            })
-            .unwrap_or(false);
-        if !due {
-            continue;
-        }
-        daemon_log(root, &format!("`{name}` wakes up"));
-        let limits = RunLimits {
-            max_steps: None,
-            compact_at: None,
-            reasoning: None,
-            body: None,
-            browser: None,
-            memory: None,
-        };
-        match run_agent(root, &name, None, None, None, limits, Vec::new()) {
-            Ok(code) if code == ExitCode::SUCCESS => {
-                daemon_log(root, &format!("`{name}` finished its run"));
-            }
-            Ok(_) => daemon_log(
-                root,
-                &format!("`{name}` stopped early; see `habitat log {name}`"),
-            ),
-            Err(e) => daemon_log(root, &format!("`{name}` failed: {e}")),
-        }
-    }
-}
-
 /// Prints a line with the time, and appends it to `daemon.log` in the
 /// Habitat home.
 fn daemon_log(root: &std::path::Path, message: &str) {
@@ -3123,7 +3083,8 @@ mod tests {
             execute(
                 Command::Daemon {
                     once: true,
-                    interval: 60
+                    interval: 60,
+                    max_parallel: None,
                 },
                 &root
             )
@@ -3148,6 +3109,69 @@ mod tests {
             log.contains("`due` wakes up") && log.contains("`old` retired"),
             "{log}"
         );
+    }
+
+    #[test]
+    fn the_daemon_runs_agents_side_by_side_and_queues_the_rest() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("agents");
+        for name in ["a", "b", "c"] {
+            let mut history = History::create(
+                &root,
+                name,
+                habitat_core::Goal {
+                    objective: "o".into(),
+                    done_when: "d".into(),
+                },
+                habitat_core::Limits {
+                    budget_usd: 1.0,
+                    ttl_days: 30,
+                },
+            )
+            .unwrap();
+            history.sleep("2000-01-01T00:00:00Z", None).unwrap();
+        }
+        // Room for two VMs of the default size: the third waits for one to end.
+        let room = 2 * (u64::from(habitat_bodies::vm::DEFAULT_MEMORY_MIB) + 64);
+        let mut supervisor = daemon::Supervisor::new(&root, daemon::this_program(), room, None);
+        supervisor.serve(Duration::from_secs(60), true);
+        assert!(supervisor.idle());
+        let log = std::fs::read_to_string(home.path().join("daemon.log")).unwrap();
+        for name in ["a", "b", "c"] {
+            assert!(log.contains(&format!("`{name}` wakes up")), "{log}");
+            assert!(log.contains(&format!("`{name}` finished its run")), "{log}");
+            assert!(root.join(name).join("run.log").exists());
+        }
+        assert!(log.contains("`c` waits: 2 running"), "{log}");
+        let started = |name: &str| log.find(&format!("`{name}` wakes up")).unwrap();
+        let first_end = log.find("finished its run").unwrap();
+        assert!(started("b") < first_end, "a and b run side by side");
+        assert!(started("c") > first_end, "c starts when one ends");
+
+        // --max-parallel 1: one at a time.
+        let one = tempfile::tempdir().unwrap();
+        let root = one.path().join("agents");
+        for name in ["x", "y"] {
+            let mut history = History::create(
+                &root,
+                name,
+                habitat_core::Goal {
+                    objective: "o".into(),
+                    done_when: "d".into(),
+                },
+                habitat_core::Limits {
+                    budget_usd: 1.0,
+                    ttl_days: 30,
+                },
+            )
+            .unwrap();
+            history.sleep("2000-01-01T00:00:00Z", None).unwrap();
+        }
+        let mut supervisor =
+            daemon::Supervisor::new(&root, daemon::this_program(), u64::MAX, Some(1));
+        supervisor.serve(Duration::from_secs(60), true);
+        let log = std::fs::read_to_string(one.path().join("daemon.log")).unwrap();
+        assert!(log.contains("`y` waits: 1 running"), "{log}");
     }
 
     #[test]
