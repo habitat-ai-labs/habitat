@@ -5,9 +5,8 @@ city, ticket or file, and each child works on its own. Habitat does not ship
 an orchestrator or fixed patterns. It gives you the pieces, and you decide
 the shape: fan out, a chain, a supervisor, a tree.
 
-Today you spawn children from the command line, by hand or from your own
-script. Next come a parent that waits for its children and reads what they
-left, and tools so the agent's own mind can spawn them.
+Today you spawn children and wait for them from the command line, by hand or
+from your own script. Next come tools so the agent's own mind can do it.
 
 ## Spawn a child
 
@@ -33,6 +32,7 @@ goal: Report the weather of {{city}} for next week
 done_when: report.md has seven days for {{city}}
 inputs: [city]
 budget_usd: 0.3
+exports: [report.md]
 ---
 Look up the forecast for {{city}} and write report.md.
 ```
@@ -75,6 +75,66 @@ lead                             Born
 `habitat status lead` shows its children and how much it set aside for
 them; `habitat log lead` has a `spawned` line for each.
 
+## Wait for them
+
+Two ways, for two kinds of parent.
+
+**Your script or terminal waits.** `habitat wait` returns when the children
+end, while the daemon runs them:
+
+```bash
+habitat wait lead                 # all its children
+habitat wait lead --any           # the first one to end
+habitat wait lead lead-city-1 --timeout 2h
+```
+
+It exits with 0 when they ended, and 3 if the timeout came first (they keep
+working).
+
+**The parent agent waits.** With `--sleep`, the parent sleeps holding no
+body, no VM and no memory, until its children end or the timeout (by default
+the end of its lifetime). The daemon wakes it then:
+
+```bash
+habitat wait lead --sleep
+```
+
+```text
+`lead` sleeps until all of lead-city-1, lead-city-2, lead-city-3 end, or until 2026-12-21T15:42:43Z. The daemon wakes it then, and it is told what they left.
+```
+
+When it runs again, it is told once, before its next step, which children
+ended, how, and where their files are, and it goes on with its own work, for
+example writing `summary.md` from their reports.
+
+## What they leave
+
+When a child ends, its parent receives, once:
+
+- **the budget it did not spend**, back in the parent's budget (what it spent
+  stays counted against the parent);
+- **its files**: its legacy and the files or folders its definition lists in
+  `exports`, copied to `children/<child>/` in the parent's workspace. Nothing
+  else from its workspace is copied.
+
+This happens before the parent runs, and when you ask:
+
+```bash
+habitat result lead
+```
+
+```text
+`lead-city-1`  Goal met. Seven days for Paris in report.md
+  spent $0.0123 of $0.30; $0.29 back to `lead`
+  files in children/lead-city-1/: legacy.md, report.md
+`lead-city-2`  still working (not ended)
+  spent $0.0040 of $0.30
+```
+
+`habitat result lead --json` prints the same for scripts: `child`, `state`,
+`ended`, `outcome`, `spent_usd`, `budget_usd`, `returned_usd`, `folder` and
+`files` for each child.
+
 ## What a child gets
 
 | | Default | Limit |
@@ -115,7 +175,7 @@ habitat retire lead
 
 ## Limits for now
 
-- The parent must not be running while you spawn its children.
+- The parent must not be running while you spawn its children or read their
+  results.
 - A tree moves as a whole or not at all: a parent with children still
   working does not move, nor does a child whose parent lives here.
-- Money a child did not spend stays set aside.

@@ -30,6 +30,8 @@ stateDiagram-v2
 | `habitat mutate NAME --from FILE` or `--goal ... --done ...` `[--add-budget USD] [--ttl-days N]` | New goal; memory and files stay | `mutated`, `state` (and `instructions`, `mind` with `--from`) |
 | `habitat retire NAME [--reason ...]` | Retires it before its goal is met; the agents it spawned stop too | `legacy`, `state` |
 | `habitat spawn PARENT [NAME] --from FILE [--input k=v] [--budget USD]` | Makes a child that works for PARENT ([below](#children)) | `spawned` in the parent; `born`, `spawned_by` in the child |
+| `habitat wait PARENT [CHILD...] [--any] [--timeout WHEN] [--sleep]` | Waits here until the children end, or puts PARENT to sleep until they do | `wait`, `state` with `--sleep` |
+| `habitat result PARENT [CHILD...] [--json]` | Shows what the children left; once one ended, gives PARENT its unspent budget and files | `collected` |
 | `habitat move NAME --to FILE [--recipient KEY\|FILE]... [--no-encrypt]` | Moves it out to an encrypted bundle | `moved`, `state` |
 | `habitat move NAME --to ssh://HOST [--install]` | Moves it to another machine over SSH: sealed to both machines' keys and imported there | `moved`, `state` |
 | `habitat import FILE\|- [--identity FILE]` | Moves it in on this machine; `-` reads the bundle from standard input | `moved`, `state` |
@@ -122,6 +124,17 @@ driven:
   its lifetime, its children stop too, deepest first: those not running retire
   at once, with a legacy that says why; a running one finds a `stop` file in
   its folder and retires before its next step.
+
+A parent **waits** for its children with `habitat wait PARENT --sleep`: it
+sleeps holding no body (a `wait` record, and `waiting` in its manifest) until
+all of them end, or the first with `--any`, or its timeout. The daemon checks
+that condition with the wake times and wakes it. Before a parent runs, and
+with `habitat result`, it **receives** what each child that ended left: the
+budget it did not spend comes back (a `collected` record; what it spent stays
+counted against the parent), and its legacy and the files its definition
+`exports` are copied to `children/<child>/` in the parent's workspace. The
+agent is told once, before its next step, who ended, how, and where their
+files are.
 
 A tree moves as a whole or not at all, for now: a parent with children still
 working does not move, nor does a child whose parent lives here.
@@ -218,10 +231,9 @@ Details:
 ## Not built yet
 
 - Moving through S3 or SSH without a file.
-- Waking on events (a child that finished, a message); today the daemon wakes
-  agents on time.
-- A parent that waits for its children and reads what they left (`wait`,
-  `result`), and children spawned by the agent's own tools.
+- Waking on other events (a message, a webhook); today the daemon wakes
+  agents on time and when the children they wait for end.
+- Children spawned and waited for by the agent's own tools.
 - Waking agents from a phone or the cloud; today `habitat daemon` wakes them
   on the machine where they live.
 - Secrets revoked on retirement (secrets are not built yet).

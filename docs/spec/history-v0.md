@@ -95,6 +95,9 @@ Rules:
 - `parent` (optional) is the name of the agent that spawned this one. A child
   works for its parent: it stops when its parent stops, and its budget was set
   aside from its parent's.
+- `waiting` (optional), while it sleeps for its children: `children` (names)
+  and `any` (wake when the first ends instead of all). `wake_at` is when it
+  stops waiting anyway.
 
 ## 5. Log
 
@@ -121,6 +124,8 @@ Each line has a `kind` field. v0 kinds:
 | `revoked` | A permission is taken away (by the owner, on move, on retirement) | `permission`, `reason` |
 | `spawned` | The agent spawns a child; `budget_usd` of its budget is set aside for it | `child`, `child_id`, `budget_usd` |
 | `spawned_by` | The agent is created as a child of another | `parent`, `parent_id` |
+| `wait` | The agent sleeps until its children end (all, or `any`), or until a time | `children`, `any`, `until` |
+| `collected` | The agent receives what a child that ended left: the budget it did not spend, and its files under `children/<child>/` | `child`, `returned_usd`, `files` |
 
 Every entry also carries `seq` (a strictly increasing integer) and `at` (an
 RFC 3339 timestamp). Example:

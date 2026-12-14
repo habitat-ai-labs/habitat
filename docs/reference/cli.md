@@ -248,6 +248,38 @@ Options:
       --max-depth <N>          With --spawn: how many levels below it
 ```
 
+### `habitat wait`
+
+```text
+Wait until PARENT's children end: here, until they do (for a script or a terminal), or with --sleep, by putting PARENT to sleep without a body until they do; the daemon then wakes it, and it is told what they left
+
+Usage: habitat wait [OPTIONS] <PARENT> [CHILDREN]...
+
+Arguments:
+  <PARENT>       The agent whose children to wait for
+  [CHILDREN]...  Children to wait for. Default: all whose results it has not received
+
+Options:
+      --any             Stop waiting when the first of them ends, instead of all
+      --timeout <WHEN>  Stop waiting after this long (`30m`, `2h`, `1d`) or at this time. Default: here, no limit; with --sleep, the end of PARENT's lifetime
+      --sleep           Put PARENT to sleep until then instead of waiting here
+```
+
+### `habitat result`
+
+```text
+Show what PARENT's children left, and give it to PARENT once they end: the budget they did not spend, and their legacy and exported files (`exports` in their definition) under `children/<name>/` in its workspace
+
+Usage: habitat result [OPTIONS] <PARENT> [CHILDREN]...
+
+Arguments:
+  <PARENT>       The agent the children work for
+  [CHILDREN]...  Children to read. Default: all of them
+
+Options:
+      --json        Print JSON, one object per child, for scripts
+```
+
 ## Move between machines
 
 ### `habitat move`

@@ -57,6 +57,7 @@ done condition, from the file or from flags. Flags win over the file.
 | `max_steps` | Step limit per run | 60 | yes |
 | `max_tokens` | The most tokens one answer may have (256 or more) | what the model allows, up to 16384; 8192 when unknown | yes |
 | `inputs` | Names of the values it is created with (`--input name=value`), used as `{{name}}` | none | no: fixed at creation |
+| `exports` | Files or folders in its workspace its parent receives when it ends, under `children/<name>/` ([agents that spawn agents](../guides/orchestration.md)) | none (only its legacy) | yes |
 
 The parser supports the YAML these files need: `key: value`, quoted strings,
 numbers, `[a, b]` and `- a` lists, `|` and `>` blocks, and `#` comments.

@@ -50,6 +50,7 @@ Flags given to `create` win over the file.
 | `max_steps` | Stop after this many steps per run |
 | `max_tokens` | The most tokens one answer may have (default: what the model allows, up to 16384) |
 | `inputs` | Names of the values it is created with, written `{{name}}` in its goal, done condition or prompt (see below) |
+| `exports` | For a child agent: files or folders in its workspace that its parent receives when it ends ([agents that spawn agents](orchestration.md)) |
 
 Unknown keys are an error, so typos do not pass silently. Full format:
 [Agent definition](../architecture/agent-definition.md).
