@@ -105,8 +105,9 @@ exclusive: before writing, the source records the move and switches to
 other machine unpacks it, records the arrival and restores the state it had
 before leaving (an agent that was sleeping keeps sleeping).
 
-Only plain files and folders travel. Links are left out when the bundle is
-written, because they point at places on the old machine, and listed in
+Only plain files and folders travel, and not the files that belong to the
+machine (the VM's boot archive and logs, the run lock): they are made again
+where the agent runs next. Links are left out when the bundle is written, because they point at places on the old machine, and listed in
 `bundle.json`. On import, entries outside the agent folder, links and special
 files are rejected, and names that cannot exist on this machine are renamed:
 characters Windows forbids (`<>:"/\|?*`), a trailing dot or space, and

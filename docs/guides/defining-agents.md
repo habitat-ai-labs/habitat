@@ -26,6 +26,9 @@ habitat create --from hn-digest.md
 habitat run hn-digest
 ```
 
+`habitat init NAME` writes a file like this one to start from, with every
+common setting explained. Keep it in git next to your code.
+
 Flags given to `create` win over the file.
 
 ## Settings
@@ -33,7 +36,7 @@ Flags given to `create` win over the file.
 | Key | Meaning |
 | --- | --- |
 | `name`, `description` | Name (a-z, 0-9, `-`, `_`, up to 64) and a one-line description |
-| `mind` | Default model, for example `openrouter/<vendor>/<model>` |
+| `mind` | Default model, for example `openrouter/<vendor>/<model>`, or several in order of preference: `[a, b]` (see [Models](models.md#several-minds-in-order)) |
 | `goal`, `done_when` | What to achieve, and how you will check it. Fixed at creation; change them with `mutate` |
 | `budget_usd`, `ttl_days` | Spend limit (default 10) and lifetime (default 30) |
 | `tools` | Tools it may use; all if omitted. `finish` is always available. `mcp.SERVER` allows all of a granted [MCP server](mcp.md)'s tools |
@@ -45,6 +48,7 @@ Flags given to `create` win over the file.
 | `compact_at` | Summarize older steps past this many tokens |
 | `context_window` | The model's context window, for providers that do not publish it |
 | `max_steps` | Stop after this many steps per run |
+| `max_tokens` | The most tokens one answer may have (default: what the model allows, up to 16384) |
 
 Unknown keys are an error, so typos do not pass silently. Full format:
 [Agent definition](../architecture/agent-definition.md).

@@ -23,6 +23,37 @@ habitat run a --mind ollama/qwen3                                      # this ru
 Switching models mid-life is safe: steps already recorded are replayed, not
 asked again.
 
+## Several minds, in order
+
+Name more than one, first choice first. When one fails (its provider is down,
+rate-limited or out of credit), the next answers. A mind whose key is not set
+on this machine is left out, with a note:
+
+```yaml
+mind: [openrouter/deepseek/deepseek-v4.1-flash-1017, anthropic/claude-sonnet-5-5, ollama/qwen3]
+```
+
+```bash
+habitat set a --mind "openrouter/deepseek/deepseek-v4.1-flash-1017, ollama/qwen3"
+```
+
+The run shows each hand-over, and the history keeps, with every answer, which
+model gave it and why the ones before it did not. `--price-in` and
+`--price-out` are the first mind's prices.
+
+## Your models, not ours
+
+Habitat talks to the providers directly with your keys; nothing goes through
+us. Any server with an OpenAI-compatible API works through `openai/` and
+`OPENAI_BASE_URL`: a gateway your company already runs (LiteLLM and the
+like), vLLM, LM Studio, or a provider not listed here.
+
+```bash
+export OPENAI_BASE_URL=https://llm-gateway.internal.example.com/v1
+export OPENAI_API_KEY=...
+habitat set a --mind openai/our-model
+```
+
 ## Cost and budget
 
 The budget is checked before every model call. Habitat uses the cost the
@@ -43,6 +74,13 @@ habitat run a --reasoning high
 Or `reasoning:` in the definition. Supported by OpenRouter and OpenAI-style
 providers; the model's reasoning is kept in the log and sent back on the next
 step.
+
+## Answer length
+
+Each answer may be as long as the model allows, up to 16,384 tokens (8,192
+when the provider does not say). Set `max_tokens:` in the definition to change
+it. An answer cut at the limit is explained to the agent, which then writes
+long files in parts.
 
 ## Context and summaries
 

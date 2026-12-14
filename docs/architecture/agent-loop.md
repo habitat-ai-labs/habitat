@@ -56,6 +56,11 @@ flowchart TD
   result is where real work resumes. An answer interrupted mid-call is asked
   again; a tool interrupted mid-call is resumed by its effect (see
   [runner.md](runner.md)).
+- **What changed since.** Before its first new step, a resumed agent is told,
+  once, that this is a new run: in a VM, that anything it made outside its
+  workspace is gone; and, if it moved since its last step, from which machine
+  to which (compiled programs may not run, unfit file names were renamed).
+  A fresh start is not told anything.
 - **Errors are results.** A tool that fails, or an unknown tool, returns
   `{"error": "..."}` to the model, which can try something else. A model that
   cannot be reached stops the run; running again resumes at that step.

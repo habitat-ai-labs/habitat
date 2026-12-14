@@ -29,6 +29,20 @@ Goal met. `notes` is now retired.
 When the agent calls `finish`, its goal is met and it retires, leaving a
 `legacy.md`.
 
+## Or start from a file
+
+For an agent you will keep, write its definition in a file and keep it in
+git with your code:
+
+```bash
+habitat init weather --mind openrouter/deepseek/deepseek-v4.1-flash-1017 --allow-domain api.open-meteo.com
+# edit weather.md: the goal, how you check it, the prompt
+habitat create --from weather.md
+habitat run weather
+```
+
+See [Defining agents](../guides/defining-agents.md).
+
 ## Look at the result
 
 ```bash

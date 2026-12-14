@@ -5,6 +5,23 @@ Generated from `habitat <command> --help`. Every command also takes
 
 ## Create and configure
 
+### `habitat init`
+
+```text
+Write a definition file to start from, `NAME.md` in this folder: edit it, then `habitat create --from NAME.md`. Keep it in git with your code
+
+Usage: habitat init [OPTIONS] <NAME>
+
+Arguments:
+  <NAME>  Name of the agent (a-z, 0-9, `-`, `_`), also the file's name
+
+Options:
+      --mind <MIND>            Its mind, for example `openrouter/<vendor>/<model>`
+      --allow-domain <DOMAIN>  A domain its work needs. Repeat for more
+      --dir <DIR>              Write it in this folder instead of the current one
+      --force                  Replace the file if it exists
+```
+
 ### `habitat create`
 
 ```text

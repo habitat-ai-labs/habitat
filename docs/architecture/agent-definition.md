@@ -41,13 +41,13 @@ done condition, from the file or from flags. Flags win over the file.
 | --- | --- | --- | --- |
 | `name` | Agent name (`a-z`, `0-9`, `-`, `_`) | from the command | no |
 | `description` | One line shown by `status` | none | yes |
-| `mind` | `provider/model` | none | yes |
+| `mind` | `provider/model`, or a list tried in order when one fails | none | yes |
 | `goal` | What the agent is for | required | no |
 | `done_when` | How its owner checks the goal is met | required | no |
 | `budget_usd` | Total spend on models | 10 | no |
 | `ttl_days` | Lifetime | 30 | no |
 | `tools` | Tools it may use; `finish` is always allowed | all | yes |
-| `allow_domains` | Domains `web.fetch` may reach; `"*"` for any | any | yes |
+| `allow_domains` | Domains it may reach; `"*"` for any. `create`/`set --allow-domain` write it | any | yes |
 | `reasoning` | `none` to `max` | provider default | yes |
 | `body` | `vm` or `host` | `vm` | yes |
 | `browser` | `lightpanda` or `cdp:ws(s)://...` | none | yes |
@@ -55,6 +55,7 @@ done condition, from the file or from flags. Flags win over the file.
 | `compact_at` | Tokens before older steps are summarized | from the model, see [memory.md](memory.md) | yes |
 | `context_window` | The mind's context window, for providers that do not publish it | from the provider | yes |
 | `max_steps` | Step limit per run | 60 | yes |
+| `max_tokens` | The most tokens one answer may have (256 or more) | what the model allows, up to 16384; 8192 when unknown | yes |
 
 The parser supports the YAML these files need: `key: value`, quoted strings,
 numbers, `[a, b]` and `- a` lists, `|` and `>` blocks, and `#` comments.
