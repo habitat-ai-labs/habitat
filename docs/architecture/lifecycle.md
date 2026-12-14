@@ -32,7 +32,7 @@ stateDiagram-v2
 | `habitat move NAME --to FILE [--recipient KEY\|FILE]... [--no-encrypt]` | Moves it out to an encrypted bundle | `moved`, `state` |
 | `habitat move NAME --to ssh://HOST [--install]` | Moves it to another machine over SSH: sealed to both machines' keys and imported there | `moved`, `state` |
 | `habitat import FILE\|- [--identity FILE]` | Moves it in on this machine; `-` reads the bundle from standard input | `moved`, `state` |
-| `habitat daemon [--once] [--interval S]` | Wakes due sleepers and runs them; retires agents whose lifetime ended | `state`, `legacy` |
+| `habitat daemon [--once] [--interval S] [--max-parallel N]` | Wakes due sleepers and runs them side by side; retires agents whose lifetime ended | `state`, `legacy` |
 | `habitat key` | Prints this machine's public key, creating it the first time | nothing |
 | `habitat grant NAME --shell --browser --read DIR --write DIR` / `habitat revoke NAME` | Permissions on this machine beyond the workspace ([bodies.md](bodies.md)) | `granted`, `revoked` |
 
@@ -88,7 +88,12 @@ with a legacy that says its lifetime ended, and drops its grants.
 `habitat daemon` checks every agent once a minute (`--interval`), or once
 (`--once`, for an external scheduler). It retires agents past their
 lifetime, then wakes and runs sleeping agents whose `wake_at` has passed,
-one after another, each with its own mind and body. Each run holds
+each with its own mind and body. Runs go side by side, each in its own
+`habitat run` process writing to the agent's `run.log`, as many as fit in a
+memory budget (half of the machine's memory; each VM counts its memory plus
+64 MiB for QEMU; `--max-parallel` caps the count). The rest wait in a queue,
+oldest `wake_at` first, and start as runs end; one always runs, however
+large. Each run holds
 `run.lock` in the agent's folder, an operating-system file lock released
 even if the process dies, so the daemon and a manual run never drive the
 same agent at once. It writes what it did to `daemon.log` in the Habitat

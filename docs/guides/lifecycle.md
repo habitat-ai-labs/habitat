@@ -26,17 +26,23 @@ to start a sleeping agent before its wake time and wakes it after.
 
 `habitat daemon` keeps agents on schedule. Every minute it:
 
-- **wakes and runs** sleeping agents whose wake time has come, one at a
-  time, with their own mind and body;
+- **wakes and runs** sleeping agents whose wake time has come, several at
+  once, each with its own mind and body;
 - **retires** agents whose lifetime is over, leaving their legacy.
 
 ```bash
-habitat daemon                  # runs until Ctrl+C
-habitat daemon --interval 300   # check every 5 minutes
-habitat daemon --once           # one check, for cron or Task Scheduler
+habitat daemon                   # runs until Ctrl+C
+habitat daemon --interval 300    # check every 5 minutes
+habitat daemon --once            # one check, for cron or Task Scheduler
+habitat daemon --max-parallel 2  # at most two agents at once
 ```
 
-What it did goes to the terminal and to `daemon.log` in the Habitat home.
+It runs as many agents at once as fit in half of this machine's memory, each
+counted at its VM's size (384 MiB, 1024 MiB with a browser, plus QEMU); the
+rest wait their turn, oldest wake time first. Each run is its own
+`habitat run` process, so one that fails does not stop the others, and its
+output goes to `run.log` in the agent's folder. What the daemon did goes to
+the terminal and to `daemon.log` in the Habitat home.
 An agent never runs twice at once: if you run one yourself while the daemon
 is running it, the second run is refused.
 

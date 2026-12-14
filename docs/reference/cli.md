@@ -210,6 +210,7 @@ Usage: habitat daemon [OPTIONS]
 Options:
       --once                Check once and exit, for a scheduler such as cron or Task Scheduler
       --interval <SECONDS>  Seconds between checks [default: 60]
+      --max-parallel <N>    Run at most this many agents at once. Default: as many as fit in half of this machine's memory, each counted at its VM's size
 ```
 
 ## Move between machines
