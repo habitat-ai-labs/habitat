@@ -38,7 +38,11 @@ habitat set a --mind "openrouter/deepseek/deepseek-v4.1-flash-1017, ollama/qwen3
 ```
 
 The run shows each hand-over, and the history keeps, with every answer, which
-model gave it and why the ones before it did not. `--price-in` and
+model gave it and why the ones before it did not. A mind that fails in a way
+that does not pass by itself (a rejected key, no credit, no access, an unknown
+model) is not asked again for the rest of the run; one that is down or
+rate-limited is asked again at the next step. Context and answer length follow
+the smallest of the minds, so the conversation fits whichever one answers. `--price-in` and
 `--price-out` are the first mind's prices.
 
 ## Your models, not ours
