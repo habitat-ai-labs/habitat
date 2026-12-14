@@ -59,6 +59,7 @@ nav:
       - Models: guides/models.md
       - "Bodies: VM or host": guides/bodies.md
       - Lifecycle: guides/lifecycle.md
+      - Agents that spawn agents: guides/orchestration.md
       - Moving agents: guides/moving.md
       - Network and secrets: guides/network.md
       - Browsers: guides/browsers.md

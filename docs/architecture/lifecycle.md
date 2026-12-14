@@ -28,11 +28,12 @@ stateDiagram-v2
 | `habitat sleep NAME --until 2h\|3d\|2026-12-05T08:00:00Z [--reason]` | Sleeps until a time | `sleep`, `state` |
 | `habitat wake NAME` | Wakes it now | `state` |
 | `habitat mutate NAME --from FILE` or `--goal ... --done ...` `[--add-budget USD] [--ttl-days N]` | New goal; memory and files stay | `mutated`, `state` (and `instructions`, `mind` with `--from`) |
-| `habitat retire NAME [--reason ...]` | Retires it before its goal is met | `legacy`, `state` |
+| `habitat retire NAME [--reason ...]` | Retires it before its goal is met; the agents it spawned stop too | `legacy`, `state` |
+| `habitat spawn PARENT [NAME] --from FILE [--input k=v] [--budget USD]` | Makes a child that works for PARENT ([below](#children)) | `spawned` in the parent; `born`, `spawned_by` in the child |
 | `habitat move NAME --to FILE [--recipient KEY\|FILE]... [--no-encrypt]` | Moves it out to an encrypted bundle | `moved`, `state` |
 | `habitat move NAME --to ssh://HOST [--install]` | Moves it to another machine over SSH: sealed to both machines' keys and imported there | `moved`, `state` |
 | `habitat import FILE\|- [--identity FILE]` | Moves it in on this machine; `-` reads the bundle from standard input | `moved`, `state` |
-| `habitat daemon [--once] [--interval S] [--max-parallel N]` | Wakes due sleepers and runs them side by side; retires agents whose lifetime ended | `state`, `legacy` |
+| `habitat daemon [--once] [--interval S] [--max-parallel N]` | Wakes due sleepers and starts spawned children, side by side; retires agents whose lifetime ended | `state`, `legacy` |
 | `habitat key` | Prints this machine's public key, creating it the first time | nothing |
 | `habitat grant NAME --shell --browser --read DIR --write DIR` / `habitat revoke NAME` | Permissions on this machine beyond the workspace ([bodies.md](bodies.md)) | `granted`, `revoked` |
 
@@ -88,7 +89,8 @@ with a legacy that says its lifetime ended, and drops its grants.
 `habitat daemon` checks every agent once a minute (`--interval`), or once
 (`--once`, for an external scheduler). It retires agents past their
 lifetime, then wakes and runs sleeping agents whose `wake_at` has passed,
-each with its own mind and body. Runs go side by side, each in its own
+and starts children that were spawned and have a mind, each with its own
+mind and body. Runs go side by side, each in its own
 `habitat run` process writing to the agent's `run.log`, as many as fit in a
 memory budget (half of the machine's memory; each VM counts its memory plus
 64 MiB for QEMU; `--max-parallel` caps the count). The rest wait in a queue,
@@ -99,6 +101,30 @@ even if the process dies, so the daemon and a manual run never drive the
 same agent at once. It writes what it did to `daemon.log` in the Habitat
 home. Agents that stopped mid-run (`working`) are not resumed by the daemon:
 resuming may spend money, so it waits for the owner.
+
+## Children
+
+An agent with `habitat grant NAME --spawn` may have children: agents made with
+`habitat spawn` that work for it. Each child is a full agent (its own
+history, workspace, body and mind), and three rules hold however the tree is
+driven:
+
+- **Never more than its parent.** A child's permissions are its parent's or
+  narrower: a folder inside a granted one, read instead of write, fewer
+  children and at least one level less to spawn. Its domains are ones its
+  parent reaches; with none of its own, it gets its parent's. Taking a
+  permission from a parent takes it from its children too.
+- **A budget set aside.** A child's budget is set aside from its parent's
+  (a `spawned` record), and the parent can no longer spend it, so a tree
+  never spends more than the first agent was given. A child's lifetime is at
+  most what its parent has left.
+- **No orphans.** When a parent retires, meets its goal or reaches the end of
+  its lifetime, its children stop too, deepest first: those not running retire
+  at once, with a legacy that says why; a running one finds a `stop` file in
+  its folder and retires before its next step.
+
+A tree moves as a whole or not at all, for now: a parent with children still
+working does not move, nor does a child whose parent lives here.
 
 ## Moving
 
@@ -192,9 +218,10 @@ Details:
 ## Not built yet
 
 - Moving through S3 or SSH without a file.
-- Running several due agents in parallel from the daemon (today, one after
-  another).
-- A daemon that wakes sleeping agents on time, and wake on events.
+- Waking on events (a child that finished, a message); today the daemon wakes
+  agents on time.
+- A parent that waits for its children and reads what they left (`wait`,
+  `result`), and children spawned by the agent's own tools.
 - Waking agents from a phone or the cloud; today `habitat daemon` wakes them
   on the machine where they live.
 - Secrets revoked on retirement (secrets are not built yet).

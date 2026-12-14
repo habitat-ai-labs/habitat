@@ -12,6 +12,7 @@
     egress.jsonl             every request through the broker
     run.lock                 held while it runs, so it never runs twice
     run.log                  output of its runs started by the daemon
+    stop                     asks it to stop before its next step (its parent stopped)
   identity.txt               this machine's private key (keep private, back up)
   grants.json                permissions on this machine
   secrets.json               secret names, sources and domains (never values)

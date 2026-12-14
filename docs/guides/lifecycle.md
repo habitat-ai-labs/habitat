@@ -4,7 +4,7 @@
 
 | Command | Use |
 | --- | --- |
-| `habitat list` | All agents, their state and wake time |
+| `habitat list` | All agents, their state and wake time; children under their parent ([agents that spawn agents](orchestration.md)) |
 | `habitat status NAME` | Goal, state, mind, definition, grants, spend |
 | `habitat log NAME` | Every step; `--json` for raw entries |
 | `habitat memory NAME` | Facts it saved and its latest summary |
@@ -28,6 +28,7 @@ to start a sleeping agent before its wake time and wakes it after.
 
 - **wakes and runs** sleeping agents whose wake time has come, several at
   once, each with its own mind and body;
+- **starts** children that agents spawned ([agents that spawn agents](orchestration.md));
 - **retires** agents whose lifetime is over, leaving their legacy.
 
 ```bash

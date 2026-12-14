@@ -91,7 +91,7 @@ Options:
 ### `habitat list`
 
 ```text
-List agents
+List agents, children under the agent that spawned them
 
 Usage: habitat list [OPTIONS]
 
@@ -189,7 +189,7 @@ Options:
 ### `habitat retire`
 
 ```text
-Retire an agent before it meets its goal, leaving its legacy in legacy.md
+Retire an agent before it meets its goal, leaving its legacy in legacy.md. The agents it spawned stop too
 
 Usage: habitat retire [OPTIONS] <NAME>
 
@@ -203,7 +203,7 @@ Options:
 ### `habitat daemon`
 
 ```text
-Keep agents on schedule: wake sleeping agents when their time comes and run them, and retire agents whose lifetime ended. Runs until stopped (Ctrl+C), checking every --interval seconds
+Keep agents on schedule: wake sleeping agents when their time comes and run them, start the children agents spawn, and retire agents whose lifetime ended. Runs until stopped (Ctrl+C), checking every --interval seconds
 
 Usage: habitat daemon [OPTIONS]
 
@@ -211,6 +211,41 @@ Options:
       --once                Check once and exit, for a scheduler such as cron or Task Scheduler
       --interval <SECONDS>  Seconds between checks [default: 60]
       --max-parallel <N>    Run at most this many agents at once. Default: as many as fit in half of this machine's memory, each counted at its VM's size
+```
+
+## Agents that spawn agents
+
+See [Agents that spawn agents](../guides/orchestration.md).
+
+### `habitat spawn`
+
+```text
+Make a child agent that works for PARENT: from a definition or flags, with part of PARENT's budget, within PARENT's lifetime and domains, and no more permissions than PARENT holds. PARENT needs `habitat grant PARENT --spawn`. When PARENT stops, its children stop too
+
+Usage: habitat spawn [OPTIONS] <PARENT> [NAME]
+
+Arguments:
+  <PARENT>  The agent the child works for
+  [NAME]    Name of the child. Default: PARENT-<definition name>-N. Spawning a name that is already PARENT's child does nothing, so a script can run again safely
+
+Options:
+      --from <FILE>            A Markdown definition, as for `habitat create`
+      --goal <GOAL>            What the child should achieve
+      --done <DONE>            How its parent checks that the goal is met
+      --budget <BUDGET>        Dollars set aside for it from PARENT's budget (default: the definition's `budget_usd`, else 1, at most what PARENT has left)
+      --ttl-days <TTL_DAYS>    Lifetime in days (default and at most: what PARENT has left)
+      --mind <MIND>            Its mind (default: the definition's, else PARENT's)
+      --allow-domain <DOMAIN>  A domain its work needs; one PARENT reaches. Repeat for more. Default: the definition's, else PARENT's
+      --input <NAME=VALUE>     A value it is created with, `name=value`, as for `habitat create`
+      --shell                  Let it run programs in a shell, if PARENT may
+      --browser                Let it open pages in your browser, if PARENT may
+      --read <DIR>             Let it read this folder, inside one PARENT may read. Repeat for several
+      --write <DIR>            Let it change this folder, inside one PARENT may change. Repeat for several
+      --secret <NAME>          Let it use this secret, if PARENT may. Repeat for several
+      --mcp <NAME>             Let it use this MCP server, if PARENT may. Repeat for several
+      --spawn                  Let it spawn its own children: as many as PARENT may and one level less, unless --max-children or --max-depth say fewer
+      --max-children <N>       With --spawn: how many children it may spawn in all
+      --max-depth <N>          With --spawn: how many levels below it
 ```
 
 ## Move between machines
@@ -290,12 +325,15 @@ Arguments:
   <NAME>  Name of the agent
 
 Options:
-      --shell          Run programs in a shell, as you
-      --browser        Open pages in your browser (`browser.show`)
-      --read <DIR>     Read files in this folder. Repeat for several
-      --write <DIR>    Read and write files in this folder. Repeat for several
-      --secret <NAME>  Let the broker use this secret from `habitat secret` in the agent's requests to the secret's domains. Repeat for several
-      --mcp <NAME>     Let it use the tools of this MCP server from `habitat mcp`. The server runs on this machine, as you. Repeat for several
+      --shell             Run programs in a shell, as you
+      --browser           Open pages in your browser (`browser.show`)
+      --read <DIR>        Read files in this folder. Repeat for several
+      --write <DIR>       Read and write files in this folder. Repeat for several
+      --secret <NAME>     Let the broker use this secret from `habitat secret` in the agent's requests to the secret's domains. Repeat for several
+      --mcp <NAME>        Let it use the tools of this MCP server from `habitat mcp`. The server runs on this machine, as you. Repeat for several
+      --spawn             Let it spawn child agents (`habitat spawn`), each with part of its budget and no more permissions than it holds
+      --max-children <N>  With --spawn: how many children it may spawn in all (default 10)
+      --max-depth <N>     With --spawn: how many levels below it (default 2: its children may spawn their own, and those may not)
 ```
 
 ### `habitat revoke`
@@ -315,6 +353,7 @@ Options:
       --write <DIR>    A folder given with --write
       --secret <NAME>  A secret given with --secret
       --mcp <NAME>     An MCP server given with --mcp
+      --spawn          The permission to spawn agents
 ```
 
 ### `habitat secret set`
