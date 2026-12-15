@@ -911,6 +911,10 @@ fn execute(command: Command, root: &std::path::Path) -> Result<ExitCode, Box<dyn
                     if let Some(tools) = &def.tools {
                         println!("Tools:    {} + finish", tools.join(", "));
                     }
+                    if let Some(checks) = &def.verify {
+                        let list: Vec<String> = checks.iter().map(ToString::to_string).collect();
+                        println!("Verify:   {}", list.join("; "));
+                    }
                 }
                 None => println!("Def:      (none)"),
             }
@@ -2329,6 +2333,8 @@ fn run_agent(
         .unwrap_or_else(|| "vm".into());
     let body_fact: String;
     let mut available = Vec::new();
+    // Runs the definition's `run:` checks, in the same body as the agent.
+    let verify_shell: Option<std::rc::Rc<dyn tools::Tool>>;
     // Kept alive for the whole run; a VM is thrown away when it drops.
     let _vm: Option<std::sync::Arc<habitat_bodies::VmBody>>;
     // Secrets granted to the agent, with their values from this machine.
@@ -2499,6 +2505,10 @@ fn run_agent(
             });
         }
         available.extend(tools::builtin_with(&workspace, egress.clone(), None));
+        verify_shell = Some(std::rc::Rc::new(habitat_runtime::host_tools::Shell {
+            body: vm.clone(),
+            access: None,
+        }));
         // Isolated: the shell needs no grant.
         available.push(Box::new(habitat_runtime::host_tools::Shell {
             body: vm,
@@ -2526,6 +2536,11 @@ fn run_agent(
         };
         let body: std::sync::Arc<dyn habitat_bodies::Body + Send + Sync> =
             std::sync::Arc::new(habitat_bodies::HostBody::new(&workspace));
+        // On this computer, `run:` checks need the shell grant, as the shell does.
+        verify_shell = Some(std::rc::Rc::new(habitat_runtime::host_tools::Shell {
+            body: body.clone(),
+            access: Some(access.clone()),
+        }));
         available.extend(tools::builtin_with(
             &workspace,
             egress.clone(),
@@ -2676,6 +2691,16 @@ fn run_agent(
         allowed_tools,
         resume_note: resume_note(&runner.history().records()?, kind == "vm", &today),
         news,
+        verify: definition
+            .verify
+            .clone()
+            .map(|checks| habitat_runtime::verify::Verify {
+                checks,
+                attempts: definition
+                    .verify_attempts
+                    .unwrap_or(habitat_runtime::verify::DEFAULT_ATTEMPTS),
+                shell: verify_shell,
+            }),
         ..defaults
     };
     // Steps replayed from the log are summed up in one line; the full
@@ -2712,6 +2737,10 @@ fn run_agent(
     };
     match result {
         AgentEnd::Finished { summary } => {
+            if let Some(checks) = &definition.verify {
+                let list: Vec<String> = checks.iter().map(ToString::to_string).collect();
+                println!("Checks passed: {}.", list.join("; "));
+            }
             println!(
                 "Goal met. `{name}` is now retired.\n{summary}\nLegacy: {}",
                 root.join(name).join("legacy.md").display()
@@ -2931,7 +2960,11 @@ fn print_event(event: AgentEvent<'_>) {
         } => {
             let value = outcome.value();
             let error = value.get("error").and_then(|e| e.as_str());
-            let detail = if let Some(error) = error {
+            let detail = if let Some(failed) = value.get("failed_checks").and_then(|f| f.as_array())
+            {
+                let list: Vec<&str> = failed.iter().filter_map(|f| f["check"].as_str()).collect();
+                clip(&format!("checks failed: {}", list.join("; ")), 70)
+            } else if let Some(error) = error {
                 clip(error, 70)
             } else if call.name.starts_with("agent.") {
                 agent_detail(value)
@@ -3076,6 +3109,9 @@ fn halt_after(
         RunError::BudgetExhausted { .. } | RunError::OverBudget { .. } => format!(
             "Give it more with `habitat mutate {name} --add-budget USD`, then `habitat wake {name}`."
         ),
+        RunError::NotVerified { .. } => format!(
+            "See what it did with `habitat log {name}` and its workspace; `habitat wake {name}` gives it more tries, or change the checks with `habitat set {name} --from FILE`."
+        ),
         RunError::Mind { .. } if passing => format!(
             "It failed {failures} times in a row; check the provider, then `habitat wake {name}`."
         ),
@@ -3143,6 +3179,9 @@ fn starter_definition(name: &str, mind: Option<&str>, domains: &[String]) -> Str
          {mind}\
          goal: What {name} should achieve\n\
          done_when: How you will check that the goal is met, for example a file it must write\n\
+         # verify:            # Habitat checks these before the run ends; until they pass it keeps working\n\
+         #   - file: report.md\n\
+         #   - run: python3 -m pytest -q\n\
          budget_usd: 1        # it stops when it has spent this much on its mind\n\
          ttl_days: 7          # and retires after this many days\n\
          {domains}\

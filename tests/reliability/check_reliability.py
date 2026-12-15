@@ -8,6 +8,7 @@ agent did and what Habitat reports:
   run, and the agent is blocked until a person gives it more;
 - calls whose provider reports no cost are counted at the default price, not
   at $0;
+- an agent that says it is done without what its checks ask for is not done;
 - a provider that is down is tried again within the run; if it stays down the
   agent waits to try again (not "working" forever), the daemon leaves it until
   its time, and a later run resumes without repeating finished work.
@@ -97,7 +98,7 @@ def main():
                               text=True, encoding="utf-8", timeout=60)
         return proc.returncode, proc.stdout + proc.stderr
 
-    def create(name, budget="0.25"):
+    def create(name, budget="0.25", extra=""):
         calls.clear()
         replies.clear()
         (home / f"{name}.md").write_text(f"""---
@@ -108,7 +109,7 @@ done_when: report.md exists
 mind: openai/fixture
 budget_usd: {budget}
 tools: [file.write, file.read]
----
+{extra}---
 Write report.md in the workspace, then finish.
 """, encoding="utf-8")
         code, out = run("create", "--from", str(home / f"{name}.md"))
@@ -152,7 +153,22 @@ Write report.md in the workspace, then finish.
         check("its calls are counted, not $0",
               "Spent:    $0.0000" not in out and "default price" in out, out)
 
-        # 3. A provider that stays down: retried, then waits; a later run resumes.
+        # 3. Says it is done without the report: not done until the check passes.
+        create("declared", budget="1", extra="verify:\n  - file: report.md\n")
+        replies.extend([finish, write, finish])
+        code, out = run("run", "declared")
+        check("finish without the report is not taken as done",
+              "checks failed: report.md exists" in out and report("declared"), out)
+        check("once the report exists, it finishes", code == 0 and "Goal met" in out, out)
+        create("stubborn", budget="1", extra="verify:\n  - file: report.md\nverify_attempts: 2\n")
+        replies.extend([finish, finish])
+        code, out = run("run", "stubborn")
+        m = manifest("stubborn")
+        check("an agent that keeps saying it is done without the report is blocked",
+              code != 0 and (m.get("halt") or {}).get("kind") == "blocked"
+              and m["state"] != "retired", out)
+
+        # 4. A provider that stays down: retried, then waits; a later run resumes.
         create("outage")
         replies.extend([write, ("503", {}, None), ("503", {}, None), ("503", {}, None)])
         code, out = run("run", "outage")
