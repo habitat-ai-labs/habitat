@@ -98,6 +98,10 @@ Rules:
 - `waiting` (optional), while it sleeps for its children: `children` (names)
   and `any` (wake when the first ends instead of all). `wake_at` is when it
   stops waiting anyway.
+- `halt` (optional), while it is not running after a run that stopped before
+  the goal: `kind` (`retrying`: a runtime runs it again at `retry_at`;
+  `blocked`: it waits for a person), `reason`, and `retry_at` (RFC 3339).
+  `failures` (optional, default 0) counts such runs in a row.
 
 ## 5. Log
 
@@ -126,6 +130,12 @@ Each line has a `kind` field. v0 kinds:
 | `spawned_by` | The agent is created as a child of another | `parent`, `parent_id` |
 | `wait` | The agent sleeps until its children end (all, or `any`), or until a time | `children`, `any`, `until` |
 | `collected` | The agent receives what a child that ended left: the budget it did not spend, and its files under `children/<child>/` | `child`, `returned_usd`, `files` |
+| `limits` | The budget or lifetime changes and the goal stays | `limits` |
+| `halted` | A run stopped before the goal was met | `halt` (`retrying` or `blocked`), `reason`, optional `retry_at` |
+
+In a `model_call` response, `cost_usd` is what the call cost; when the
+provider reported none, it is an estimate at a default price and
+`cost_estimated` is `true`. Either way it counts toward the budget.
 
 A tool that changes its own agent's history (`agent.spawn`, `agent.result`)
 does not write a separate entry: it puts the entries in its `tool_call`

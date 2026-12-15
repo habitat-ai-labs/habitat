@@ -60,14 +60,44 @@ habitat set a --mind openai/our-model
 
 ## Cost and budget
 
-The budget is checked before every model call. Habitat uses the cost the
-provider reports (OpenRouter does); otherwise pass prices per million tokens:
+The budget is checked before every model call, and again after each answer: an
+answer that takes spending past the budget is kept in the history (it was paid
+for), but its actions do not run, and the agent is blocked until you give it
+more (`habitat mutate NAME --add-budget 2`, then `habitat wake NAME`). It then
+runs those actions without asking the model again.
+
+Habitat uses the cost the provider reports (OpenRouter does). For a provider
+that reports none, give its prices per million tokens in the definition, or
+when you run it:
+
+```yaml
+price_in: 0.27
+price_out: 1.10
+```
 
 ```bash
 habitat run a --price-in 0.27 --price-out 1.10
 ```
 
-Ollama costs nothing. `habitat status` shows what was spent.
+Without a price, Habitat does not count those calls as free: it counts them at
+$15 per million input tokens and $75 per million output tokens, so the budget
+holds whatever the model costs, and `habitat status` says how many calls were
+counted that way. Ollama costs nothing; for another free local model set both
+prices to 0.
+
+## When a provider fails
+
+A call that fails for a reason that may pass (the provider is down or busy: a
+timeout, 429 or 5xx) is tried again within the run after 5, 30 and 120 seconds.
+If it still fails, the run stops and the agent waits to try again: `habitat
+status` shows `Halted:` with the reason and when, and the daemon runs it again
+then (after 1 minute, doubling with each failure in a row, at most an hour).
+After 8 failed runs in a row, or a failure that will not pass by itself (a
+rejected key, no credit, an unknown model), the agent is blocked: `habitat
+status` shows `Blocked:` and what to do, and `habitat wake NAME` lets it go on
+once that is fixed. Either way it resumes from its last finished step, so no
+work is done twice. `HABITAT_RETRY_DELAYS=5,30,120` changes the waits within a
+run (empty for none).
 
 ## Reasoning
 

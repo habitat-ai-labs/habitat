@@ -2,9 +2,10 @@
 
 **Agents that outlive their machines.**
 
-Habitat is an open-source runtime that lets any AI agent live in a portable
-history and move between your laptop, your own servers and any cloud, without
-losing its memory, its work or its sessions.
+Habitat is an open-source runtime for AI agents that run for minutes or for
+weeks, on any model. Each agent lives in a portable history, so it survives
+failures, keeps to its budget and moves between your laptop and your own
+servers without losing its memory, its work or its sessions.
 
 > **Status: developer preview.** It installs on Windows, macOS and Linux
 > (x86-64 and ARM64), runs agents in VMs of their own and resumes them after a
@@ -83,7 +84,7 @@ habitat retire hn-digest                   # leaves legacy.md
 - **Neutral.** Any model, any machine. The history is plain files you own.
 - **Isolated by default.** Every agent runs in a VM of its own, with no network card. Its traffic goes through an egress broker that allows only the domains you list and logs every request.
 - **Secrets never reach the agent.** The definition names a secret; the broker fills it into requests to that secret's domains, and the agent never sees the value.
-- **Bounded.** Every agent has a goal, a done condition, a budget and a lifetime.
+- **Bounded.** Every agent has a goal, a done condition, a budget and a lifetime. An answer that takes spending past the budget is kept, but its actions do not run.
 - **Open format.** The history format is a public, versioned spec so others can implement it.
 
 ## Status

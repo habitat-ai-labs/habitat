@@ -158,7 +158,7 @@ Options:
 ### `habitat wake`
 
 ```text
-Wake a sleeping agent now
+Wake a sleeping agent now, or let a blocked one go on
 
 Usage: habitat wake [OPTIONS] <NAME>
 
@@ -171,7 +171,7 @@ Options:
 ### `habitat mutate`
 
 ```text
-Give an agent a new goal. Its history, memory and files stay; a retired agent comes back to work. The change is kept in the log
+Give an agent a new goal. Its history, memory and files stay; a retired agent comes back to work. The change is kept in the log. With only --add-budget or --ttl-days, it keeps its goal and gets more budget or time
 
 Usage: habitat mutate [OPTIONS] <NAME>
 

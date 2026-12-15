@@ -98,12 +98,25 @@ birth or from its last new goal. `habitat status` shows when it ends
 run or daemon check, and its legacy says so. `habitat mutate` gives it a new
 goal and a new lifetime; `--ttl-days` changes its length.
 
-## A new goal
+## A new goal, or more budget
 
 ```bash
 habitat mutate NAME --goal "..." --done "..." --add-budget 2
 habitat mutate NAME --from next.md     # new goal and prompt together
+habitat mutate NAME --add-budget 2     # same goal, more budget
 ```
+
+With only `--add-budget` or `--ttl-days`, the agent keeps its goal and its
+lifetime start; if it was blocked for its budget, `habitat wake NAME` lets it
+go on.
+
+## Halted runs
+
+A run that stops before the goal leaves the reason in the agent's history and
+in `habitat status` and `habitat list`: `retrying` (the model provider failed
+for a reason that may pass; the daemon runs it again at the time shown) or
+`blocked` (it needs you: more budget, a key, a fix; `habitat wake NAME` lets it
+go on). See [When a provider fails](models.md#when-a-provider-fails).
 
 The agent starts a new chapter: its memory, facts and files stay, and its
 next conversation starts from what it left. A retired agent comes back to
