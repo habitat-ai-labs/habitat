@@ -11,6 +11,9 @@
 | `wrong passphrase or key` | Nothing changed on disk; try again with the right one |
 | It is asleep | `habitat wake NAME` |
 | `Blocked:` in `habitat status` | Do what it says (often `habitat mutate NAME --add-budget USD`), then `habitat wake NAME` |
+| `its last run was cut off` | The process or machine stopped mid-run; the daemon runs it again, or `habitat run NAME` now |
+| `made no progress for N minutes` | The daemon stopped a stuck run; see `habitat log NAME` and its `run.log`. It tries again later |
+| `could not notify` | Check `habitat notify` and send a test with `habitat notify --test` |
 | `Halted:` in `habitat status` | The model provider failed; the daemon tries again at the time shown, or `habitat run NAME` now |
 | `past the budget ... its actions were not run` | `habitat mutate NAME --add-budget USD`, then `habitat wake NAME` |
 | `the goal did not pass its checks` | Look at `habitat log NAME` and its workspace; `habitat wake NAME` gives it more tries, or change `verify` with `habitat set NAME --from FILE` |

@@ -208,9 +208,25 @@ Keep agents on schedule: wake sleeping agents when their time comes and run them
 Usage: habitat daemon [OPTIONS]
 
 Options:
-      --once                Check once and exit, for a scheduler such as cron or Task Scheduler
-      --interval <SECONDS>  Seconds between checks [default: 60]
-      --max-parallel <N>    Run at most this many agents at once. Default: as many as fit in half of this machine's memory, each counted at its VM's size
+      --once                     Check once and exit, for a scheduler such as cron or Task Scheduler
+      --interval <SECONDS>       Seconds between checks [default: 60]
+      --max-parallel <N>         Run at most this many agents at once. Default: as many as fit in half of this machine's memory, each counted at its VM's size
+      --stall-minutes <MINUTES>  Stop a run that writes nothing to its history or its output for this many minutes, and try it again later [default: 30]
+```
+
+### `habitat notify`
+
+```text
+Be told when an agent meets its goal, is blocked or stops: a webhook (Slack, Discord, any JSON POST) or a command on this machine. Without options, shows what is set
+
+Usage: habitat notify [OPTIONS]
+
+Options:
+      --webhook <URL>      An address that receives each event as a JSON POST (`text` and `content` hold the message, for Slack and Discord)
+      --command <COMMAND>  A command to run for each event, with the event as JSON on its input and in HABITAT_EVENT, HABITAT_AGENT and HABITAT_TEXT
+      --on <EVENTS>        Which events: finished, blocked, stopped, retrying. Default: finished, blocked and stopped
+      --off                Stop telling anything
+      --test               Send a test event now
 ```
 
 ## Agents that spawn agents

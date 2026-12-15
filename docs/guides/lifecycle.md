@@ -113,10 +113,47 @@ go on.
 ## Halted runs
 
 A run that stops before the goal leaves the reason in the agent's history and
-in `habitat status` and `habitat list`: `retrying` (the model provider failed
-for a reason that may pass; the daemon runs it again at the time shown) or
-`blocked` (it needs you: more budget, a key, a fix; `habitat wake NAME` lets it
-go on). See [When a provider fails](models.md#when-a-provider-fails).
+in `habitat status` and `habitat list`:
+
+- `retrying`: it failed for a reason that may pass, and the daemon runs it
+  again at the time shown (after 1 minute, doubling with each failure in a
+  row, at most an hour). See [When a provider fails](models.md#when-a-provider-fails).
+- `blocked`: it needs you: more budget, a key, its checks, its step limit, or
+  8 failed runs in a row. `habitat status` says what to do; `habitat wake NAME`
+  lets it go on.
+
+Two cases need no one to notice:
+
+- **A run cut off.** If the process or the machine stops in the middle of a
+  run (a crash, a reboot, Ctrl+C), the agent shows `its last run was cut off`
+  and the daemon runs it again at its next check. It resumes from its last
+  recorded step, so nothing is done twice.
+- **A run stuck.** The daemon stops a run that writes nothing to its history or
+  its output for 30 minutes (`habitat daemon --stall-minutes N`), longer than
+  any step may take, and the agent tries again later.
+
+`habitat status` shows `Running` while a run is under way, in any terminal or
+the daemon.
+
+## Being told
+
+Rather than checking `habitat status`, have Habitat tell you when an agent
+meets its goal, is blocked or stops:
+
+```bash
+habitat notify --webhook https://hooks.slack.com/services/...   # Slack, Discord, any JSON POST
+habitat notify --command "notify-send Habitat \"$HABITAT_TEXT\""   # or a command on this machine
+habitat notify --on finished,blocked,stopped,retrying             # which events (default: all but retrying)
+habitat notify --test                                             # send one now
+habitat notify --off
+```
+
+Each event is a JSON object with `event`, `agent`, `text` (the message, also
+in `content` for Discord), `machine` and `at`. A command receives it on its
+input and in `HABITAT_EVENT`, `HABITAT_AGENT` and `HABITAT_TEXT`. The settings
+live in `notify.json` in Habitat's home, on this machine only: they are yours,
+not the agent's, so no definition can send its news elsewhere. A webhook that
+fails is a note in the run's output; the run itself is not affected.
 
 The agent starts a new chapter: its memory, facts and files stay, and its
 next conversation starts from what it left. A retired agent comes back to

@@ -105,6 +105,7 @@ Built:
 - [x] Installers: PowerShell and shell scripts, Homebrew, pip; `habitat setup` installs QEMU and the VM image
 - [x] Move an agent to another machine over SSH in one command
 - [x] MCP servers: local or remote, imported from Claude Code's `.mcp.json`, granted per agent
+- [x] Reliability: checks that must pass before an agent finishes, a strict budget, retries when a provider fails, runs cut off or stuck run again, and notifications (webhook or command) when an agent finishes or needs you
 
 Next:
 
