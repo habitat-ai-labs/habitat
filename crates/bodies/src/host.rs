@@ -214,7 +214,7 @@ impl Body for HostBody {
 
 /// Ends `child` and every program it started, so nothing it launched keeps
 /// running (or keeps its output open) after the command's time is up.
-fn kill_tree(child: &mut std::process::Child) {
+pub fn kill_tree(child: &mut std::process::Child) {
     let pid = child.id();
     #[cfg(windows)]
     {

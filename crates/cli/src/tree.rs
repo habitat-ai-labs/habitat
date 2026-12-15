@@ -499,9 +499,18 @@ pub fn print_tree(root: &Path) -> Result<(), Box<dyn Error>> {
         .iter()
         .filter(|m| m.parent.as_deref().is_none_or(|p| !here(p)))
     {
-        print_branch(&manifests, manifest, "", "");
+        print_branch(root, &manifests, manifest, "", "");
     }
     Ok(())
+}
+
+/// Whether a run of the agent in `dir` holds its run lock now, in any
+/// process. Its halt, if any, is then the mark of a run in progress.
+pub fn running_now(dir: &Path) -> bool {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(dir.join("run.lock"))
+        .is_ok_and(|file| matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock)))
 }
 
 /// A reason cut to fit one line.
@@ -514,7 +523,7 @@ fn short(text: &str) -> String {
     }
 }
 
-fn print_branch(all: &[Manifest], manifest: &Manifest, lead: &str, indent: &str) {
+fn print_branch(root: &Path, all: &[Manifest], manifest: &Manifest, lead: &str, indent: &str) {
     let wake = match (&manifest.waiting, &manifest.wake_at) {
         (Some(w), Some(at)) => format!(
             " waiting for {} child{} until {at}",
@@ -524,7 +533,10 @@ fn print_branch(all: &[Manifest], manifest: &Manifest, lead: &str, indent: &str)
         (None, Some(at)) => format!(" until {at}"),
         _ => String::new(),
     };
+    let running = manifest.state == LifecycleState::Working
+        && History::open(root, &manifest.name).is_ok_and(|h| running_now(h.dir()));
     let wake = match &manifest.halt {
+        _ if running => format!("{wake}, running"),
         Some(halt) if halt.kind == HaltKind::Blocked => {
             format!("{wake}, blocked: {}", short(&halt.reason))
         }
@@ -549,6 +561,7 @@ fn print_branch(all: &[Manifest], manifest: &Manifest, lead: &str, indent: &str)
             ("├─ ", "│  ")
         };
         print_branch(
+            root,
             all,
             child,
             &format!("{indent}{branch}"),

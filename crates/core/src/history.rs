@@ -81,6 +81,11 @@ fn is_zero(n: &u32) -> bool {
     *n == 0
 }
 
+/// The reason a run gives while it runs: if it is still there when nothing
+/// runs the agent, the run was cut off.
+pub const CUT_OFF: &str =
+    "its last run was cut off before it ended (the process or the machine stopped)";
+
 /// Why a run stopped before the goal was met.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Halt {
@@ -358,8 +363,24 @@ impl History {
         write_manifest(&self.dir, &manifest)
     }
 
+    /// Marks a run as started: until it ends and says how, the agent counts
+    /// as cut off ([`CUT_OFF`]), so if the process or the machine dies, the
+    /// daemon runs it again. It counts as one more run in a row that has not
+    /// ended well, until [`History::recovered`].
+    pub fn mark_running(&mut self) -> Result<(), CoreError> {
+        let mut manifest = self.manifest()?;
+        manifest.halt = Some(Halt {
+            kind: HaltKind::Retrying,
+            reason: CUT_OFF.to_owned(),
+            retry_at: Some(now()),
+        });
+        manifest.failures += 1;
+        write_manifest(&self.dir, &manifest)
+    }
+
     /// Records why a run stopped before the goal: the halt shows in its
-    /// manifest until a run starts again, and counts as one more failure.
+    /// manifest until a run starts again. It does not count another failure:
+    /// [`History::mark_running`] did when the run started.
     pub fn halt(
         &mut self,
         kind: HaltKind,
@@ -377,7 +398,7 @@ impl History {
             reason: reason.to_owned(),
             retry_at: retry_at.map(str::to_owned),
         });
-        manifest.failures += 1;
+        manifest.failures = manifest.failures.max(1);
         write_manifest(&self.dir, &manifest)
     }
 
@@ -658,6 +679,11 @@ mod tests {
             "{fresh}"
         );
 
+        // A run that starts counts as cut off until it says how it ended.
+        history.mark_running().unwrap();
+        let m = history.manifest().unwrap();
+        assert_eq!(m.halt.as_ref().unwrap().reason, CUT_OFF);
+        assert_eq!(m.failures, 1);
         history
             .halt(
                 HaltKind::Retrying,
@@ -666,12 +692,13 @@ mod tests {
             )
             .unwrap();
         history.clear_halt().unwrap();
+        history.mark_running().unwrap();
         history
             .halt(HaltKind::Blocked, "out of budget", None)
             .unwrap();
         let m = history.manifest().unwrap();
         assert_eq!(m.halt.as_ref().unwrap().kind, HaltKind::Blocked);
-        assert_eq!(m.failures, 2);
+        assert_eq!(m.failures, 2, "each run counted once");
 
         history.release().unwrap();
         let m = history.manifest().unwrap();

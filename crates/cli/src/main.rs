@@ -8,6 +8,7 @@
 mod agent_tools;
 mod daemon;
 mod demo;
+mod notify;
 mod remote;
 mod setup;
 mod tree;
@@ -469,6 +470,33 @@ enum Command {
         /// half of this machine's memory, each counted at its VM's size.
         #[arg(long, value_name = "N")]
         max_parallel: Option<usize>,
+        /// Stop a run that writes nothing to its history or its output for
+        /// this many minutes, and try it again later.
+        #[arg(long, default_value_t = 30, value_name = "MINUTES")]
+        stall_minutes: u64,
+    },
+    /// Be told when an agent meets its goal, is blocked or stops: a webhook
+    /// (Slack, Discord, any JSON POST) or a command on this machine. Without
+    /// options, shows what is set.
+    Notify {
+        /// An address that receives each event as a JSON POST (`text` and
+        /// `content` hold the message, for Slack and Discord).
+        #[arg(long, value_name = "URL")]
+        webhook: Option<String>,
+        /// A command to run for each event, with the event as JSON on its
+        /// input and in HABITAT_EVENT, HABITAT_AGENT and HABITAT_TEXT.
+        #[arg(long, value_name = "COMMAND")]
+        command: Option<String>,
+        /// Which events: finished, blocked, stopped, retrying. Default:
+        /// finished, blocked and stopped.
+        #[arg(long, value_name = "EVENTS", value_delimiter = ',')]
+        on: Vec<String>,
+        /// Stop telling anything.
+        #[arg(long)]
+        off: bool,
+        /// Send a test event now.
+        #[arg(long)]
+        test: bool,
     },
     /// Show where agents can run on this machine: the host, and which VM
     /// backends are ready or what each one is missing.
@@ -861,7 +889,11 @@ fn execute(command: Command, root: &std::path::Path) -> Result<ExitCode, Box<dyn
                     manifest.wake_at.as_deref().unwrap_or("?")
                 );
             }
-            if let Some(halt) = &manifest.halt {
+            let running =
+                manifest.state == LifecycleState::Working && tree::running_now(history.dir());
+            if running {
+                println!("Running:  now (`habitat log {name}` shows its steps)");
+            } else if let Some(halt) = &manifest.halt {
                 match (halt.kind, &halt.retry_at) {
                     (HaltKind::Retrying, at) => println!(
                         "Halted:   {}; the daemon tries again at {} (failure {} in a row)",
@@ -1072,6 +1104,81 @@ fn execute(command: Command, root: &std::path::Path) -> Result<ExitCode, Box<dyn
             let at = when::format(when::parse(&until, when::now())?);
             history.sleep(&at, reason.as_deref())?;
             println!("`{name}` sleeps until {at}. `habitat run {name}` continues it after that.");
+        }
+        Command::Notify {
+            webhook,
+            command,
+            on,
+            off,
+            test,
+        } => {
+            let mut settings = notify::Notify::load(root)?;
+            if let Some(bad) = on.iter().find(|e| !notify::EVENTS.contains(&e.as_str())) {
+                return Err(format!(
+                    "--on: `{bad}` is not an event; use {}",
+                    notify::EVENTS.join(", ")
+                )
+                .into());
+            }
+            if off {
+                settings = notify::Notify::default();
+                settings.save(root)?;
+                println!("Notifications are off.");
+                return Ok(ExitCode::SUCCESS);
+            }
+            let changed = webhook.is_some() || command.is_some() || !on.is_empty();
+            if let Some(url) = webhook {
+                if !url.starts_with("https://") && !url.starts_with("http://") {
+                    return Err(
+                        "--webhook: expected an address such as https://hooks.slack.com/...".into(),
+                    );
+                }
+                settings.webhook = Some(url);
+            }
+            if let Some(command) = command {
+                settings.command = Some(command);
+            }
+            if !on.is_empty() {
+                settings.events = on;
+            }
+            if changed {
+                settings.save(root)?;
+            }
+            if settings.is_off() {
+                println!(
+                    "Notifications are off. Set one with `habitat notify --webhook URL` or `--command COMMAND`."
+                );
+                return Ok(ExitCode::SUCCESS);
+            }
+            if let Some(url) = &settings.webhook {
+                // The address is as good as a key: show only where it goes.
+                let host = url
+                    .split("://")
+                    .nth(1)
+                    .and_then(|r| r.split('/').next())
+                    .unwrap_or(url);
+                println!("Webhook:  {host}/...");
+            }
+            if let Some(command) = &settings.command {
+                println!("Command:  {command}");
+            }
+            println!("Events:   {}", settings.events().join(", "));
+            println!("Settings: {}", notify::path(root).display());
+            if test {
+                let problems = settings.send(
+                    settings.events()[0].as_str(),
+                    "test",
+                    "Habitat test notification: this is where you will hear about your agents.",
+                );
+                if problems.is_empty() {
+                    println!("Sent a test notification.");
+                } else {
+                    for problem in &problems {
+                        eprintln!("habitat notify: {problem}");
+                    }
+                    return Ok(ExitCode::from(1));
+                }
+            }
         }
         Command::Wake { name } => {
             let mut history = History::open(root, &name)?;
@@ -1454,6 +1561,7 @@ fn execute(command: Command, root: &std::path::Path) -> Result<ExitCode, Box<dyn
             once,
             interval,
             max_parallel,
+            stall_minutes,
         } => {
             let (budget, total) = daemon::default_budget_mib();
             if !once {
@@ -1476,6 +1584,7 @@ fn execute(command: Command, root: &std::path::Path) -> Result<ExitCode, Box<dyn
             }
             let mut supervisor =
                 daemon::Supervisor::new(root, daemon::this_program(), budget, max_parallel);
+            supervisor.set_stall(Duration::from_secs(stall_minutes.max(1) * 60));
             supervisor.serve(Duration::from_secs(interval.max(5)), once);
         }
         Command::Bodies => {
@@ -2713,6 +2822,8 @@ fn run_agent(
         replay.flush(name);
         print_event(event);
     };
+    // Until this run says how it ended, it counts as cut off.
+    History::open(root, name)?.mark_running()?;
     let result = agent::run(
         &mut runner,
         &mind,
@@ -2729,6 +2840,21 @@ fn run_agent(
     );
     drop(runner);
     let result = match result {
+        Ok(AgentEnd::StepLimit { step }) => {
+            let reason = format!("it reached step {step}, its step limit (max_steps)");
+            let help = format!(
+                "Raise `max_steps` in its definition (`habitat set {name} --from FILE`) or run it with a higher --max-steps."
+            );
+            History::open(root, name)?.halt(HaltKind::Blocked, &reason, None)?;
+            println!("`{name}` is blocked: {reason}. {help}");
+            notify::tell(
+                root,
+                "blocked",
+                name,
+                &format!("`{name}` is blocked: {reason}. {help}"),
+            );
+            return Ok(ExitCode::from(3));
+        }
         Ok(end) => {
             History::open(root, name)?.recovered()?;
             end
@@ -2746,6 +2872,12 @@ fn run_agent(
                 root.join(name).join("legacy.md").display()
             );
             stop_tree_below(root, name, "met its goal");
+            notify::tell(
+                root,
+                "finished",
+                name,
+                &format!("`{name}` met its goal: {summary}"),
+            );
             Ok(ExitCode::SUCCESS)
         }
         AgentEnd::Stopped { reason } => {
@@ -2756,18 +2888,19 @@ fn run_agent(
                 path.display()
             );
             stop_tree_below(root, name, "was stopped");
+            notify::tell(
+                root,
+                "stopped",
+                name,
+                &format!("`{name}` stopped: {reason}."),
+            );
             Ok(ExitCode::SUCCESS)
         }
         AgentEnd::Sleeping { until } => {
             println!("`{name}` is asleep until {until}. Run it after that time to continue.");
             Ok(ExitCode::SUCCESS)
         }
-        AgentEnd::StepLimit { step } => {
-            println!(
-                "Stopped at step {step} (--max-steps). Run again with a higher --max-steps to continue."
-            );
-            Ok(ExitCode::from(3))
-        }
+        AgentEnd::StepLimit { .. } => unreachable!("handled above"),
     }
 }
 
@@ -3093,7 +3226,8 @@ fn halt_after(
     err: RunError,
 ) -> Result<ExitCode, Box<dyn Error>> {
     let mut history = History::open(root, name)?;
-    let failures = history.manifest()?.failures + 1;
+    // Counted when the run started.
+    let failures = history.manifest()?.failures.max(1);
     let reason = err.to_string();
     let passing = matches!(&err, RunError::Mind { source, .. } if habitat_minds::transient(source));
     if passing && failures < MAX_RETRIES {
@@ -3102,6 +3236,12 @@ fn halt_after(
         history.halt(HaltKind::Retrying, &reason, Some(&at))?;
         eprintln!(
             "habitat run: {reason}\n`{name}` stopped (failure {failures} in a row). The daemon tries again at {at}; or run it now with `habitat run {name}`."
+        );
+        notify::tell(
+            root,
+            "retrying",
+            name,
+            &format!("`{name}` stopped: {reason}. It tries again at {at}."),
         );
         return Ok(ExitCode::from(1));
     }
@@ -3122,6 +3262,12 @@ fn halt_after(
     };
     history.halt(HaltKind::Blocked, &reason, None)?;
     eprintln!("habitat run: {reason}\n`{name}` is blocked. {help}");
+    notify::tell(
+        root,
+        "blocked",
+        name,
+        &format!("`{name}` is blocked: {reason}. {help}"),
+    );
     Ok(ExitCode::from(1))
 }
 
@@ -3899,6 +4045,14 @@ mod tests {
             },
         };
 
+        // Each run marks itself as started, as `run_agent` does.
+        let start = || {
+            History::open(&root, "flaky")
+                .unwrap()
+                .mark_running()
+                .unwrap()
+        };
+        start();
         assert_eq!(
             halt_after(&root, "flaky", down()).unwrap(),
             ExitCode::from(1)
@@ -3918,6 +4072,7 @@ mod tests {
 
         // After too many in a row, it waits for a person.
         for _ in 1..MAX_RETRIES {
+            start();
             halt_after(&root, "flaky", down()).unwrap();
         }
         assert_eq!(manifest().halt.unwrap().kind, HaltKind::Blocked);
@@ -4001,6 +4156,92 @@ mod tests {
     }
 
     #[test]
+    fn a_run_cut_off_is_run_again_unless_it_is_running_elsewhere() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("agents");
+        for name in ["cut", "busy"] {
+            let mut history = History::create(
+                &root,
+                name,
+                habitat_core::Goal {
+                    objective: "o".into(),
+                    done_when: "d".into(),
+                },
+                habitat_core::Limits {
+                    budget_usd: 1.0,
+                    ttl_days: 30,
+                },
+            )
+            .unwrap();
+            history.set_state(LifecycleState::Working).unwrap();
+            // A run started and never said how it ended.
+            history.mark_running().unwrap();
+        }
+        let busy = History::open(&root, "busy").unwrap();
+        let held = lock_run(&busy).unwrap();
+        assert!(tree::running_now(busy.dir()));
+        let status = execute(
+            Command::Status {
+                name: "busy".into(),
+            },
+            &root,
+        );
+        assert!(status.is_ok());
+
+        let mut supervisor = daemon::Supervisor::new(&root, daemon::this_program(), u64::MAX, None);
+        supervisor.serve(Duration::from_secs(60), true);
+        drop(held);
+        let log = std::fs::read_to_string(home.path().join("daemon.log")).unwrap();
+        assert!(
+            log.contains("`cut` tries again after 1 failed run"),
+            "{log}"
+        );
+        assert!(!log.contains("`busy`"), "{log}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_run_that_makes_no_progress_is_stopped_and_tried_again_later() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("agents");
+        let mut history = History::create(
+            &root,
+            "stuck",
+            habitat_core::Goal {
+                objective: "o".into(),
+                done_when: "d".into(),
+            },
+            habitat_core::Limits {
+                budget_usd: 1.0,
+                ttl_days: 30,
+            },
+        )
+        .unwrap();
+        history.set_state(LifecycleState::Working).unwrap();
+        history.mark_running().unwrap();
+        let hangs: daemon::Launcher = Box::new(|_, _, log| {
+            std::process::Command::new("sleep")
+                .arg("60")
+                .stdout(log)
+                .spawn()
+        });
+        let mut supervisor = daemon::Supervisor::new(&root, hangs, u64::MAX, None);
+        supervisor.set_stall(Duration::from_secs(1));
+        let started = std::time::Instant::now();
+        supervisor.serve(Duration::from_secs(60), true);
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "stopped, not waited for"
+        );
+        let halt = history.manifest().unwrap().halt.unwrap();
+        assert_eq!(halt.kind, HaltKind::Retrying);
+        assert!(halt.reason.contains("no progress"), "{}", halt.reason);
+        assert!(!when::has_passed(halt.retry_at.as_deref().unwrap()));
+        let log = std::fs::read_to_string(home.path().join("daemon.log")).unwrap();
+        assert!(log.contains("made no progress for 1 minute"), "{log}");
+    }
+
+    #[test]
     fn the_daemon_wakes_due_agents_and_ends_lifetimes() {
         let home = tempfile::tempdir().unwrap();
         let root = home.path().join("agents");
@@ -4031,6 +4272,7 @@ mod tests {
                     once: true,
                     interval: 60,
                     max_parallel: None,
+                    stall_minutes: 30,
                 },
                 &root
             )

@@ -12,7 +12,7 @@ use habitat_core::history::{HaltKind, History};
 use habitat_core::{LifecycleState, when};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 /// Memory a VM needs beyond what it is given: QEMU itself.
 const VM_OVERHEAD_MIB: u64 = 64;
@@ -42,7 +42,13 @@ struct Running {
     name: String,
     child: Child,
     reserve_mib: u64,
+    started: SystemTime,
 }
+
+/// A run that writes nothing to its history or its output for this long is
+/// stuck, by default. Longer than anything a step may take: a shell command
+/// (10 minutes) or a model call tried four times (about 23 minutes).
+pub const DEFAULT_STALL: Duration = Duration::from_secs(30 * 60);
 
 /// Runs due agents, several at once.
 pub struct Supervisor {
@@ -57,6 +63,8 @@ pub struct Supervisor {
     queue: Vec<String>,
     /// The agents already told they wait, so it is said once.
     told_to_wait: Vec<String>,
+    /// A run with no progress for this long is stopped and tried again.
+    stall: Duration,
 }
 
 impl Supervisor {
@@ -75,6 +83,59 @@ impl Supervisor {
             running: Vec::new(),
             queue: Vec::new(),
             told_to_wait: Vec::new(),
+            stall: DEFAULT_STALL,
+        }
+    }
+
+    /// How long a run may go without progress before it is stopped.
+    pub fn set_stall(&mut self, stall: Duration) {
+        self.stall = stall;
+    }
+
+    /// Stops the runs that made no progress for too long: nothing new in the
+    /// agent's history or its output. The agent tries again later, like
+    /// after a provider failure; after too many in a row it is blocked.
+    pub fn watch(&mut self) {
+        let stall = self.stall;
+        let root = self.root.clone();
+        let mut stuck = Vec::new();
+        self.running.retain_mut(|run| {
+            let last = last_progress(&root.join(&run.name)).max(run.started);
+            if SystemTime::now().duration_since(last).unwrap_or_default() < stall {
+                return true;
+            }
+            habitat_bodies::kill_tree(&mut run.child);
+            stuck.push(run.name.clone());
+            false
+        });
+        for name in stuck {
+            let minutes = stall.as_secs().div_ceil(60);
+            let reason = format!(
+                "its run made no progress for {minutes} minute{} and was stopped",
+                if minutes == 1 { "" } else { "s" }
+            );
+            let Ok(mut history) = History::open(&root, &name) else {
+                continue;
+            };
+            let failures = history.manifest().map(|m| m.failures).unwrap_or(1).max(1);
+            let (event, text) = if failures < crate::MAX_RETRIES {
+                let at = when::in_seconds(crate::retry_wait(failures));
+                let _ = history.halt(HaltKind::Retrying, &reason, Some(&at));
+                (
+                    "retrying",
+                    format!("`{name}` stopped: {reason}; it tries again at {at}"),
+                )
+            } else {
+                let _ = history.halt(HaltKind::Blocked, &reason, None);
+                (
+                    "blocked",
+                    format!(
+                        "`{name}` is blocked: {reason}, {failures} runs in a row; see `habitat log {name}`, then `habitat wake {name}`"
+                    ),
+                )
+            };
+            daemon_log(&root, &text);
+            crate::notify::tell(&root, event, &name, &text);
         }
     }
 
@@ -101,6 +162,12 @@ impl Supervisor {
             match end_if_expired(&self.root, &name) {
                 Ok(true) => {
                     daemon_log(&self.root, &format!("`{name}` retired: its lifetime ended"));
+                    crate::notify::tell(
+                        &self.root,
+                        "stopped",
+                        &name,
+                        &format!("`{name}` retired: its lifetime ended before its goal was met."),
+                    );
                     continue;
                 }
                 Ok(false) => {}
@@ -123,6 +190,8 @@ impl Supervisor {
                 && let Some(halt) = &m.halt
                 && halt.kind == HaltKind::Retrying
                 && halt.retry_at.as_deref().is_none_or(when::has_passed)
+                // Run elsewhere now (another terminal): its mark is not a halt.
+                && !crate::tree::running_now(&self.root.join(&name))
             {
                 // A run that failed for a reason that may pass: try again.
                 due.push((halt.retry_at.clone().unwrap_or_default(), name));
@@ -231,6 +300,7 @@ impl Supervisor {
                 name: name.to_owned(),
                 child,
                 reserve_mib,
+                started: SystemTime::now(),
             }),
             Err(e) => daemon_log(&self.root, &format!("`{name}` cannot start: {e}")),
         }
@@ -287,6 +357,7 @@ impl Supervisor {
     pub fn serve(&mut self, interval: Duration, once: bool) {
         let mut last_scan: Option<Instant> = None;
         loop {
+            self.watch();
             self.reap();
             if last_scan.is_none_or(|t| !once && t.elapsed() >= interval) {
                 self.scan();
@@ -344,4 +415,20 @@ fn reserve_mib(root: &Path, name: &str) -> u64 {
 pub fn default_budget_mib() -> (u64, Option<u64>) {
     let total = habitat_bodies::total_memory_mib();
     (total.map_or(2048, |t| (t / 2).max(512)), total)
+}
+
+/// The last time anything was written to an agent's history or its output.
+fn last_progress(dir: &Path) -> SystemTime {
+    let mtime = |path: &Path| {
+        std::fs::metadata(path)
+            .and_then(|m| m.modified())
+            .unwrap_or(SystemTime::UNIX_EPOCH)
+    };
+    let mut last = mtime(&dir.join("run.log")).max(mtime(&dir.join("agent.json")));
+    if let Ok(entries) = std::fs::read_dir(dir.join("log")) {
+        for entry in entries.flatten() {
+            last = last.max(mtime(&entry.path()));
+        }
+    }
+    last
 }
