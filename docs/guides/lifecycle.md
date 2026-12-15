@@ -49,46 +49,36 @@ is running it, the second run is refused.
 
 ### Start it with your session
 
-The daemon needs the same environment as `habitat run`: the model's key and
-any secrets' variables. Install Habitat first so it has a fixed path:
+Make the daemon a service of your system: it starts when you log in, runs in
+the background with no window, and starts again if it stops. No administrator
+is needed.
 
 ```bash
-cargo install --path crates/cli     # puts habitat in ~/.cargo/bin
+habitat service install --with-keys   # register it and start it now
+habitat service status                # registered? running? its last lines
+habitat service uninstall             # stop it and remove it
 ```
 
-=== "Windows"
+| System | What `install` does |
+| --- | --- |
+| Linux | A systemd user service, `~/.config/systemd/user/habitat.service`; with lingering, it keeps running after you log out (`sudo loginctl enable-linger $USER` if `install` could not turn it on). Output: `journalctl --user -u habitat` |
+| macOS | A launchd agent, `~/Library/LaunchAgents/ai.habitat.daemon.plist` |
+| Windows | An entry in your Run key: at sign-in it starts the daemon with no window |
 
-    Keys for a scheduled task must be user environment variables. This
-    stores the value in your Windows profile, readable by programs you run:
+A service does not see the variables of the terminal you installed it from,
+so the daemon reads the model keys from `env` in Habitat's home
+(`~/.habitat/env`): `NAME=value` lines, readable only by you.
+`--with-keys` copies the ones set in this terminal (`OPENROUTER_API_KEY`,
+`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENAI_BASE_URL`, `FIREWORKS_API_KEY`,
+`OLLAMA_HOST`); edit the file for others, such as your secrets' variables.
+Variables the daemon already has win over the file.
 
-    ```powershell
-    [Environment]::SetEnvironmentVariable("OPENROUTER_API_KEY", (Get-Secret -Name OpenRouter -AsPlainText), "User")
-    schtasks /Create /TN "Habitat daemon" /SC ONLOGON /TR "$HOME\.cargo\bin\habitat.exe daemon"
-    ```
+The service runs the `habitat` you installed it with, by the path in your
+PATH (so a Homebrew upgrade keeps working). Only one daemon runs per Habitat
+home: a second one, from a terminal or cron, says so and does nothing.
 
-    Remove it with `schtasks /Delete /TN "Habitat daemon"`.
-
-=== "Linux"
-
-    A user service, `~/.config/systemd/user/habitat.service`:
-
-    ```ini
-    [Service]
-    ExecStart=%h/.cargo/bin/habitat daemon
-    EnvironmentFile=%h/.config/habitat/env
-    Restart=on-failure
-
-    [Install]
-    WantedBy=default.target
-    ```
-
-    Put `OPENROUTER_API_KEY=...` in `~/.config/habitat/env` (mode 600), then
-    `systemctl --user enable --now habitat`.
-
-=== "macOS"
-
-    The simplest: `habitat daemon --once` from cron every few minutes, with
-    the keys in the crontab's environment. A launchd agent works too.
+Without systemd for your user (WSL without systemd, a container), run
+`habitat daemon --once` from cron every few minutes instead.
 
 ## Lifetime
 

@@ -106,6 +106,7 @@ Built:
 - [x] Move an agent to another machine over SSH in one command
 - [x] MCP servers: local or remote, imported from Claude Code's `.mcp.json`, granted per agent
 - [x] Reliability: checks that must pass before an agent finishes, a strict budget, retries when a provider fails, runs cut off or stuck run again, and notifications (webhook or command) when an agent finishes or needs you
+- [x] The daemon as a service of your system (`habitat service install`): systemd, launchd or a Windows sign-in entry
 
 Next:
 

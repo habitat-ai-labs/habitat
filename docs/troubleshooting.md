@@ -13,6 +13,9 @@
 | `Blocked:` in `habitat status` | Do what it says (often `habitat mutate NAME --add-budget USD`), then `habitat wake NAME` |
 | `its last run was cut off` | The process or machine stopped mid-run; the daemon runs it again, or `habitat run NAME` now |
 | `made no progress for N minutes` | The daemon stopped a stuck run; see `habitat log NAME` and its `run.log`. It tries again later |
+| `A daemon is already running for ...` | One daemon per Habitat home; `habitat service status` shows whether it is the service |
+| A key is missing in `run.log` of a run the daemon started | Put it in `~/.habitat/env`, or `habitat service install --with-keys` from a terminal that has it |
+| `no systemd for your user` | Run `habitat daemon --once` from cron every few minutes |
 | `could not notify` | Check `habitat notify` and send a test with `habitat notify --test` |
 | `Halted:` in `habitat status` | The model provider failed; the daemon tries again at the time shown, or `habitat run NAME` now |
 | `past the budget ... its actions were not run` | `habitat mutate NAME --add-budget USD`, then `habitat wake NAME` |

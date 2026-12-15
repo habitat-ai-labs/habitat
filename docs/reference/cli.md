@@ -212,6 +212,38 @@ Options:
       --interval <SECONDS>       Seconds between checks [default: 60]
       --max-parallel <N>         Run at most this many agents at once. Default: as many as fit in half of this machine's memory, each counted at its VM's size
       --stall-minutes <MINUTES>  Stop a run that writes nothing to its history or its output for this many minutes, and try it again later [default: 30]
+      --detach                   Start in the background, with no window, and return at once (what the service does on Windows)
+```
+
+### `habitat service install`
+
+```text
+Register the daemon for this Habitat home and start it: a systemd user service on Linux, a launchd agent on macOS, a sign-in entry on Windows. No administrator needed
+
+Usage: habitat service install [OPTIONS]
+
+Options:
+      --with-keys   Copy the model keys set in this terminal (OPENROUTER_API_KEY and the like) to `env` in Habitat's home, readable only by you, where the daemon reads them
+```
+
+### `habitat service uninstall`
+
+```text
+Stop the daemon and remove the registration
+
+Usage: habitat service uninstall [OPTIONS]
+
+Options:
+```
+
+### `habitat service status`
+
+```text
+Whether the daemon is registered and running
+
+Usage: habitat service status [OPTIONS]
+
+Options:
 ```
 
 ### `habitat notify`
