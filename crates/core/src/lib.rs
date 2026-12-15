@@ -153,6 +153,16 @@ pub enum LogEntry {
         returned_usd: f64,
         files: Vec<String>,
     },
+    /// New budget or lifetime, with the same goal.
+    Limits { limits: Limits },
+    /// A run stopped before the goal was met, and why: `retrying` (the
+    /// daemon runs it again at `retry_at`) or `blocked` (it waits for a person).
+    Halted {
+        halt: history::HaltKind,
+        reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retry_at: Option<String>,
+    },
 }
 
 /// Errors from core types.

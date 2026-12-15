@@ -20,7 +20,7 @@ use crate::{
 };
 use habitat_core::definition::{self, AgentDefinition};
 use habitat_core::grants::{Grants, Permission};
-use habitat_core::history::{self, History, Manifest, Waiting};
+use habitat_core::history::{self, HaltKind, History, Manifest, Waiting};
 use habitat_core::{LifecycleState, LogEntry, when};
 use habitat_runtime::lifecycle::{self, Ending};
 use serde::Serialize;
@@ -467,7 +467,7 @@ pub fn holds_move(root: &Path, manifest: &Manifest) -> Result<Option<String>, Bo
         .collect();
     if !working.is_empty() {
         return Ok(Some(format!(
-            "`{}` has children still working here ({}); wait for them or retire them before it moves",
+            "`{}` has children that have not ended here ({}); wait for them to end or retire them before it moves",
             manifest.name,
             working.join(", ")
         )));
@@ -504,6 +504,16 @@ pub fn print_tree(root: &Path) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// A reason cut to fit one line.
+fn short(text: &str) -> String {
+    let line = text.lines().next().unwrap_or_default();
+    if line.chars().count() > 90 {
+        format!("{}...", line.chars().take(87).collect::<String>())
+    } else {
+        line.to_owned()
+    }
+}
+
 fn print_branch(all: &[Manifest], manifest: &Manifest, lead: &str, indent: &str) {
     let wake = match (&manifest.waiting, &manifest.wake_at) {
         (Some(w), Some(at)) => format!(
@@ -513,6 +523,17 @@ fn print_branch(all: &[Manifest], manifest: &Manifest, lead: &str, indent: &str)
         ),
         (None, Some(at)) => format!(" until {at}"),
         _ => String::new(),
+    };
+    let wake = match &manifest.halt {
+        Some(halt) if halt.kind == HaltKind::Blocked => {
+            format!("{wake}, blocked: {}", short(&halt.reason))
+        }
+        Some(halt) => format!(
+            "{wake}, retrying at {}: {}",
+            halt.retry_at.as_deref().unwrap_or("next check"),
+            short(&halt.reason)
+        ),
+        None => wake,
     };
     let label = format!("{lead}{}", manifest.name);
     println!("{label:<32} {:?}{wake}", manifest.state);

@@ -17,13 +17,13 @@ use habitat_minds::{Mind, Minds, Pricing};
 use habitat_runtime::agent::{self, AgentConfig, AgentEnd, AgentEvent, AgentSpec};
 use habitat_runtime::lifecycle::{self, Ending};
 use habitat_runtime::memory::{self, Recall};
-use habitat_runtime::{Outcome, tools};
+use habitat_runtime::{Outcome, RunError, tools};
 
 use clap::{Parser, Subcommand};
 use habitat_core::bundle;
 use habitat_core::definition::{self, AgentDefinition};
 use habitat_core::grants::{Grants, Permission};
-use habitat_core::history::{History, Record};
+use habitat_core::history::{HaltKind, History, Record};
 use habitat_core::keys::{self, Recipient as KeyRecipient};
 use habitat_core::secrets::Secrets;
 use habitat_core::when;
@@ -305,13 +305,14 @@ enum Command {
         #[arg(long)]
         reason: Option<String>,
     },
-    /// Wake a sleeping agent now.
+    /// Wake a sleeping agent now, or let a blocked one go on.
     Wake {
         /// Name of the agent.
         name: String,
     },
     /// Give an agent a new goal. Its history, memory and files stay; a retired agent
-    /// comes back to work. The change is kept in the log.
+    /// comes back to work. The change is kept in the log. With only --add-budget or
+    /// --ttl-days, it keeps its goal and gets more budget or time.
     Mutate {
         /// Name of the agent.
         name: String,
@@ -860,6 +861,20 @@ fn execute(command: Command, root: &std::path::Path) -> Result<ExitCode, Box<dyn
                     manifest.wake_at.as_deref().unwrap_or("?")
                 );
             }
+            if let Some(halt) = &manifest.halt {
+                match (halt.kind, &halt.retry_at) {
+                    (HaltKind::Retrying, at) => println!(
+                        "Halted:   {}; the daemon tries again at {} (failure {} in a row)",
+                        halt.reason,
+                        at.as_deref().unwrap_or("its next check"),
+                        manifest.failures
+                    ),
+                    (HaltKind::Blocked, _) => println!(
+                        "Blocked:  {}; `habitat wake {name}` lets it go on",
+                        halt.reason
+                    ),
+                }
+            }
             let children = History::children(root, &name)?;
             if !children.is_empty() {
                 let list: Vec<String> = children
@@ -916,21 +931,39 @@ fn execute(command: Command, root: &std::path::Path) -> Result<ExitCode, Box<dyn
             println!("Created:  {}", manifest.created_at);
             let plural = if records.len() == 1 { "" } else { "s" };
             println!("Log:      {} record{plural}", records.len());
-            let (calls, spent, unknown) =
+            let (calls, spent, unknown, estimated) =
                 records
                     .iter()
-                    .fold((0, 0.0, 0), |(n, usd, unknown), r| match &r.entry {
-                        LogEntry::ModelCall { response, .. } => match response["cost_usd"].as_f64()
-                        {
-                            Some(cost) => (n + 1, usd + cost, unknown),
-                            None => (n + 1, usd, unknown + 1),
-                        },
-                        _ => (n, usd, unknown),
+                    .fold((0, 0.0, 0, 0), |(n, usd, unknown, estimated), r| {
+                        match &r.entry {
+                            LogEntry::ModelCall { response, .. } => {
+                                let guessed = response["cost_estimated"].as_bool() == Some(true);
+                                match response["cost_usd"].as_f64() {
+                                    Some(cost) => (
+                                        n + 1,
+                                        usd + cost,
+                                        unknown,
+                                        estimated + usize::from(guessed),
+                                    ),
+                                    None => (n + 1, usd, unknown + 1, estimated),
+                                }
+                            }
+                            _ => (n, usd, unknown, estimated),
+                        }
                     });
-            let note = if unknown > 0 {
-                format!(" ({unknown} with unknown cost)")
-            } else {
+            let mut notes = Vec::new();
+            if estimated > 0 {
+                notes.push(format!(
+                    "{estimated} counted at the default price, as the provider gave none"
+                ));
+            }
+            if unknown > 0 {
+                notes.push(format!("{unknown} with unknown cost"));
+            }
+            let note = if notes.is_empty() {
                 String::new()
+            } else {
+                format!(" ({})", notes.join("; "))
             };
             println!(
                 "Spent:    ${spent:.4} of ${:.2} on {calls} model calls{note}",
@@ -1039,6 +1072,13 @@ fn execute(command: Command, root: &std::path::Path) -> Result<ExitCode, Box<dyn
         Command::Wake { name } => {
             let mut history = History::open(root, &name)?;
             let manifest = history.manifest()?;
+            if manifest.halt.is_some() && manifest.state == LifecycleState::Working {
+                history.release()?;
+                println!(
+                    "`{name}` may go on: the daemon runs it at its next check, or `habitat run {name}` now."
+                );
+                return Ok(ExitCode::SUCCESS);
+            }
             if manifest.state != LifecycleState::Sleeping {
                 eprintln!(
                     "habitat wake: `{name}` is not sleeping ({:?}).",
@@ -1072,6 +1112,30 @@ fn execute(command: Command, root: &std::path::Path) -> Result<ExitCode, Box<dyn
                 }
                 None => (None, AgentDefinition::default()),
             };
+            if from.is_none()
+                && goal.is_none()
+                && done.is_none()
+                && (add_budget.is_some() || ttl_days.is_some())
+            {
+                // More budget or time for the same goal.
+                let limits = Limits {
+                    budget_usd: manifest.limits.budget_usd + add_budget.unwrap_or(0.0),
+                    ttl_days: ttl_days.unwrap_or(manifest.limits.ttl_days),
+                };
+                history.set_limits(limits.clone())?;
+                println!(
+                    "`{name}` keeps its goal. Budget ${:.2}, {} days.",
+                    limits.budget_usd, limits.ttl_days
+                );
+                if manifest
+                    .halt
+                    .as_ref()
+                    .is_some_and(|h| h.kind == HaltKind::Blocked)
+                {
+                    println!("It is blocked; `habitat wake {name}` lets it go on.");
+                }
+                return Ok(ExitCode::SUCCESS);
+            }
             let (Some(objective), Some(done_when)) =
                 (goal.or(def.goal.clone()), done.or(def.done_when.clone()))
             else {
@@ -2176,6 +2240,17 @@ fn run_agent(
         }
         _ => {}
     }
+    if let Some(halt) = &manifest.halt {
+        println!(
+            "`{name}` was {}: {}. Trying again now.",
+            match halt.kind {
+                HaltKind::Retrying => "waiting to try again",
+                HaltKind::Blocked => "blocked",
+            },
+            halt.reason
+        );
+    }
+    history.clear_halt()?;
     if let Some(reason) = lifecycle::stop_request(history.dir()) {
         let path = tree::retire(root, &mut history, Ending::Stopped(&reason))?;
         println!(
@@ -2200,7 +2275,11 @@ fn run_agent(
         Some(text) => AgentDefinition::parse(&text)?,
         None => AgentDefinition::default(),
     };
-    let mut mind = build_mind(&spec, price_in, price_out)?;
+    let mut mind = build_mind(
+        &spec,
+        price_in.or(definition.price_in),
+        price_out.or(definition.price_out),
+    )?;
     if let Some(effort) = limits.reasoning.as_ref().or(definition.reasoning.as_ref()) {
         for one in mind.each() {
             if !one.supports_reasoning_effort() {
@@ -2524,6 +2603,22 @@ fn run_agent(
     let project_context = std::fs::read_to_string(workspace.join("AGENTS.md")).ok();
 
     let mut runner = Runner::new(history)?;
+    // Seconds between tries of a model call that failed for a reason that
+    // may pass, as `5,30,120` (the default); empty for none.
+    if let Ok(list) = std::env::var("HABITAT_RETRY_DELAYS") {
+        let delays: Result<Vec<_>, _> = list
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.parse::<u64>().map(std::time::Duration::from_secs))
+            .collect();
+        runner.set_retry_delays(delays.map_err(|_| {
+            format!("HABITAT_RETRY_DELAYS: expected seconds such as 5,30,120, got `{list}`")
+        })?);
+    }
+    runner.on_retry(Box::new(|step, err, wait| {
+        eprintln!("step {step}: {err}; trying again in {}s", wait.as_secs());
+    }));
     if let Some(step) = runner.last_committed_step() {
         println!("Resuming `{name}`: steps 1 to {step} are in the log and will be replayed.");
     } else {
@@ -2607,7 +2702,15 @@ fn run_agent(
         runner.spent_usd(),
         runner.budget_usd()
     );
-    match result? {
+    drop(runner);
+    let result = match result {
+        Ok(end) => {
+            History::open(root, name)?.recovered()?;
+            end
+        }
+        Err(err) => return halt_after(root, name, err),
+    };
+    match result {
         AgentEnd::Finished { summary } => {
             println!(
                 "Goal met. `{name}` is now retired.\n{summary}\nLegacy: {}",
@@ -2617,7 +2720,6 @@ fn run_agent(
             Ok(ExitCode::SUCCESS)
         }
         AgentEnd::Stopped { reason } => {
-            drop(runner);
             let mut history = History::open(root, name)?;
             let path = tree::retire(root, &mut history, Ending::Stopped(&reason))?;
             println!(
@@ -2939,6 +3041,54 @@ fn finish_summary(history: &History) -> Result<Option<String>, CoreError> {
 
 /// The mind, or minds in order of preference (`a, b`), named by `spec`.
 /// `--price-in` and `--price-out` are the first mind's prices.
+/// How many runs in a row may fail for a reason that may pass before the
+/// agent waits for a person.
+const MAX_RETRIES: u32 = 8;
+
+/// The wait before the daemon tries a failed run again: 1 minute, doubling
+/// with each failure in a row, at most an hour.
+fn retry_wait(failures: u32) -> u64 {
+    (60u64 << failures.saturating_sub(1).min(6)).min(3600)
+}
+
+/// Records why a run stopped before its goal, so `status`, `agents` and the
+/// daemon know: `retrying` when the model provider failed for a reason that
+/// may pass, `blocked` when it needs a person.
+fn halt_after(
+    root: &std::path::Path,
+    name: &str,
+    err: RunError,
+) -> Result<ExitCode, Box<dyn Error>> {
+    let mut history = History::open(root, name)?;
+    let failures = history.manifest()?.failures + 1;
+    let reason = err.to_string();
+    let passing = matches!(&err, RunError::Mind { source, .. } if habitat_minds::transient(source));
+    if passing && failures < MAX_RETRIES {
+        let wait = retry_wait(failures);
+        let at = when::in_seconds(wait);
+        history.halt(HaltKind::Retrying, &reason, Some(&at))?;
+        eprintln!(
+            "habitat run: {reason}\n`{name}` stopped (failure {failures} in a row). The daemon tries again at {at}; or run it now with `habitat run {name}`."
+        );
+        return Ok(ExitCode::from(1));
+    }
+    let help = match &err {
+        RunError::BudgetExhausted { .. } | RunError::OverBudget { .. } => format!(
+            "Give it more with `habitat mutate {name} --add-budget USD`, then `habitat wake {name}`."
+        ),
+        RunError::Mind { .. } if passing => format!(
+            "It failed {failures} times in a row; check the provider, then `habitat wake {name}`."
+        ),
+        RunError::Mind { .. } => format!(
+            "Check its mind and key (`habitat set {name} --mind ...`), then `habitat wake {name}`."
+        ),
+        _ => format!("Fix the cause, then `habitat wake {name}` or `habitat run {name}`."),
+    };
+    history.halt(HaltKind::Blocked, &reason, None)?;
+    eprintln!("habitat run: {reason}\n`{name}` is blocked. {help}");
+    Ok(ExitCode::from(1))
+}
+
 fn build_mind(
     spec: &str,
     price_in: Option<f64>,
@@ -2961,8 +3111,10 @@ fn build_mind(
     for mind in minds.each() {
         if mind.pricing().is_none() && !mind.reports_cost() && !mind.spec().starts_with("ollama/") {
             eprintln!(
-                "note: no price for {}; its cost will not count toward the budget. Pass --price-in and --price-out.",
-                mind.spec()
+                "note: no price for {}; Habitat counts its calls at ${}/${} per million tokens (input/output) so the budget holds. Set price_in and price_out in the definition, or pass --price-in and --price-out (0 for a free local model).",
+                mind.spec(),
+                habitat_runtime::UNKNOWN_PRICE.input_per_mtok,
+                habitat_runtime::UNKNOWN_PRICE.output_per_mtok
             );
         }
     }
@@ -3107,6 +3259,19 @@ fn summarize(record: &Record) -> String {
             "collected  `{child}`: ${returned_usd:.2} back, {} file(s)",
             files.len()
         ),
+        LogEntry::Limits { limits } => format!(
+            "limits     budget ${:.2}, {} days",
+            limits.budget_usd, limits.ttl_days
+        ),
+        LogEntry::Halted {
+            halt,
+            reason,
+            retry_at,
+        } => match (halt, retry_at) {
+            (HaltKind::Retrying, Some(at)) => format!("halted     {reason}; tries again at {at}"),
+            (HaltKind::Retrying, None) => format!("halted     {reason}; tries again"),
+            (HaltKind::Blocked, _) => format!("blocked    {reason}"),
+        },
     };
     format!("{:>5}  {}  {detail}", record.seq, record.at)
 }
@@ -3664,6 +3829,136 @@ mod tests {
             fill_secrets("ws://127.0.0.1:9222/", &secrets).unwrap(),
             "ws://127.0.0.1:9222/"
         );
+    }
+
+    #[test]
+    fn a_failed_run_says_whether_it_tries_again_or_waits_for_a_person() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("agents");
+        let mut history = History::create(
+            &root,
+            "flaky",
+            habitat_core::Goal {
+                objective: "o".into(),
+                done_when: "d".into(),
+            },
+            habitat_core::Limits {
+                budget_usd: 1.0,
+                ttl_days: 30,
+            },
+        )
+        .unwrap();
+        history.set_state(LifecycleState::Working).unwrap();
+        drop(history);
+        let manifest = || History::open(&root, "flaky").unwrap().manifest().unwrap();
+        let down = || RunError::Mind {
+            step: 2,
+            source: habitat_minds::MindError::Provider {
+                status: 503,
+                provider: "openai",
+                message: "down".into(),
+            },
+        };
+
+        assert_eq!(
+            halt_after(&root, "flaky", down()).unwrap(),
+            ExitCode::from(1)
+        );
+        let m = manifest();
+        let halt = m.halt.expect("halted");
+        assert_eq!(halt.kind, HaltKind::Retrying);
+        assert!(
+            !when::has_passed(halt.retry_at.as_deref().unwrap()),
+            "later, not now"
+        );
+        assert_eq!(m.failures, 1);
+        assert_eq!(m.state, LifecycleState::Working);
+        assert_eq!(retry_wait(1), 60);
+        assert_eq!(retry_wait(3), 240);
+        assert_eq!(retry_wait(20), 3600);
+
+        // After too many in a row, it waits for a person.
+        for _ in 1..MAX_RETRIES {
+            halt_after(&root, "flaky", down()).unwrap();
+        }
+        assert_eq!(manifest().halt.unwrap().kind, HaltKind::Blocked);
+
+        // A person lets it go: the daemon runs it at its next check.
+        assert_eq!(
+            execute(
+                Command::Wake {
+                    name: "flaky".into()
+                },
+                &root
+            )
+            .unwrap(),
+            ExitCode::SUCCESS
+        );
+        let m = manifest();
+        assert_eq!(m.halt.as_ref().unwrap().kind, HaltKind::Retrying);
+        assert!(when::has_passed(
+            m.halt.unwrap().retry_at.as_deref().unwrap()
+        ));
+        assert_eq!(m.failures, 0);
+
+        // Spending past the budget waits for a person at once.
+        let over = RunError::OverBudget {
+            step: 3,
+            spent: 0.3,
+            budget: 0.25,
+        };
+        halt_after(&root, "flaky", over).unwrap();
+        let halt = manifest().halt.unwrap();
+        assert_eq!(halt.kind, HaltKind::Blocked);
+        assert!(halt.reason.contains("not run"), "{}", halt.reason);
+        let log = History::open(&root, "flaky").unwrap().records().unwrap();
+        assert!(
+            log.iter()
+                .any(|r| matches!(r.entry, LogEntry::Halted { .. }))
+        );
+        assert!(summarize(log.last().unwrap()).contains("blocked"));
+    }
+
+    #[test]
+    fn the_daemon_tries_again_when_the_wait_is_over_and_not_before() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("agents");
+        for (name, at) in [
+            ("due", "2000-01-01T00:00:00Z"),
+            ("later", "2999-01-01T00:00:00Z"),
+        ] {
+            let mut history = History::create(
+                &root,
+                name,
+                habitat_core::Goal {
+                    objective: "o".into(),
+                    done_when: "d".into(),
+                },
+                habitat_core::Limits {
+                    budget_usd: 1.0,
+                    ttl_days: 30,
+                },
+            )
+            .unwrap();
+            history.set_state(LifecycleState::Working).unwrap();
+            history
+                .halt(HaltKind::Retrying, "provider down", Some(at))
+                .unwrap();
+        }
+        let mut blocked = History::open(&root, "later").unwrap();
+        blocked.clear_halt().unwrap();
+        blocked
+            .halt(HaltKind::Blocked, "out of budget", None)
+            .unwrap();
+
+        let mut supervisor = daemon::Supervisor::new(&root, daemon::this_program(), u64::MAX, None);
+        supervisor.serve(Duration::from_secs(60), true);
+        let log = std::fs::read_to_string(home.path().join("daemon.log")).unwrap();
+        assert!(
+            log.contains("`due` tries again after 1 failed run"),
+            "{log}"
+        );
+        assert!(!log.contains("`later` tries again"), "{log}");
     }
 
     #[test]
@@ -4607,7 +4902,10 @@ mod tests {
             no_encrypt: true,
         })
         .unwrap_err();
-        assert!(err.to_string().contains("children still working"), "{err}");
+        assert!(
+            err.to_string().contains("children that have not ended"),
+            "{err}"
+        );
 
         // A running child is asked to stop; the others stop now.
         let running = History::open(&root, "lead-child-2").unwrap();

@@ -1,0 +1,188 @@
+"""End-to-end checks of what Habitat promises when things go wrong.
+
+Runs the `habitat` binary against a local fake model provider (an
+OpenAI-compatible server on 127.0.0.1) and checks, for each case, what the
+agent did and what Habitat reports:
+
+- an answer that takes spending past the budget is kept, its actions are not
+  run, and the agent is blocked until a person gives it more;
+- calls whose provider reports no cost are counted at the default price, not
+  at $0;
+- a provider that is down is tried again within the run; if it stays down the
+  agent waits to try again (not "working" forever), the daemon leaves it until
+  its time, and a later run resumes without repeating finished work.
+
+Usage: python tests/reliability/check_reliability.py [path/to/habitat]
+(default: target/debug/habitat). Exits 1 if any check fails.
+"""
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+CLI = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else ROOT / "target" / "debug" / "habitat"
+if os.name == "nt" and not CLI.suffix:
+    CLI = CLI.with_suffix(".exe")
+
+calls = []
+replies = []
+failed = []
+
+
+class FakeProvider(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def send_json(self, status, obj):
+        body = json.dumps(obj).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        self.send_json(200, {"data": [{"id": "fixture", "context_length": 16000}]})
+
+    def do_POST(self):
+        json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        calls.append(1)
+        if not replies:
+            return self.send_json(400, {"error": {"message": "fixture: no reply left"}})
+        tool, args, cost = replies.pop(0)
+        if tool == "503":
+            return self.send_json(503, {"error": {"message": "fixture: provider down"}})
+        usage = {"prompt_tokens": 120, "completion_tokens": 35}
+        if cost is not None:
+            usage["cost"] = cost
+        call = {"id": f"call_{len(calls)}", "type": "function",
+                "function": {"name": tool, "arguments": json.dumps(args)}}
+        message = {"role": "assistant", "content": None, "tool_calls": [call]}
+        self.send_json(200, {"model": "fixture", "usage": usage, "choices": [
+            {"index": 0, "message": message, "finish_reason": "tool_calls"}]})
+
+
+def check(what, ok, detail=""):
+    print(("ok    " if ok else "FAIL  ") + what)
+    if not ok:
+        failed.append(what)
+        if detail:
+            print("      " + detail.replace("\n", "\n      "))
+
+
+def main():
+    server = HTTPServer(("127.0.0.1", 0), FakeProvider)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    home = Path(tempfile.mkdtemp(prefix="habitat-reliability-"))
+    # Windows needs SYSTEMROOT for sockets; os.environ keys are upper case there.
+    keep = {"PATH", "SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "COMSPEC", "PATHEXT"}
+    env = {k: v for k, v in os.environ.items() if k.upper() in keep}
+    env.update(
+        HOME=str(home), USERPROFILE=str(home), TEMP=str(home), TMP=str(home),
+        HABITAT_HOME=str(home / "lab"),
+        OPENAI_BASE_URL=f"http://127.0.0.1:{server.server_port}/v1",
+        OPENAI_API_KEY="fixture-only", NO_PROXY="*",
+        HABITAT_RETRY_DELAYS="0,0",
+    )
+    agents = home / "lab" / "agents"
+
+    def run(*args):
+        proc = subprocess.run([str(CLI), *args], env=env, cwd=home, capture_output=True,
+                              text=True, encoding="utf-8", timeout=60)
+        return proc.returncode, proc.stdout + proc.stderr
+
+    def create(name, budget="0.25"):
+        calls.clear()
+        replies.clear()
+        (home / f"{name}.md").write_text(f"""---
+name: {name}
+body: host
+goal: Write report.md
+done_when: report.md exists
+mind: openai/fixture
+budget_usd: {budget}
+tools: [file.write, file.read]
+---
+Write report.md in the workspace, then finish.
+""", encoding="utf-8")
+        code, out = run("create", "--from", str(home / f"{name}.md"))
+        assert code == 0, out
+
+    def manifest(name):
+        return json.loads((agents / name / "agent.json").read_text(encoding="utf-8"))
+
+    def report(name):
+        return (agents / name / "workspace" / "report.md").is_file()
+
+    write = ("file__write", {"path": "report.md", "content": "ok"}, 0.01)
+    finish = ("finish", {"summary": "Report ready"}, 0.01)
+
+    try:
+        # 1. An answer past the budget: kept, its actions not run, blocked.
+        create("priced")
+        replies.extend([("file__write", {"path": "report.md", "content": "ok"}, 0.30)])
+        code, out = run("run", "priced")
+        m = manifest("priced")
+        check("an answer past the budget does not run its actions", not report("priced"), out)
+        check("the run fails", code != 0, out)
+        check("the agent is blocked, with the reason",
+              (m.get("halt") or {}).get("kind") == "blocked", json.dumps(m.get("halt")))
+        code, out = run("status", "priced")
+        check("status shows it is blocked", "Blocked:" in out, out)
+        code, out = run("mutate", "priced", "--add-budget", "1")
+        code, out = run("wake", "priced")
+        check("wake lets a blocked agent go on", code == 0, out)
+        replies.extend([finish])
+        code, out = run("run", "priced")
+        check("with more budget it runs the kept answer and finishes",
+              code == 0 and report("priced") and "Goal met" in out, out)
+
+        # 2. No cost reported: counted at the default price, not $0.
+        create("unknown", budget="1")
+        replies.extend([(t, a, None) for (t, a, _) in (write, finish)])
+        code, out = run("run", "unknown")
+        check("a run with no reported cost finishes", code == 0, out)
+        code, out = run("status", "unknown")
+        check("its calls are counted, not $0",
+              "Spent:    $0.0000" not in out and "default price" in out, out)
+
+        # 3. A provider that stays down: retried, then waits; a later run resumes.
+        create("outage")
+        replies.extend([write, ("503", {}, None), ("503", {}, None), ("503", {}, None)])
+        code, out = run("run", "outage")
+        m = manifest("outage")
+        check("a call that fails for a reason that may pass is tried again in the run",
+              len(calls) == 4, f"{len(calls)} requests\n{out}")
+        check("the agent waits to try again, not working forever",
+              (m.get("halt") or {}).get("kind") == "retrying" and m.get("retry_at") is None
+              and m["halt"].get("retry_at"), json.dumps(m.get("halt")))
+        code, out = run("status", "outage")
+        check("status says when it tries again", "Halted:" in out and "tries again" in out, out)
+        before = len(calls)
+        code, out = run("daemon", "--once")
+        check("the daemon leaves it until its time", len(calls) == before, out)
+        replies.extend([finish])
+        code, out = run("run", "outage")
+        log = (agents / "outage" / "log" / "000000.jsonl").read_text(encoding="utf-8")
+        writes = sum(1 for line in log.splitlines() if json.loads(line).get("tool") == "file.write")
+        check("a later run resumes and finishes", code == 0 and report("outage"), out)
+        check("finished work is not done twice", writes == 1, f"{writes} writes")
+        check("the failure count starts again", manifest("outage").get("failures", 0) == 0)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    if failed:
+        print(f"\n{len(failed)} check(s) failed")
+        sys.exit(1)
+    print("\nall checks passed")
+
+
+if __name__ == "__main__":
+    main()

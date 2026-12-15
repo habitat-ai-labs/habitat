@@ -68,6 +68,39 @@ pub struct Manifest {
     /// one of them is enough. `wake_at` is when it stops waiting anyway.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waiting: Option<Waiting>,
+    /// Why its last run stopped before the goal, while it is not running.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub halt: Option<Halt>,
+    /// Runs in a row that stopped with a halt; back to 0 after a run that
+    /// ends well.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub failures: u32,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+/// Why a run stopped before the goal was met.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Halt {
+    pub kind: HaltKind,
+    pub reason: String,
+    /// When the daemon tries again (`retrying` only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_at: Option<String>,
+}
+
+/// What happens after a halt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HaltKind {
+    /// It failed for a reason that may pass (the model provider was down or
+    /// busy); the daemon runs it again at `retry_at`.
+    Retrying,
+    /// It needs a person: more budget, a key, a fix. `habitat run` or
+    /// `habitat wake` lets it go on.
+    Blocked,
 }
 
 /// What a sleeping agent waits for, besides its wake time.
@@ -127,6 +160,8 @@ impl History {
             inputs: BTreeMap::new(),
             parent: None,
             waiting: None,
+            halt: None,
+            failures: 0,
         };
         write_manifest(&dir, &manifest)?;
 
@@ -323,6 +358,63 @@ impl History {
         write_manifest(&self.dir, &manifest)
     }
 
+    /// Records why a run stopped before the goal: the halt shows in its
+    /// manifest until a run starts again, and counts as one more failure.
+    pub fn halt(
+        &mut self,
+        kind: HaltKind,
+        reason: &str,
+        retry_at: Option<&str>,
+    ) -> Result<(), CoreError> {
+        self.append(LogEntry::Halted {
+            halt: kind,
+            reason: reason.to_owned(),
+            retry_at: retry_at.map(str::to_owned),
+        })?;
+        let mut manifest = self.manifest()?;
+        manifest.halt = Some(Halt {
+            kind,
+            reason: reason.to_owned(),
+            retry_at: retry_at.map(str::to_owned),
+        });
+        manifest.failures += 1;
+        write_manifest(&self.dir, &manifest)
+    }
+
+    /// Clears the halt when a run starts; the failure count stays until a
+    /// run ends well ([`History::recovered`]).
+    pub fn clear_halt(&mut self) -> Result<(), CoreError> {
+        let mut manifest = self.manifest()?;
+        if manifest.halt.take().is_some() {
+            write_manifest(&self.dir, &manifest)?;
+        }
+        Ok(())
+    }
+
+    /// A person let a halted agent go on: the daemon runs it at its next
+    /// check, and the count of failed runs starts again from 0.
+    pub fn release(&mut self) -> Result<(), CoreError> {
+        let mut manifest = self.manifest()?;
+        let Some(halt) = manifest.halt.as_mut() else {
+            return Ok(());
+        };
+        halt.kind = HaltKind::Retrying;
+        halt.retry_at = Some(now());
+        manifest.failures = 0;
+        write_manifest(&self.dir, &manifest)
+    }
+
+    /// A run ended well: the count of failed runs goes back to 0.
+    pub fn recovered(&mut self) -> Result<(), CoreError> {
+        let mut manifest = self.manifest()?;
+        if manifest.failures != 0 || manifest.halt.is_some() {
+            manifest.failures = 0;
+            manifest.halt = None;
+            write_manifest(&self.dir, &manifest)?;
+        }
+        Ok(())
+    }
+
     /// Wakes a sleeping agent now.
     pub fn wake(&mut self) -> Result<(), CoreError> {
         self.append(LogEntry::State {
@@ -354,6 +446,16 @@ impl History {
         manifest.limits = limits;
         manifest.state = LifecycleState::Working;
         manifest.wake_at = None;
+        write_manifest(&self.dir, &manifest)
+    }
+
+    /// Changes the budget or lifetime and keeps the goal.
+    pub fn set_limits(&mut self, limits: Limits) -> Result<(), CoreError> {
+        self.append(LogEntry::Limits {
+            limits: limits.clone(),
+        })?;
+        let mut manifest = self.manifest()?;
+        manifest.limits = limits;
         write_manifest(&self.dir, &manifest)
     }
 
@@ -544,6 +646,64 @@ mod tests {
             budget_usd: 30.0,
             ttl_days: 90,
         }
+    }
+
+    #[test]
+    fn a_halt_shows_until_a_run_starts_and_failures_count_until_one_ends_well() {
+        let root = tempfile::tempdir().unwrap();
+        let mut history = History::create(root.path(), "a", goal(), limits()).unwrap();
+        let fresh = std::fs::read_to_string(history.dir().join("agent.json")).unwrap();
+        assert!(
+            !fresh.contains("halt") && !fresh.contains("failures"),
+            "{fresh}"
+        );
+
+        history
+            .halt(
+                HaltKind::Retrying,
+                "provider down",
+                Some("2999-01-01T00:00:00Z"),
+            )
+            .unwrap();
+        history.clear_halt().unwrap();
+        history
+            .halt(HaltKind::Blocked, "out of budget", None)
+            .unwrap();
+        let m = history.manifest().unwrap();
+        assert_eq!(m.halt.as_ref().unwrap().kind, HaltKind::Blocked);
+        assert_eq!(m.failures, 2);
+
+        history.release().unwrap();
+        let m = history.manifest().unwrap();
+        assert_eq!(m.halt.as_ref().unwrap().kind, HaltKind::Retrying);
+        assert_eq!(m.failures, 0);
+
+        history.recovered().unwrap();
+        assert!(history.manifest().unwrap().halt.is_none());
+        let halts = history
+            .records()
+            .unwrap()
+            .iter()
+            .filter(|r| matches!(r.entry, LogEntry::Halted { .. }))
+            .count();
+        assert_eq!(halts, 2, "each halt stays in the log");
+    }
+
+    #[test]
+    fn more_budget_keeps_the_goal_and_the_lifetime() {
+        let root = tempfile::tempdir().unwrap();
+        let mut history = History::create(root.path(), "a", goal(), limits()).unwrap();
+        let start = history.lifetime_start().unwrap();
+        history
+            .set_limits(Limits {
+                budget_usd: 31.0,
+                ttl_days: 90,
+            })
+            .unwrap();
+        let m = history.manifest().unwrap();
+        assert_eq!(m.goal, goal());
+        assert!((m.limits.budget_usd - 31.0).abs() < 1e-9);
+        assert_eq!(history.lifetime_start().unwrap(), start);
     }
 
     #[test]

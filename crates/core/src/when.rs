@@ -42,6 +42,11 @@ pub fn format(at: OffsetDateTime) -> String {
         .unwrap_or_else(|_| String::from("1970-01-01T00:00:00Z"))
 }
 
+/// The time `seconds` from now, formatted.
+pub fn in_seconds(seconds: u64) -> String {
+    format(now() + time::Duration::seconds(i64::try_from(seconds).unwrap_or(i64::MAX / 2)))
+}
+
 /// The current time in UTC.
 pub fn now() -> OffsetDateTime {
     OffsetDateTime::now_utc()

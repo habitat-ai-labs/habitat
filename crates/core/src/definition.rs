@@ -65,6 +65,12 @@ pub struct AgentDefinition {
     pub max_steps: Option<u64>,
     /// The most tokens one answer may have.
     pub max_tokens: Option<u32>,
+    /// The mind's price in US dollars per million input tokens, for models
+    /// whose provider does not report what each call cost (0 for a free,
+    /// local one). Without it, calls are counted at a high default price.
+    pub price_in: Option<f64>,
+    /// The same, per million output tokens.
+    pub price_out: Option<f64>,
     /// Names of the values it needs when created (`--input name=value`),
     /// written `{{name}}` in its goal, done condition or prompt.
     pub inputs: Option<Vec<String>>,
@@ -94,6 +100,8 @@ pub const KEYS: &[&str] = &[
     "context_window",
     "max_steps",
     "max_tokens",
+    "price_in",
+    "price_out",
     "inputs",
     "exports",
 ];
@@ -202,6 +210,18 @@ impl AgentDefinition {
                         )));
                     }
                     def.exports = Some(paths);
+                }
+                "price_in" | "price_out" => {
+                    let price = text()?
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|p| p.is_finite() && *p >= 0.0)
+                        .ok_or_else(|| bad("expected US dollars per million tokens, 0 or more"))?;
+                    if key == "price_in" {
+                        def.price_in = Some(price);
+                    } else {
+                        def.price_out = Some(price);
+                    }
                 }
                 "max_tokens" => {
                     def.max_tokens = Some(
@@ -507,6 +527,14 @@ mod tests {
         let windows = AgentDefinition::parse("\u{feff}---\r\ngoal: g\r\n---\r\nbody\r\n").unwrap();
         assert_eq!(windows.goal.as_deref(), Some("g"));
         assert_eq!(windows.body, "body");
+    }
+
+    #[test]
+    fn a_price_is_per_million_tokens_and_never_negative() {
+        let def = AgentDefinition::parse("---\nprice_in: 0.3\nprice_out: 0\n---\n").unwrap();
+        assert_eq!((def.price_in, def.price_out), (Some(0.3), Some(0.0)));
+        let err = AgentDefinition::parse("---\nprice_in: -1\n---\n").unwrap_err();
+        assert!(err.to_string().contains("per million tokens"), "{err}");
     }
 
     #[test]

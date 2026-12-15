@@ -41,6 +41,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --all-targets
       - run: cargo run -p habitat-ai -- --version
+      - name: Reliability checks against a fake provider
+        shell: bash
+        run: $(command -v python3 || command -v python) tests/reliability/check_reliability.py target/debug/habitat
 
   dco:
     name: DCO sign-off

@@ -8,7 +8,7 @@
 
 use crate::{daemon_log, end_if_expired};
 use habitat_core::definition::AgentDefinition;
-use habitat_core::history::History;
+use habitat_core::history::{HaltKind, History};
 use habitat_core::{LifecycleState, when};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -119,6 +119,13 @@ impl Supervisor {
                 && (children_done || m.wake_at.as_deref().is_none_or(when::has_passed))
             {
                 due.push((m.wake_at.unwrap_or_default(), name));
+            } else if m.state == LifecycleState::Working
+                && let Some(halt) = &m.halt
+                && halt.kind == HaltKind::Retrying
+                && halt.retry_at.as_deref().is_none_or(when::has_passed)
+            {
+                // A run that failed for a reason that may pass: try again.
+                due.push((halt.retry_at.clone().unwrap_or_default(), name));
             } else if m.state == LifecycleState::Born && m.parent.is_some() && m.mind.is_some() {
                 // A spawned child starts as soon as there is room.
                 due.push((m.created_at, name));
@@ -181,6 +188,19 @@ impl Supervisor {
             Ok((LifecycleState::Born, Some(parent))) => history
                 .set_state(LifecycleState::Working)
                 .map(|()| format!("starts, spawned by `{parent}`")),
+            Ok((LifecycleState::Working, _))
+                if manifest.as_ref().is_ok_and(|m| m.halt.is_some()) =>
+            {
+                Ok(
+                    match manifest.as_ref().map(|m| m.failures).unwrap_or_default() {
+                        0 => "tries again".to_owned(),
+                        n => format!(
+                            "tries again after {n} failed run{}",
+                            if n == 1 { "" } else { "s" }
+                        ),
+                    },
+                )
+            }
             _ => Ok("wakes up".to_owned()),
         };
         match started {
@@ -231,8 +251,25 @@ impl Supervisor {
             }
         });
         for (name, ok, code) in ended {
+            let halt = History::open(&self.root, &name)
+                .and_then(|h| h.manifest())
+                .ok()
+                .and_then(|m| m.halt);
             let message = if ok {
                 format!("`{name}` finished its run")
+            } else if let Some(halt) = halt {
+                match (halt.kind, halt.retry_at) {
+                    (HaltKind::Retrying, Some(at)) => {
+                        format!("`{name}` stopped: {}; it tries again at {at}", halt.reason)
+                    }
+                    (HaltKind::Retrying, None) => {
+                        format!("`{name}` stopped: {}; it tries again", halt.reason)
+                    }
+                    (HaltKind::Blocked, _) => format!(
+                        "`{name}` is blocked: {}; it waits for `habitat wake {name}`",
+                        halt.reason
+                    ),
+                }
             } else {
                 let code = code.map(|c| format!(" (exit {c})")).unwrap_or_default();
                 format!(
