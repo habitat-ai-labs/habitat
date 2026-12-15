@@ -52,9 +52,41 @@ Flags given to `create` win over the file.
 | `price_in`, `price_out` | The model's price in US dollars per million input and output tokens, for providers that do not report each call's cost (0 for a free local model). Without them, such calls are counted at $15 and $75 |
 | `inputs` | Names of the values it is created with, written `{{name}}` in its goal, done condition or prompt (see below) |
 | `exports` | For a child agent: files or folders in its workspace that its parent receives when it ends ([agents that spawn agents](orchestration.md)) |
+| `verify` | Checks that must pass before the run ends: `file: PATH`, `run: COMMAND` (see below) |
+| `verify_attempts` | How many times in a row the checks may fail before it is blocked (default 3) |
 
 Unknown keys are an error, so typos do not pass silently. Full format:
 [Agent definition](../architecture/agent-definition.md).
+
+## Verifying the goal
+
+`done_when` tells the model what "done" means; `verify` lets Habitat check it.
+When the agent calls `finish`, Habitat runs the checks; the run ends only if
+they all pass.
+
+```yaml
+verify:
+  - file: report.md            # exists in the workspace and is not empty
+  - run: python3 -m pytest -q  # exits with 0
+verify_attempts: 3
+```
+
+- `file: PATH` is relative to the workspace.
+- `run: COMMAND` runs where the agent runs, from its workspace: in its VM, or
+  on your computer with the `shell` grant (`habitat grant NAME --shell`), up to
+  5 minutes.
+- When a check fails, the agent is told which one and why (for a command, its
+  last lines of output) and keeps working. The agent sees the checks in the
+  `finish` tool, so it knows what will be checked.
+- After `verify_attempts` failed `finish` calls in a row, the run stops and the
+  agent is blocked: `habitat status` says why. Look at its work (`habitat log
+  NAME`, its workspace), then `habitat wake NAME` gives it as many tries again,
+  or change the checks with `habitat set NAME --from FILE`.
+- Each result is recorded in its history like any step, so a resumed run does
+  not check again what was already checked.
+
+Checks run after the model's work, so they are as strong as you write them: a
+test suite says more than a file that exists.
 
 ## AGENTS.md
 

@@ -13,6 +13,7 @@
 | `Blocked:` in `habitat status` | Do what it says (often `habitat mutate NAME --add-budget USD`), then `habitat wake NAME` |
 | `Halted:` in `habitat status` | The model provider failed; the daemon tries again at the time shown, or `habitat run NAME` now |
 | `past the budget ... its actions were not run` | `habitat mutate NAME --add-budget USD`, then `habitat wake NAME` |
+| `the goal did not pass its checks` | Look at `habitat log NAME` and its workspace; `habitat wake NAME` gives it more tries, or change `verify` with `habitat set NAME --from FILE` |
 | `no price for ...` | Set `price_in` and `price_out` in the definition (0 for a free local model) |
 | `not allowed: ... permission` | Grant it with `habitat grant`, or run in a VM |
 

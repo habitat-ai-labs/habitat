@@ -14,13 +14,15 @@ servers without losing its memory, its work or its sessions.
 
 ## The idea
 
-An agent has three parts:
+An agent has five parts:
 
-| Part | What it is | In Habitat |
+| Part | Answers | In Habitat |
 | --- | --- | --- |
-| **Mind** | The model that thinks | Any API (Claude, OpenAI, OpenRouter) or a local model (Ollama, llama.cpp). Swappable per task. |
-| **Body** | Where the agent executes | An isolated VM with a shell and a browser on your computer (or the computer itself, if you allow it). Servers and the cloud are next. Disposable. |
-| **History** | Who the agent is and what it has done | An append-only log, layered memory, identity and secret references. Portable, encrypted when it moves, and the only thing that persists. |
+| **Mind** | Who thinks? | Any API (Claude, OpenAI, OpenRouter) or a local model (Ollama, llama.cpp), several in order of preference. Swappable per task. |
+| **Body** | Where does it run? | An isolated VM with a shell and a browser on your computer (or the computer itself, if you allow it). Servers and the cloud are next. Disposable. |
+| **History** | What has it learned and done? | An append-only log, layered memory, identity and secret references. Portable, encrypted when it moves, and the only thing that persists. |
+| **Policy** | What may it do? | A budget that an answer cannot overrun, a lifetime, the tools, domains and permissions you grant, and what happens when a provider fails. |
+| **Verification** | How do we know it did it right? | Checks you write (a file exists, the tests pass) that must pass before the run ends. The model's word is not enough. |
 
 Because the history lives apart from the body, an agent can:
 

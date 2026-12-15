@@ -1,17 +1,21 @@
 # Concepts
 
-## Mind, body and history
+## Mind, body, history, policy and verification
 
-An agent has three parts, and only one of them lasts:
+An agent has five parts, and only one of them lasts:
 
-| Part | What it is | In Habitat |
+| Part | Answers | In Habitat |
 | --- | --- | --- |
-| **Mind** | The model that thinks | Any provider, swappable at any time |
-| **Body** | Where it acts | Its own VM by default, or your computer |
-| **History** | Who it is: what it did, remembers and produced | A folder on disk; the only part that persists |
+| **Mind** | Who thinks? | Any provider, swappable at any time |
+| **Body** | Where does it run? | Its own VM by default, or your computer |
+| **History** | What has it learned and done? | A folder on disk; the only part that persists |
+| **Policy** | What may it do? | Budget, lifetime, tools, domains, grants, what to do when a provider fails |
+| **Verification** | How do we know it did it right? | Checks in its definition (`verify`) that must pass before the run ends |
 
 Minds and bodies are replaceable. The history is the agent: move the history
 and the agent continues somewhere else, with another model if you like.
+Policy and verification are yours, written in its definition and enforced by
+Habitat, not left to the model.
 
 ## Every step is recorded first
 
@@ -36,7 +40,9 @@ Every agent is created with:
 - a **budget** in dollars for model use, enforced before each call;
 - a **lifetime** in days.
 
-It works until the goal is met, the budget is spent, or you stop it.
+It works until the goal is met, the budget is spent, or you stop it. With
+`verify` in its definition, "the goal is met" is checked by Habitat, not taken
+from the model: see [Verifying the goal](guides/defining-agents.md#verifying-the-goal).
 
 ## Memory
 

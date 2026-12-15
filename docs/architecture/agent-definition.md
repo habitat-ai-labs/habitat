@@ -58,6 +58,9 @@ done condition, from the file or from flags. Flags win over the file.
 | `max_tokens` | The most tokens one answer may have (256 or more) | what the model allows, up to 16384; 8192 when unknown | yes |
 | `inputs` | Names of the values it is created with (`--input name=value`), used as `{{name}}` | none | no: fixed at creation |
 | `exports` | Files or folders in its workspace its parent receives when it ends, under `children/<name>/` ([agents that spawn agents](../guides/orchestration.md)) | none (only its legacy) | yes |
+| `price_in`, `price_out` | Dollars per million input and output tokens, for providers that do not report each call's cost (0 or more) | counted at $15 and $75 | yes |
+| `verify` | Checks run when it calls `finish`: `file: PATH` (in the workspace, not empty) or `run: COMMAND` (exits with 0, in its body) ([verifying the goal](../guides/defining-agents.md#verifying-the-goal)) | none: `finish` ends the run | yes |
+| `verify_attempts` | Failed `finish` calls in a row before it is blocked (1 or more) | 3 | yes |
 
 The parser supports the YAML these files need: `key: value`, quoted strings,
 numbers, `[a, b]` and `- a` lists, `|` and `>` blocks, and `#` comments.
