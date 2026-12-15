@@ -10,6 +10,7 @@ mod daemon;
 mod demo;
 mod notify;
 mod remote;
+mod service;
 mod setup;
 mod tree;
 
@@ -474,6 +475,16 @@ enum Command {
         /// this many minutes, and try it again later.
         #[arg(long, default_value_t = 30, value_name = "MINUTES")]
         stall_minutes: u64,
+        /// Start in the background, with no window, and return at once (what
+        /// the service does on Windows).
+        #[arg(long)]
+        detach: bool,
+    },
+    /// Run the daemon as a service of this system: it starts when you log
+    /// in, runs in the background and starts again if it stops.
+    Service {
+        #[command(subcommand)]
+        action: ServiceAction,
     },
     /// Be told when an agent meets its goal, is blocked or stops: a webhook
     /// (Slack, Discord, any JSON POST) or a command on this machine. Without
@@ -549,6 +560,24 @@ enum McpAction {
         /// Name of the server.
         name: String,
     },
+}
+
+#[derive(Debug, Subcommand)]
+enum ServiceAction {
+    /// Register the daemon for this Habitat home and start it: a systemd
+    /// user service on Linux, a launchd agent on macOS, a sign-in entry on
+    /// Windows. No administrator needed.
+    Install {
+        /// Copy the model keys set in this terminal (OPENROUTER_API_KEY and
+        /// the like) to `env` in Habitat's home, readable only by you, where
+        /// the daemon reads them.
+        #[arg(long)]
+        with_keys: bool,
+    },
+    /// Stop the daemon and remove the registration.
+    Uninstall,
+    /// Whether the daemon is registered and running.
+    Status,
 }
 
 #[derive(Debug, Subcommand)]
@@ -944,7 +973,7 @@ fn execute(command: Command, root: &std::path::Path) -> Result<ExitCode, Box<dyn
                         println!("Tools:    {} + finish", tools.join(", "));
                     }
                     if let Some(checks) = &def.verify {
-                        let list: Vec<String> = checks.iter().map(ToString::to_string).collect();
+                        let list: Vec<String> = checks.iter().map(check_label).collect();
                         println!("Verify:   {}", list.join("; "));
                     }
                 }
@@ -1562,7 +1591,34 @@ fn execute(command: Command, root: &std::path::Path) -> Result<ExitCode, Box<dyn
             interval,
             max_parallel,
             stall_minutes,
+            detach,
         } => {
+            let home = root.parent().unwrap_or(root).to_owned();
+            if detach {
+                service::detach(&home, &service::program()?)?;
+                println!(
+                    "The daemon is running in the background; see {}.",
+                    home.join("daemon.log").display()
+                );
+                return Ok(ExitCode::SUCCESS);
+            }
+            // One daemon per home: two would start the same agents.
+            std::fs::create_dir_all(&home)?;
+            let lock = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(service::daemon_lock_path(&home))?;
+            if let Err(std::fs::TryLockError::WouldBlock) = lock.try_lock() {
+                println!(
+                    "A daemon is already running for {}; nothing to do.",
+                    home.display()
+                );
+                return Ok(ExitCode::SUCCESS);
+            }
+            let _ = std::fs::write(home.join("daemon.pid"), std::process::id().to_string());
+            let env = service::load_env(&home);
+            let keys: Vec<String> = env.iter().map(|(k, _)| k.clone()).collect();
             let (budget, total) = daemon::default_budget_mib();
             if !once {
                 let memory = match total {
@@ -1574,18 +1630,100 @@ fn execute(command: Command, root: &std::path::Path) -> Result<ExitCode, Box<dyn
                 let parallel = max_parallel
                     .map(|n| format!(", at most {n} at once"))
                     .unwrap_or_default();
+                let keys = if keys.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "; read {} from {}",
+                        keys.join(", "),
+                        service::env_path(&home).display()
+                    )
+                };
                 daemon_log(
                     root,
                     &format!(
-                        "daemon started: checking {} every {interval}s; {memory}{parallel}",
+                        "daemon started: checking {} every {interval}s; {memory}{parallel}{keys}",
                         root.display()
                     ),
                 );
             }
             let mut supervisor =
-                daemon::Supervisor::new(root, daemon::this_program(), budget, max_parallel);
+                daemon::Supervisor::new(root, daemon::this_program(env), budget, max_parallel);
             supervisor.set_stall(Duration::from_secs(stall_minutes.max(1) * 60));
             supervisor.serve(Duration::from_secs(interval.max(5)), once);
+        }
+        Command::Service { action } => {
+            let home = root.parent().unwrap_or(root).to_owned();
+            match action {
+                ServiceAction::Install { with_keys } => {
+                    if with_keys {
+                        let copied = service::save_keys(&home)?;
+                        if copied.is_empty() {
+                            println!(
+                                "No model keys are set in this terminal ({}); nothing copied.",
+                                service::KEY_VARS.join(", ")
+                            );
+                        } else {
+                            println!(
+                                "Copied {} to {} (readable only by you).",
+                                copied.join(", "),
+                                service::env_path(&home).display()
+                            );
+                        }
+                    } else if !service::env_path(&home).exists() {
+                        println!(
+                            "note: the service does not see this terminal's variables. Put the model keys in {} \
+                             (`NAME=value` lines), or install again with --with-keys to copy them from here.",
+                            service::env_path(&home).display()
+                        );
+                    }
+                    let running_before = service::daemon_running(&home);
+                    println!("{}", service::install(&home)?);
+                    if running_before {
+                        println!(
+                            "note: a daemon was already running for this home (in a terminal?), so it keeps the work. \
+                             Stop it; the service starts the daemon again at your next login, or now with \
+                             `habitat service install` once more."
+                        );
+                    }
+                    println!("What it does: {}", home.join("daemon.log").display());
+                }
+                ServiceAction::Uninstall => println!("{}", service::uninstall(&home)?),
+                ServiceAction::Status => {
+                    let status = service::status(&home);
+                    println!(
+                        "Service:  {}",
+                        status
+                            .installed
+                            .as_deref()
+                            .unwrap_or("not installed (`habitat service install`)")
+                    );
+                    println!(
+                        "Daemon:   {}",
+                        if service::daemon_running(&home) {
+                            "running"
+                        } else {
+                            "not running"
+                        }
+                    );
+                    let env = service::env_path(&home);
+                    println!(
+                        "Keys:     {}",
+                        if env.exists() {
+                            env.display().to_string()
+                        } else {
+                            "none saved (the daemon sees only its own environment)".to_owned()
+                        }
+                    );
+                    if let Ok(log) = std::fs::read_to_string(home.join("daemon.log")) {
+                        let lines: Vec<&str> = log.lines().collect();
+                        println!("Last:");
+                        for line in &lines[lines.len().saturating_sub(5)..] {
+                            println!("  {line}");
+                        }
+                    }
+                }
+            }
         }
         Command::Bodies => {
             print_bodies(root);
@@ -2864,7 +3002,7 @@ fn run_agent(
     match result {
         AgentEnd::Finished { summary } => {
             if let Some(checks) = &definition.verify {
-                let list: Vec<String> = checks.iter().map(ToString::to_string).collect();
+                let list: Vec<String> = checks.iter().map(check_label).collect();
                 println!("Checks passed: {}.", list.join("; "));
             }
             println!(
@@ -3207,6 +3345,20 @@ fn finish_summary(history: &History) -> Result<Option<String>, CoreError> {
 
 /// The mind, or minds in order of preference (`a, b`), named by `spec`.
 /// `--price-in` and `--price-out` are the first mind's prices.
+/// A check in one short line: a long command is cut (the whole command is
+/// in the agent's definition).
+fn check_label(check: &definition::Check) -> String {
+    match check {
+        definition::Check::Run(command) if command.chars().count() > 50 => {
+            format!(
+                "`{}...` passes",
+                command.chars().take(47).collect::<String>()
+            )
+        }
+        other => other.to_string(),
+    }
+}
+
 /// How many runs in a row may fail for a reason that may pass before the
 /// agent waits for a person.
 const MAX_RETRIES: u32 = 8;
@@ -4145,7 +4297,8 @@ mod tests {
             .halt(HaltKind::Blocked, "out of budget", None)
             .unwrap();
 
-        let mut supervisor = daemon::Supervisor::new(&root, daemon::this_program(), u64::MAX, None);
+        let mut supervisor =
+            daemon::Supervisor::new(&root, daemon::this_program(Vec::new()), u64::MAX, None);
         supervisor.serve(Duration::from_secs(60), true);
         let log = std::fs::read_to_string(home.path().join("daemon.log")).unwrap();
         assert!(
@@ -4188,7 +4341,8 @@ mod tests {
         );
         assert!(status.is_ok());
 
-        let mut supervisor = daemon::Supervisor::new(&root, daemon::this_program(), u64::MAX, None);
+        let mut supervisor =
+            daemon::Supervisor::new(&root, daemon::this_program(Vec::new()), u64::MAX, None);
         supervisor.serve(Duration::from_secs(60), true);
         drop(held);
         let log = std::fs::read_to_string(home.path().join("daemon.log")).unwrap();
@@ -4273,6 +4427,7 @@ mod tests {
                     interval: 60,
                     max_parallel: None,
                     stall_minutes: 30,
+                    detach: false,
                 },
                 &root
             )
@@ -4321,7 +4476,8 @@ mod tests {
         }
         // Room for two VMs of the default size: the third waits for one to end.
         let room = 2 * (u64::from(habitat_bodies::vm::DEFAULT_MEMORY_MIB) + 64);
-        let mut supervisor = daemon::Supervisor::new(&root, daemon::this_program(), room, None);
+        let mut supervisor =
+            daemon::Supervisor::new(&root, daemon::this_program(Vec::new()), room, None);
         supervisor.serve(Duration::from_secs(60), true);
         assert!(supervisor.idle());
         let log = std::fs::read_to_string(home.path().join("daemon.log")).unwrap();
@@ -4356,7 +4512,7 @@ mod tests {
             history.sleep("2000-01-01T00:00:00Z", None).unwrap();
         }
         let mut supervisor =
-            daemon::Supervisor::new(&root, daemon::this_program(), u64::MAX, Some(1));
+            daemon::Supervisor::new(&root, daemon::this_program(Vec::new()), u64::MAX, Some(1));
         supervisor.serve(Duration::from_secs(60), true);
         let log = std::fs::read_to_string(one.path().join("daemon.log")).unwrap();
         assert!(log.contains("`y` waits: 1 running"), "{log}");
@@ -5320,7 +5476,8 @@ mod tests {
             execute(spawn_of("lead", Some("w1"), Some(0.5), false), &root).unwrap(),
             ExitCode::SUCCESS
         );
-        let mut supervisor = daemon::Supervisor::new(&root, daemon::this_program(), u64::MAX, None);
+        let mut supervisor =
+            daemon::Supervisor::new(&root, daemon::this_program(Vec::new()), u64::MAX, None);
         supervisor.serve(Duration::from_secs(60), true);
         let log = std::fs::read_to_string(home.path().join("daemon.log")).unwrap();
         assert!(log.contains("`w1` starts, spawned by `lead`"), "{log}");
@@ -5519,7 +5676,8 @@ mod tests {
         ));
         assert_eq!(run(retire_of("w2")).unwrap(), ExitCode::SUCCESS);
 
-        let mut supervisor = daemon::Supervisor::new(&root, daemon::this_program(), u64::MAX, None);
+        let mut supervisor =
+            daemon::Supervisor::new(&root, daemon::this_program(Vec::new()), u64::MAX, None);
         supervisor.serve(Duration::from_secs(60), true);
         let log = std::fs::read_to_string(home.path().join("daemon.log")).unwrap();
         assert!(

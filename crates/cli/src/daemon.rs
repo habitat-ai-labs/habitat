@@ -23,11 +23,14 @@ const HOST_RESERVE_MIB: u64 = 64;
 pub type Launcher = Box<dyn Fn(&Path, &str, std::fs::File) -> std::io::Result<Child>>;
 
 /// The launcher the daemon uses: this same program, with the same home.
+/// `env` holds what the runs need beyond the daemon's own variables: the
+/// model keys from `env` in Habitat's home.
 #[cfg(not(test))]
-pub fn this_program() -> Launcher {
-    Box::new(|root, name, log| {
+pub fn this_program(env: Vec<(String, String)>) -> Launcher {
+    Box::new(move |root, name, log| {
         let home = root.parent().unwrap_or(root);
         Command::new(std::env::current_exe()?)
+            .envs(env.iter().map(|(k, v)| (k, v)))
             .arg("--home")
             .arg(home)
             .args(["run", name])
@@ -376,7 +379,7 @@ impl Supervisor {
 /// For tests: a quick program in place of `habitat run`, so the test binary
 /// does not run itself. It lists the tests and exits.
 #[cfg(test)]
-pub fn this_program() -> Launcher {
+pub fn this_program(_env: Vec<(String, String)>) -> Launcher {
     Box::new(|_, _, log| {
         Command::new(std::env::current_exe()?)
             .arg("--list")

@@ -372,7 +372,7 @@ impl History {
         manifest.halt = Some(Halt {
             kind: HaltKind::Retrying,
             reason: CUT_OFF.to_owned(),
-            retry_at: Some(now()),
+            retry_at: Some(crate::when::format(crate::when::now())),
         });
         manifest.failures += 1;
         write_manifest(&self.dir, &manifest)
@@ -420,7 +420,7 @@ impl History {
             return Ok(());
         };
         halt.kind = HaltKind::Retrying;
-        halt.retry_at = Some(now());
+        halt.retry_at = Some(crate::when::format(crate::when::now()));
         manifest.failures = 0;
         write_manifest(&self.dir, &manifest)
     }
