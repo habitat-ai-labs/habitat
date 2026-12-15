@@ -29,6 +29,7 @@ pub mod lifecycle;
 pub mod mcp;
 pub mod memory;
 pub mod tools;
+pub mod verify;
 
 /// What kind of action a step performs. It decides how the step is resumed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,6 +116,18 @@ pub enum RunError {
         spent: f64,
         /// The agent's budget.
         budget: f64,
+    },
+    /// The agent said its goal was met, but the checks failed too many times
+    /// in a row. The failed calls are in the log; running again gives it
+    /// more tries.
+    #[error("step {step}: the goal did not pass its checks after {attempts} tries: {failures}")]
+    NotVerified {
+        /// Step of the last `finish`.
+        step: u64,
+        /// Tries in a row.
+        attempts: u32,
+        /// The checks that failed, the last time.
+        failures: String,
     },
     /// A model's answer took spending past the budget. The answer is in the
     /// log (it was paid for), but its actions were not run; with more budget,

@@ -39,6 +39,9 @@ pub struct AgentConfig {
     /// Told to the agent once, before its first new step, whether or not it
     /// ran before: what happened while it waited (its children's results).
     pub news: Option<String>,
+    /// Checks run when the agent calls `finish`: the run ends only if they
+    /// pass (see [`crate::verify`]).
+    pub verify: Option<crate::verify::Verify>,
 }
 
 impl AgentConfig {
@@ -62,6 +65,7 @@ impl Default for AgentConfig {
             allowed_tools: None,
             resume_note: None,
             news: None,
+            verify: None,
         }
     }
 }
@@ -280,7 +284,14 @@ pub fn run(
     if config.allowed(SLEEP) {
         specs.push(tools::sleep_spec());
     }
-    specs.push(tools::finish_spec());
+    let mut finish = tools::finish_spec();
+    if let Some(verify) = &config.verify {
+        finish.description.push_str(&verify.describe());
+    }
+    specs.push(finish);
+    let workspace = runner.history().dir().join("workspace");
+    // `finish` calls in a row whose checks failed.
+    let mut failed_checks = 0u32;
 
     // The current chapter: a mutation starts a fresh conversation that
     // carries what was left from the previous goal and the facts saved.
@@ -421,10 +432,79 @@ pub fn run(
                     .as_str()
                     .unwrap_or("(no summary)")
                     .to_owned();
-                finished = Some(summary.clone());
-                runner.step(step, FINISH, Effect::Read, &description, |_| {
-                    Ok(json!({"finished": true, "summary": summary}))
-                })?
+                let outcome = runner.step(step, FINISH, Effect::Read, &description, |ctx| {
+                    let Some(verify) = &config.verify else {
+                        return Ok(json!({"finished": true, "summary": summary}));
+                    };
+                    let failures = verify.failures(&workspace, ctx);
+                    if failures.is_empty() {
+                        let passed: Vec<String> =
+                            verify.checks.iter().map(ToString::to_string).collect();
+                        return Ok(json!({"finished": true, "summary": summary, "verified": passed}));
+                    }
+                    let list: Vec<String> = failures
+                        .iter()
+                        .map(|f| {
+                            format!(
+                                "{}: {}",
+                                f["check"].as_str().unwrap_or(""),
+                                f["why"].as_str().unwrap_or("")
+                            )
+                        })
+                        .collect();
+                    Ok(json!({
+                        "error": format!(
+                            "not finished: the goal did not pass its checks. {}. Fix this, then call finish again.",
+                            list.join(". ")
+                        ),
+                        "failed_checks": failures,
+                    }))
+                })?;
+                if outcome.value()["finished"].as_bool() == Some(true) {
+                    finished = Some(summary);
+                    failed_checks = 0;
+                } else if outcome.value().get("failed_checks").is_some() {
+                    failed_checks += 1;
+                    let attempts = config
+                        .verify
+                        .as_ref()
+                        .map_or(crate::verify::DEFAULT_ATTEMPTS, |v| v.attempts);
+                    // Only a failure found now stops the run; a replayed one
+                    // was counted already, and a person let it go on.
+                    if !outcome.was_replayed() && failed_checks.is_multiple_of(attempts) {
+                        on_event(AgentEvent::Acted {
+                            step,
+                            call,
+                            outcome: &outcome,
+                        });
+                        let failures = outcome.value()["failed_checks"]
+                            .as_array()
+                            .map(|list| {
+                                list.iter()
+                                    .map(|f| {
+                                        format!(
+                                            "{} ({})",
+                                            f["check"].as_str().unwrap_or(""),
+                                            f["why"]
+                                                .as_str()
+                                                .unwrap_or("")
+                                                .lines()
+                                                .next()
+                                                .unwrap_or("")
+                                        )
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join("; ")
+                            })
+                            .unwrap_or_default();
+                        return Err(RunError::NotVerified {
+                            step,
+                            attempts,
+                            failures,
+                        });
+                    }
+                }
+                outcome
             } else if call.name == SLEEP && config.allowed(SLEEP) {
                 let input = &call.input;
                 let outcome = runner.step(step, SLEEP, Effect::Read, &description, |_| {
@@ -677,6 +757,119 @@ mod tests {
             // Some bulk, like a real tool result, so memory fills up.
             Ok(json!({"count": self.0.get(), "log": "tick ".repeat(60)}))
         }
+    }
+
+    /// A shell for `run:` checks that answers with each exit code in turn.
+    struct Exits(RefCell<Vec<i64>>);
+
+    impl Tool for Exits {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "shell".into(),
+                description: "Runs.".into(),
+                input_schema: json!({"type": "object"}),
+            }
+        }
+        fn effect(&self) -> Effect {
+            Effect::External
+        }
+        fn call(&self, _: &StepContext, _: &Value) -> Result<Value, String> {
+            let code = self.0.borrow_mut().remove(0);
+            Ok(
+                json!({"exit_code": code, "stdout": "", "stderr": "2 tests failed", "timed_out": false}),
+            )
+        }
+    }
+
+    fn checked(
+        checks: Vec<habitat_core::definition::Check>,
+        shell: Option<Rc<dyn Tool>>,
+    ) -> AgentConfig {
+        AgentConfig {
+            verify: Some(crate::verify::Verify {
+                checks,
+                attempts: 2,
+                shell,
+            }),
+            ..AgentConfig::default()
+        }
+    }
+
+    #[test]
+    fn finish_ends_the_run_only_when_the_checks_pass() {
+        use habitat_core::definition::Check;
+        let root = tempfile::tempdir().unwrap();
+        let config = checked(vec![Check::File("report.md".into())], None);
+        let finish = || vec![(FINISH, json!({"summary": "done"}))];
+
+        // The model says it is done twice; there is no report: blocked.
+        let mind = Scripted::new(vec![finish(), finish()]);
+        let mut runner = Runner::new(agent(root.path())).unwrap();
+        let err = run(&mut runner, &mind, &spec(), &[], &config, &mut |_| {}).unwrap_err();
+        assert!(
+            matches!(err, RunError::NotVerified { attempts: 2, .. }),
+            "{err}"
+        );
+        assert!(
+            err.to_string().contains("report.md exists (no such file"),
+            "{err}"
+        );
+        let told = mind.seen.borrow()[1].messages.last().unwrap().clone();
+        assert!(
+            matches!(&told.content[0], Part::ToolResult { is_error: true, content, .. }
+                if content.contains("not finished") && content.contains("report.md exists")),
+            "{told:?}"
+        );
+        assert!(mind.seen.borrow()[0].tools.iter().any(
+            |t| t.name == FINISH && t.description.contains("Habitat checks: report.md exists")
+        ));
+        assert_ne!(
+            runner.history().manifest().unwrap().state,
+            LifecycleState::Retired
+        );
+        drop(runner);
+
+        // A person lets it go on; it writes the report and finishes.
+        let workspace = root.path().join("worker/workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(workspace.join("report.md"), "ok").unwrap();
+        let mind = Scripted::new(vec![finish()]);
+        let mut runner = Runner::new(History::open(root.path(), "worker").unwrap()).unwrap();
+        let end = run(&mut runner, &mind, &spec(), &[], &config, &mut |_| {}).unwrap();
+        assert_eq!(
+            end,
+            AgentEnd::Finished {
+                summary: "done".into()
+            }
+        );
+        assert_eq!(
+            runner.history().manifest().unwrap().state,
+            LifecycleState::Retired
+        );
+    }
+
+    #[test]
+    fn a_command_check_must_exit_with_zero() {
+        use habitat_core::definition::Check;
+        let root = tempfile::tempdir().unwrap();
+        let shell: Rc<dyn Tool> = Rc::new(Exits(RefCell::new(vec![1, 0])));
+        let config = checked(vec![Check::Run("pytest -q".into())], Some(shell));
+        let finish = || vec![(FINISH, json!({"summary": "done"}))];
+        let mind = Scripted::new(vec![finish(), finish()]);
+        let mut runner = Runner::new(agent(root.path())).unwrap();
+        let end = run(&mut runner, &mind, &spec(), &[], &config, &mut |_| {}).unwrap();
+        assert_eq!(
+            end,
+            AgentEnd::Finished {
+                summary: "done".into()
+            }
+        );
+        let told = mind.seen.borrow()[1].messages.last().unwrap().clone();
+        assert!(
+            matches!(&told.content[0], Part::ToolResult { content, .. }
+                if content.contains("exit 1") && content.contains("2 tests failed")),
+            "{told:?}"
+        );
     }
 
     fn agent(root: &Path) -> History {

@@ -77,8 +77,63 @@ pub struct AgentDefinition {
     /// Files or folders in its workspace that its parent receives when it
     /// ends (`habitat result`), relative to the workspace.
     pub exports: Option<Vec<String>>,
+    /// Checks Habitat runs when the agent says its goal is met (`verify`):
+    /// the run ends only if they all pass.
+    pub verify: Option<Vec<Check>>,
+    /// How many times in a row the checks may fail before the agent is
+    /// blocked (`verify_attempts`, default 3).
+    pub verify_attempts: Option<u32>,
     /// The author's prompt: everything after the frontmatter.
     pub body: String,
+}
+
+/// One check of the goal, run by Habitat, not by the model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Check {
+    /// `file: PATH`: a file in the workspace exists and is not empty.
+    File(String),
+    /// `run: COMMAND`: a command, run in the agent's body from its
+    /// workspace, exits with 0.
+    Run(String),
+}
+
+impl Check {
+    /// Reads `file: PATH` or `run: COMMAND`.
+    pub fn parse(item: &str) -> Result<Self, String> {
+        let (kind, arg) = item
+            .split_once(':')
+            .map(|(k, a)| (k.trim(), a.trim()))
+            .ok_or_else(|| format!("`{item}`: expected `file: PATH` or `run: COMMAND`"))?;
+        if arg.is_empty() {
+            return Err(format!("`{item}`: says what to check after `{kind}:`"));
+        }
+        match kind {
+            "file" => {
+                let path = std::path::Path::new(arg);
+                if path.is_absolute()
+                    || path
+                        .components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir))
+                {
+                    return Err(format!(
+                        "`{arg}`: a path inside the workspace, such as report.md"
+                    ));
+                }
+                Ok(Check::File(arg.to_owned()))
+            }
+            "run" => Ok(Check::Run(arg.to_owned())),
+            _ => Err(format!("`{item}`: expected `file: PATH` or `run: COMMAND`")),
+        }
+    }
+}
+
+impl std::fmt::Display for Check {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Check::File(path) => write!(f, "{path} exists"),
+            Check::Run(command) => write!(f, "`{command}` passes"),
+        }
+    }
 }
 
 /// Keys a definition may set.
@@ -104,6 +159,8 @@ pub const KEYS: &[&str] = &[
     "price_out",
     "inputs",
     "exports",
+    "verify",
+    "verify_attempts",
 ];
 
 #[derive(Debug, Clone, PartialEq)]
@@ -161,6 +218,28 @@ impl AgentDefinition {
                     def.ttl_days = Some(text()?.parse().map_err(|_| bad("expected days"))?)
                 }
                 "tools" => def.tools = Some(list()?),
+                "verify" => {
+                    let checks = list()?
+                        .iter()
+                        .map(|item| Check::parse(item))
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(|e| bad(&e))?;
+                    if checks.is_empty() {
+                        return Err(bad(
+                            "list at least one check: `- file: PATH` or `- run: COMMAND`",
+                        ));
+                    }
+                    def.verify = Some(checks);
+                }
+                "verify_attempts" => {
+                    def.verify_attempts = Some(
+                        text()?
+                            .parse()
+                            .ok()
+                            .filter(|n| *n >= 1)
+                            .ok_or_else(|| bad("expected a number, 1 or more"))?,
+                    )
+                }
                 "allow_domains" => def.allow_domains = Some(list()?),
                 "reasoning" => def.reasoning = Some(text()?),
                 "browser" => {
@@ -527,6 +606,48 @@ mod tests {
         let windows = AgentDefinition::parse("\u{feff}---\r\ngoal: g\r\n---\r\nbody\r\n").unwrap();
         assert_eq!(windows.goal.as_deref(), Some("g"));
         assert_eq!(windows.body, "body");
+    }
+
+    #[test]
+    fn checks_are_files_in_the_workspace_or_commands() {
+        let def = AgentDefinition::parse(
+            "---\nverify:\n  - file: out/report.md\n  - run: python3 -m pytest -q\nverify_attempts: 5\n---\n",
+        )
+        .unwrap();
+        assert_eq!(
+            def.verify,
+            Some(vec![
+                Check::File("out/report.md".into()),
+                Check::Run("python3 -m pytest -q".into())
+            ])
+        );
+        assert_eq!(def.verify_attempts, Some(5));
+        assert_eq!(
+            def.verify.unwrap()[1].to_string(),
+            "`python3 -m pytest -q` passes"
+        );
+        for (text, expected) in [
+            (
+                "---\nverify:\n  - file: ../secret\n---\n",
+                "inside the workspace",
+            ),
+            (
+                "---\nverify:\n  - file: /etc/passwd\n---\n",
+                "inside the workspace",
+            ),
+            (
+                "---\nverify:\n  - exists report.md\n---\n",
+                "expected `file: PATH`",
+            ),
+            (
+                "---\nverify:\n  - url: https://x\n---\n",
+                "expected `file: PATH`",
+            ),
+            ("---\nverify_attempts: 0\n---\n", "1 or more"),
+        ] {
+            let err = AgentDefinition::parse(text).unwrap_err().to_string();
+            assert!(err.contains(expected), "{text}: {err}");
+        }
     }
 
     #[test]
