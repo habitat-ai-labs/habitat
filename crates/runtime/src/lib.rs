@@ -16,10 +16,11 @@
 
 use habitat_core::history::{History, Record};
 use habitat_core::{CoreError, LifecycleState, LogEntry};
-use habitat_minds::{Mind, MindError, ModelRequest, ModelResponse};
+use habitat_minds::{Mind, MindError, ModelRequest, ModelResponse, Pricing, Usage};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 
 pub mod agent;
 pub mod browser;
@@ -115,6 +116,20 @@ pub enum RunError {
         /// The agent's budget.
         budget: f64,
     },
+    /// A model's answer took spending past the budget. The answer is in the
+    /// log (it was paid for), but its actions were not run; with more budget,
+    /// running again runs them.
+    #[error(
+        "step {step}: this answer took spending to ${spent:.4}, past the budget of ${budget:.2}; its actions were not run"
+    )]
+    OverBudget {
+        /// Step of the answer.
+        step: u64,
+        /// Dollars spent on models, with that answer.
+        spent: f64,
+        /// The agent's budget, less what it gave its children.
+        budget: f64,
+    },
     /// The agent asked for a different action than the one recorded for this
     /// step. Replaying would give it a result that does not match.
     #[error(
@@ -150,7 +165,38 @@ pub struct Runner {
     budget_usd: f64,
     spent_usd: f64,
     set_aside_usd: f64,
+    retry_delays: Vec<Duration>,
+    on_retry: Option<Notice>,
 }
+
+/// A [`RetryNotice`], shown in debug output by its presence only.
+struct Notice(RetryNotice);
+
+impl std::fmt::Debug for Notice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RetryNotice")
+    }
+}
+
+/// Told before waiting to send a request again: the step, the error and
+/// how long the wait is.
+pub type RetryNotice = Box<dyn FnMut(u64, &MindError, Duration)>;
+
+/// The price Habitat counts a call at when the model's real price is
+/// unknown, in US dollars per million tokens: high, so the budget still
+/// holds. Set the model's price for exact accounting.
+pub const UNKNOWN_PRICE: Pricing = Pricing {
+    input_per_mtok: 15.0,
+    output_per_mtok: 75.0,
+};
+
+/// Waits before sending a request again after an error that may pass: three
+/// tries more, about two and a half minutes in all.
+pub const RETRY_DELAYS: [Duration; 3] = [
+    Duration::from_secs(5),
+    Duration::from_secs(30),
+    Duration::from_secs(120),
+];
 
 impl Runner {
     /// Prepares an agent to run: indexes its log and marks it as working.
@@ -181,7 +227,30 @@ impl Runner {
             budget_usd: manifest.limits.budget_usd,
             spent_usd,
             set_aside_usd,
+            retry_delays: RETRY_DELAYS.to_vec(),
+            on_retry: None,
         })
+    }
+
+    /// How long to wait before each new try when the model fails for a
+    /// reason that may pass (see [`habitat_minds::transient`]); empty for none.
+    pub fn set_retry_delays(&mut self, delays: Vec<Duration>) {
+        self.retry_delays = delays;
+    }
+
+    /// Calls `notice` before each wait to try again.
+    pub fn on_retry(&mut self, notice: RetryNotice) {
+        self.on_retry = Some(Notice(notice));
+    }
+
+    /// Dollars of its budget the agent gave its children.
+    pub fn set_aside_usd(&self) -> f64 {
+        self.set_aside_usd
+    }
+
+    /// True if what was spent is past the budget (by more than a rounding).
+    pub fn over_budget(&self) -> bool {
+        self.budget_left_usd() < -1e-9
     }
 
     /// The highest step with a recorded result, if any.
@@ -243,7 +312,8 @@ impl Runner {
 
     /// Dollars spent on models, from answers whose cost is known.
     pub fn spent_usd(&self) -> f64 {
-        self.spent_usd
+        // An empty sum of f64 is -0.0, shown as "$-0.0000"; adding 0.0 makes it 0.
+        self.spent_usd + 0.0
     }
 
     /// The history this runner writes to.
@@ -297,9 +367,35 @@ impl Runner {
         }
 
         let resumed = self.begin(step, description)?;
-        let response = mind
-            .complete(request)
-            .map_err(|source| RunError::Mind { step, source })?;
+        let mut waits = self.retry_delays.clone().into_iter();
+        let mut response = loop {
+            match mind.complete(request) {
+                Ok(response) => break response,
+                Err(source) if habitat_minds::transient(&source) => match waits.next() {
+                    Some(wait) => {
+                        if let Some(Notice(notice)) = self.on_retry.as_mut() {
+                            notice(step, &source, wait);
+                        }
+                        std::thread::sleep(wait);
+                    }
+                    None => return Err(RunError::Mind { step, source }),
+                },
+                Err(source) => return Err(RunError::Mind { step, source }),
+            }
+        };
+        if response.cost_usd.is_none() {
+            // Unknown price: count it high so the budget still holds.
+            let usage = if response.usage == Usage::default() {
+                Usage {
+                    input_tokens: estimate_input_tokens(request),
+                    output_tokens: u64::from(request.max_tokens),
+                }
+            } else {
+                response.usage
+            };
+            response.cost_usd = Some(UNKNOWN_PRICE.cost(usage));
+            response.cost_estimated = true;
+        }
         let result = serde_json::to_value(&response).expect("a response serializes");
         self.history.append(LogEntry::ModelCall {
             step,
@@ -459,6 +555,13 @@ fn index(records: &[Record]) -> (HashMap<u64, Committed>, HashSet<u64>) {
         }
     }
     (committed, pending)
+}
+
+/// Tokens of a request, roughly (four characters a token), for when the
+/// provider does not count them.
+fn estimate_input_tokens(request: &ModelRequest) -> u64 {
+    let text = serde_json::to_string(request).unwrap_or_default();
+    (text.len() as u64).div_ceil(4)
 }
 
 /// SHA-256 of the request, as `sha256:<hex>`.
@@ -652,6 +755,7 @@ mod tests {
                     output_tokens: 5,
                 },
                 cost_usd: Some(self.cost),
+                cost_estimated: false,
                 tool_calls: Vec::new(),
                 stop_reason: None,
                 reasoning: None,
@@ -659,6 +763,96 @@ mod tests {
                 failed_over: Vec::new(),
             })
         }
+    }
+
+    /// Fails with `status` `failures` times, then answers like a [`FakeMind`]
+    /// with no price.
+    struct Flaky {
+        status: u16,
+        failures: Cell<u32>,
+    }
+
+    impl Mind for Flaky {
+        fn spec(&self) -> &str {
+            "openai/flaky"
+        }
+        fn complete(&self, request: &ModelRequest) -> Result<ModelResponse, MindError> {
+            if self.failures.get() > 0 {
+                self.failures.set(self.failures.get() - 1);
+                return Err(MindError::Provider {
+                    provider: "openai",
+                    status: self.status,
+                    message: "try later".into(),
+                });
+            }
+            let mut answer = FakeMind::new("openai/flaky", 0.0).complete(request)?;
+            answer.cost_usd = None;
+            Ok(answer)
+        }
+    }
+
+    #[test]
+    fn nothing_spent_is_zero_not_minus_zero() {
+        let root = tempfile::tempdir().unwrap();
+        let runner = Runner::new(new_agent(root.path())).unwrap();
+        assert_eq!(format!("{:.4}", runner.spent_usd()), "0.0000");
+    }
+
+    #[test]
+    fn a_call_with_no_known_price_is_counted_high_so_the_budget_holds() {
+        let root = tempfile::tempdir().unwrap();
+        let mind = Flaky {
+            status: 503,
+            failures: Cell::new(0),
+        };
+        let mut runner = Runner::new(new_agent(root.path())).unwrap();
+        let (_, answer) = runner.model_step(1, &mind, "one", &ask("one")).unwrap();
+        let expected = UNKNOWN_PRICE.cost(habitat_minds::Usage {
+            input_tokens: 10,
+            output_tokens: 5,
+        });
+        assert_eq!(answer.cost_usd, Some(expected));
+        assert!(answer.cost_estimated);
+        assert!((runner.spent_usd() - expected).abs() < 1e-12);
+        // The estimate is in the log, so a resumed run counts the same.
+        let runner = Runner::new(History::open(root.path(), "tester").unwrap()).unwrap();
+        assert!((runner.spent_usd() - expected).abs() < 1e-12);
+    }
+
+    #[test]
+    fn a_failure_that_may_pass_is_tried_again_and_one_that_lasts_is_not() {
+        let root = tempfile::tempdir().unwrap();
+        let mut runner = Runner::new(new_agent(root.path())).unwrap();
+        runner.set_retry_delays(vec![Duration::ZERO; 3]);
+        let notices = std::rc::Rc::new(Cell::new(0));
+        let seen = notices.clone();
+        runner.on_retry(Box::new(move |_, _, _| seen.set(seen.get() + 1)));
+
+        let busy = Flaky {
+            status: 503,
+            failures: Cell::new(2),
+        };
+        runner.model_step(1, &busy, "one", &ask("one")).unwrap();
+        assert_eq!(notices.get(), 2);
+
+        let down = Flaky {
+            status: 503,
+            failures: Cell::new(9),
+        };
+        let err = runner.model_step(2, &down, "two", &ask("two")).unwrap_err();
+        assert!(err.to_string().contains("503"), "{err}");
+        assert_eq!(notices.get(), 5, "three more tries, then it gives up");
+
+        let unauthorized = Flaky {
+            status: 401,
+            failures: Cell::new(1),
+        };
+        assert!(
+            runner
+                .model_step(3, &unauthorized, "three", &ask("three"))
+                .is_err()
+        );
+        assert_eq!(notices.get(), 5, "a 401 is not tried again");
     }
 
     fn ask(text: &str) -> ModelRequest {

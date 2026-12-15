@@ -179,6 +179,10 @@ pub struct ModelResponse {
     /// Cost in US dollars, when a price is known. `None` means unknown, not free.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_usd: Option<f64>,
+    /// The cost is an estimate at a high default price, because the model's
+    /// real price is unknown: counted so the budget still holds.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cost_estimated: bool,
     /// Tools the model asked for, in order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tool_calls: Vec<ToolCall>,
@@ -263,8 +267,13 @@ pub enum MindError {
         message: String,
     },
     /// Every mind of a [`Minds`] chain failed.
-    #[error("every mind failed: {0}")]
-    AllFailed(String),
+    #[error("every mind failed: {failures}")]
+    AllFailed {
+        /// Each mind and why it failed.
+        failures: String,
+        /// At least one failed for a reason that may pass (see [`transient`]).
+        transient: bool,
+    },
     /// The answer did not have the expected shape.
     #[error("unexpected answer from {provider}: {message}")]
     BadResponse {
@@ -791,6 +800,7 @@ impl Mind for HttpMind {
             cost_usd: parsed
                 .reported_cost
                 .or_else(|| self.pricing.map(|p| p.cost(parsed.usage))),
+            cost_estimated: false,
             tool_calls: parsed.tool_calls,
             stop_reason: parsed.stop_reason,
             reasoning: parsed.reasoning,
@@ -891,6 +901,20 @@ impl Minds {
 /// Whether an error will happen again if the same mind is asked again soon:
 /// a missing or rejected key, no credit, no access, an unknown model.
 /// Outages and rate limits pass.
+/// Whether an error may pass if the same request is sent again later: the
+/// provider could not be reached, timed out, was busy or limited the rate
+/// (408, 409, 425, 429) or failed on its side (5xx).
+pub fn transient(err: &MindError) -> bool {
+    match err {
+        MindError::Unreachable { .. } => true,
+        MindError::Provider { status, .. } => {
+            matches!(status, 408 | 409 | 425 | 429 | 500..=599)
+        }
+        MindError::AllFailed { transient, .. } => *transient,
+        _ => false,
+    }
+}
+
 fn lasting(err: &MindError) -> bool {
     matches!(
         err,
@@ -922,6 +946,7 @@ impl Mind for Minds {
         if let [only] = self.minds.as_slice() {
             return only.complete(request);
         }
+        let mut passing = false;
         let benched = |i: usize| {
             self.benched
                 .lock()
@@ -956,11 +981,17 @@ impl Mind for Minds {
                         *slot = Some(format!("it failed earlier in this run: {err}"));
                     }
                 }
-                Err(err) => failed.push(format!("{}: {err}", mind.spec())),
+                Err(err) => {
+                    passing |= transient(&err);
+                    failed.push(format!("{}: {err}", mind.spec()));
+                }
             }
         }
         failed.extend(skipped);
-        Err(MindError::AllFailed(failed.join("; ")))
+        Err(MindError::AllFailed {
+            failures: failed.join("; "),
+            transient: passing,
+        })
     }
 }
 
@@ -1491,7 +1522,7 @@ mod tests {
         })
         .unwrap();
         let err = none.complete(&request()).unwrap_err();
-        assert!(matches!(err, MindError::AllFailed(_)));
+        assert!(matches!(err, MindError::AllFailed { .. }));
         assert!(err.to_string().contains("ollama/a") && err.to_string().contains("ollama/b"));
         assert!(Minds::from_spec(" , ").is_err());
 

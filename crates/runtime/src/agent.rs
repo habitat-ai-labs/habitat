@@ -392,6 +392,15 @@ pub fn run(
             outcome: &outcome,
             answer: &answer,
         });
+        // An answer that took spending past the budget is paid for and kept,
+        // but nothing it asked for runs until the budget is raised.
+        if runner.over_budget() {
+            return Err(RunError::OverBudget {
+                step,
+                spent: runner.spent_usd(),
+                budget: runner.budget_usd() - runner.set_aside_usd(),
+            });
+        }
         messages.push(assistant_message(&answer));
         step += 1;
 
@@ -608,6 +617,7 @@ mod tests {
                     model: "scripted".into(),
                     usage: Usage::default(),
                     cost_usd: Some(0.001),
+                    cost_estimated: false,
                     tool_calls: Vec::new(),
                     stop_reason: None,
                     reasoning: None,
@@ -638,6 +648,7 @@ mod tests {
                 model: "scripted".into(),
                 usage: Usage::default(),
                 cost_usd: Some(0.01),
+                cost_estimated: false,
                 tool_calls: calls,
                 stop_reason: None,
                 reasoning: None,
@@ -712,6 +723,7 @@ mod tests {
             model: "m".into(),
             usage: Default::default(),
             cost_usd: None,
+            cost_estimated: false,
             tool_calls: Vec::new(),
             stop_reason: Some("length".into()),
             reasoning: None,
@@ -784,6 +796,7 @@ mod tests {
         let mut mind = Scripted::new(script());
         mind.fail_at = Some(1);
         let mut runner = Runner::new(agent(root.path())).unwrap();
+        runner.set_retry_delays(Vec::new());
         let err = run(
             &mut runner,
             &mind,
@@ -849,6 +862,7 @@ mod tests {
         let mut mind = Scripted::new(script());
         mind.fail_at = Some(1);
         let mut runner = Runner::new(agent(root.path())).unwrap();
+        runner.set_retry_delays(Vec::new());
         assert!(run(&mut runner, &mind, &spec(), &tools, &config, &mut |_| {}).is_err());
         let first = &mind.seen.borrow()[0];
         assert!(
@@ -945,6 +959,45 @@ mod tests {
         let mut runner = Runner::new(history).unwrap();
         let end = run(&mut runner, &mind, &spec(), &tools, &config, &mut |_| {}).unwrap();
         assert!(matches!(end, AgentEnd::Finished { .. }));
+    }
+
+    #[test]
+    fn an_answer_past_the_budget_is_kept_but_its_actions_do_not_run() {
+        let root = tempfile::tempdir().unwrap();
+        let history = History::create(
+            root.path(),
+            "worker",
+            Goal {
+                objective: "Count twice".into(),
+                done_when: "Counted twice".into(),
+            },
+            // Room for one answer at $0.01, not two.
+            Limits {
+                budget_usd: 0.015,
+                ttl_days: 1,
+            },
+        )
+        .unwrap();
+        let count = Rc::new(Cell::new(0));
+        let tools: Vec<Box<dyn Tool>> = vec![Box::new(Counter(count.clone()))];
+        let mind = Scripted::new(script());
+        let mut runner = Runner::new(history).unwrap();
+        let err = run(
+            &mut runner,
+            &mind,
+            &spec(),
+            &tools,
+            &AgentConfig::default(),
+            &mut |_| {},
+        )
+        .unwrap_err();
+        assert!(matches!(err, RunError::OverBudget { step: 3, .. }), "{err}");
+        assert!(
+            err.to_string().contains("its actions were not run"),
+            "{err}"
+        );
+        assert_eq!(count.get(), 1, "only the first answer's count ran");
+        assert_eq!(mind.calls.get(), 2, "the second answer was paid for");
     }
 
     #[test]
@@ -1090,6 +1143,7 @@ mod tests {
         let mut first = Scripted::new(memory_script());
         first.fail_at = Some(3);
         let mut runner = Runner::new(agent(root.path())).unwrap();
+        runner.set_retry_delays(Vec::new());
         assert!(
             run(
                 &mut runner,
