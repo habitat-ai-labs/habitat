@@ -8,7 +8,7 @@ Create an agent with a goal, run it, and look at what it did.
 habitat create notes \
   --goal "Write notes.md with today's date and the output of uname -a" \
   --done "notes.md exists" \
-  --mind openrouter/deepseek/deepseek-v4.1-flash-1017
+  --mind openrouter/deepseek/deepseek-v4.1-flash-1214
 habitat run notes
 ```
 
@@ -35,13 +35,28 @@ For an agent you will keep, write its definition in a file and keep it in
 git with your code:
 
 ```bash
-habitat init weather --mind openrouter/deepseek/deepseek-v4.1-flash-1017 --allow-domain api.open-meteo.com
+habitat init weather --mind openrouter/deepseek/deepseek-v4.1-flash-1214 --allow-domain api.open-meteo.com
 # edit weather.md: the goal, how you check it, the prompt
 habitat create --from weather.md
 habitat run weather
 ```
 
 See [Defining agents](../guides/defining-agents.md).
+
+## Check the work, not the claim
+
+Add `verify` to a definition and the agent may finish only when your checks
+pass: a file exists, a command (your tests) succeeds.
+
+```yaml
+verify:
+  - file: report.md
+  - run: python3 -m unittest -q
+```
+
+If the model calls `finish` too early, the run shows `checks failed: ...` and
+the agent keeps working. A complete example, an agent that fixes a bug and is
+done only when the tests pass: [`examples/fix-issue`](https://github.com/habitat-ai-labs/habitat/tree/main/examples/fix-issue).
 
 ## Look at the result
 
@@ -58,8 +73,23 @@ What the agent produced is in its workspace:
 Press Ctrl+C during a run, then run it again. It continues from its last
 step: earlier steps are replayed from the log and not paid for again.
 
+## Keep it running
+
+The daemon wakes sleeping agents, starts the ones that were cut off, and
+stops runs that are stuck. Make it a service of your system, and hear from
+your agents:
+
+```bash
+habitat service install --with-keys     # starts with your session; reads the keys from ~/.habitat/env
+habitat notify --webhook https://hooks.slack.com/services/...   # when an agent finishes or needs you
+```
+
+If an agent stops before its goal, `habitat status` says why (`Halted:` or
+`Blocked:`) and what to do. See [Lifecycle](../guides/lifecycle.md).
+
 ## Next
 
-- Write the agent in a file: [Defining agents](../guides/defining-agents.md).
+- Write the agent in a file, with checks: [Defining agents](../guides/defining-agents.md).
+- Pick models and fallbacks: [Models](../guides/models.md).
 - Give it a new goal, put it to sleep, retire it: [Lifecycle](../guides/lifecycle.md).
 - Take it to another machine: [Moving agents](../guides/moving.md).

@@ -1,15 +1,41 @@
-# Contributing to Habitat AI
+# Contributing to Habitat
 
-Thanks for your interest. Habitat is a developer preview, so the most valuable
-contributions right now are **feedback on the design** and **real use cases**.
+Thanks for your interest. Habitat is free and open source, built in the open
+for everyone who runs AI agents, and it will stay that way. It is young, so
+every kind of help shapes it.
 
 ## Ways to help
 
-- **Tell us how you run agents today.** Open a [use case discussion](https://github.com/habitat-ai-labs/habitat/discussions).
-- **Review the history format.** Comment on [docs/spec/history-v0.md](docs/spec/history-v0.md) through an issue or a pull request.
-- **Request an integration.** Use the "Integration request" issue template.
-- **Report bugs** once there is something to run.
-- **Send code.** Look for issues labeled `good first issue`.
+- **Use it and tell us what breaks.** Run an agent you care about, on the
+  model you use, and [open an issue](https://github.com/habitat-ai-labs/habitat/issues)
+  with the command, its output and `habitat --version`.
+- **Share an agent.** A definition that does something real, with `verify`
+  checks, is the best documentation there is. Add it under `examples/` with a
+  short README, like [`examples/fix-issue`](examples/fix-issue).
+- **Tell us how you run agents today.** Open a [discussion](https://github.com/habitat-ai-labs/habitat/discussions):
+  which models, where, what goes wrong.
+- **Add a provider or a body.** Minds live in `crates/minds`, bodies in
+  `crates/bodies`; open an issue first to agree on the shape.
+- **Improve the docs.** If something was unclear to you, it is unclear to
+  others; fix the page in the same pull request as you learn it.
+- **Review the history format.** Comment on [docs/spec/history-v0.md](docs/spec/history-v0.md).
+- **Send code.** Issues labeled `good first issue` are a good start.
+
+## How Habitat is built
+
+A few rules keep it what it is; pull requests are reviewed against them:
+
+- **Infrastructure, not an agent.** Habitat gives agents five parts (mind,
+  body, history, policy, verification) and enforces rules. It does not add
+  behavior to the agent's prompt or decide how it works.
+- **Any model, any machine.** No account, no service of ours in the middle,
+  no telemetry. Keys stay on the owner's machine.
+- **Nothing twice.** Every step is recorded before and after it happens;
+  replaying a history never calls the model or repeats an action again.
+- **The owner decides.** Permissions only shrink as they are passed on, and
+  an agent's definition cannot widen what its owner granted.
+- **Say what happened.** Every stop has a reason the user can read and an
+  action they can take.
 
 ## Development setup
 
@@ -37,7 +63,14 @@ Before opening a pull request:
 cargo fmt --all
 cargo clippy --all-targets -- -D warnings
 cargo test
+cargo build -p habitat-ai
+python tests/reliability/check_reliability.py   # end to end, against a fake provider
 ```
+
+The reliability checks run Habitat against a local fake model provider and
+check what it promises when things go wrong: the budget, retries, cut-off and
+blocked runs, `verify`, notifications. A change to any of these needs a check
+there.
 
 ## Releases
 

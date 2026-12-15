@@ -19,7 +19,7 @@ disclosure timeline with you.
 
 ## Supported versions
 
-Habitat is a developer preview. Only the latest release receives security fixes.
+Habitat is young and moves fast. Only the latest release receives security fixes.
 
 ## Areas of special interest
 
@@ -27,3 +27,4 @@ Habitat is a developer preview. Only the latest release receives security fixes.
 - Secret values appearing in the history, logs or snapshots.
 - Bypasses of the egress broker's allow-list.
 - Two bodies acting for the same agent at the same time.
+- A `verify` check, a notification setting or a spawned agent reaching beyond the permissions its owner granted.

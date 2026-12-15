@@ -1,35 +1,89 @@
-# Habitat AI
+# Habitat
 
-**Agents that outlive their machines.**
+**Run AI agents on any model, on your own machines, and trust them to finish.**
 
-Habitat is an open-source runtime for AI agents that run for minutes or for
-weeks, on any model. Each agent lives in a portable history, so it survives
-failures, keeps to its budget and moves between your laptop and your own
-servers without losing its memory, its work or its sessions.
+Habitat is a free, open-source runtime for AI agents. You write an agent in
+Markdown and pick any model; Habitat runs it in a VM of its own on your
+laptop or server, keeps it within the budget and permissions you set,
+resumes it after any crash without repeating work, and lets it finish only
+when your checks pass.
 
-> **Status: developer preview.** It installs on Windows, macOS and Linux
-> (x86-64 and ARM64), runs agents in VMs of their own and resumes them after a
-> crash. Commands and formats may still change. Try it, and tell us what
-> breaks: [open an issue](https://github.com/habitat-ai-labs/habitat/issues).
+It is infrastructure, not an agent framework: it does not decide how your
+agent thinks. It gives every agent the same five parts, and keeps the rules.
 
-## The idea
-
-An agent has five parts:
+## Five parts of an agent
 
 | Part | Answers | In Habitat |
 | --- | --- | --- |
-| **Mind** | Who thinks? | Any API (Claude, OpenAI, OpenRouter) or a local model (Ollama, llama.cpp), several in order of preference. Swappable per task. |
-| **Body** | Where does it run? | An isolated VM with a shell and a browser on your computer (or the computer itself, if you allow it). Servers and the cloud are next. Disposable. |
-| **History** | What has it learned and done? | An append-only log, layered memory, identity and secret references. Portable, encrypted when it moves, and the only thing that persists. |
-| **Policy** | What may it do? | A budget that an answer cannot overrun, a lifetime, the tools, domains and permissions you grant, and what happens when a provider fails. |
-| **Verification** | How do we know it did it right? | Checks you write (a file exists, the tests pass) that must pass before the run ends. The model's word is not enough. |
+| **Mind** | Who thinks? | Any model: Anthropic, OpenAI, OpenRouter, Fireworks, Ollama, or any OpenAI-compatible API (vLLM, LM Studio, your company's gateway). Several in order of preference, so one that is down hands over to the next. Change it in the middle of an agent's life. |
+| **Body** | Where does it run? | Its own Linux VM on your computer (Windows, macOS, Linux; x86-64 and ARM), with a shell and a browser and no network unless you allow it. Or your computer itself, with only the permissions you grant. Disposable. |
+| **History** | What has it learned and done? | Every step written down before and after it happens: an agent that is stopped resumes from its last step, without paying for a model answer twice or repeating an action. Memory, files and a legacy when it ends. Moves, encrypted, to another machine. |
+| **Policy** | What may it do? | A budget no answer can overrun, a lifetime, its tools, the domains it may reach, the folders and secrets you grant (it never sees a secret's value), and what happens when a provider fails or a run gets stuck. |
+| **Verification** | How do we know it did it right? | Checks you write, such as "the tests pass" or "report.md exists", run by Habitat when the agent says it is done. Until they pass, it is not done. |
 
-Because the history lives apart from the body, an agent can:
+The history is the agent. Minds and bodies come and go; policy and
+verification are yours, written in the agent's definition and enforced by
+Habitat, not left to the model.
 
-- **Survive** losing its machine and resume from its last step.
-- **Move** to a bigger body with one command and keep working.
-- **Sleep** for days without holding any compute, then wake on a schedule or event.
-- **Retire** when its goal is met, leaving a readable legacy and revoking its secrets.
+## Why
+
+Agents are easy to start and hard to trust. They stop halfway when a machine
+sleeps or a provider returns an error; they spend more than you meant; they
+say "done" when they are not; and they tie you to one vendor. Habitat is for
+people and teams who run agents for minutes or for weeks, on the models they
+choose, on machines they control, and want them to be dependable.
+
+## A first look
+
+An agent that fixes a reported bug, and is done only when the project's tests
+pass ([`examples/fix-issue`](examples/fix-issue)):
+
+```markdown
+---
+name: fix-issue
+goal: Fix the bug described in ISSUE.md, in durations.py
+done_when: The tests pass, the tests are unchanged, and CHANGES.md explains the fix
+mind: openrouter/deepseek/deepseek-v4.1-flash-1214
+budget_usd: 0.5
+tools: [shell, file.read, file.write]
+verify:
+  - file: CHANGES.md
+  - run: python3 -m unittest -q test_durations
+---
+# Role
+You are a careful maintainer of a small Python library. ...
+```
+
+```bash
+habitat create --from fix-issue.md
+habitat run fix-issue
+```
+
+```text
+Starting a VM (whpx, 384 MiB, no network)...
+  step 1   think            executed  I'll start by reading the relevant files. -> file.read ...
+  step 6   shell            executed  exit 0: python3 -m unittest -v test_durations ...
+  step 8   file.write       executed  durations.py
+  ...
+  step 16  finish           executed  Fixed `parse` in durations.py. ...
+
+Spent on models: $0.0013 of $0.50.
+Checks passed: CHANGES.md exists; `python3 -m unittest -q test_durations` passes.
+Goal met. `fix-issue` is now retired.
+```
+
+Press Ctrl+C in the middle and run it again, or let the daemon do it: it
+continues from its last step. Then the rest of its life:
+
+```bash
+habitat status fix-issue                   # state, spend, checks, why it stopped if it did
+habitat log fix-issue                      # every step, in order
+habitat sleep my-agent --until 1d          # or the agent sleeps itself
+habitat mutate my-agent --goal "..." --done "..."   # a new goal; memory stays
+habitat move my-agent --to ssh://my-server # encrypted, over SSH; it resumes there
+habitat service install --with-keys        # the daemon starts with your session
+habitat notify --webhook https://hooks.slack.com/...   # hear when one finishes or needs you
+```
 
 ## Install
 
@@ -43,102 +97,76 @@ curl -fsSL https://habitat-ai-labs.github.io/habitat/install.sh | sh  # macOS, L
 pipx install habitat-ai && habitat setup                              # or with Python
 ```
 
-Then `habitat bodies` shows what your machine can run. Details and building
-from source: [Installation](https://habitat-ai-labs.github.io/habitat/getting-started/installation/).
+`habitat setup` installs what VMs need (QEMU, the hypervisor) and the VM
+image; `habitat bodies` shows what your machine can run. Then follow the
+[Quickstart](https://habitat-ai-labs.github.io/habitat/getting-started/quickstart/).
 
-## What it looks like
+## Documentation
 
-Documentation: **https://habitat-ai-labs.github.io/habitat/** (sources in [docs/](docs/)).
+**https://habitat-ai-labs.github.io/habitat/** (sources in [docs/](docs/)):
 
-You write the agent in Markdown: the settings Habitat enforces in the
-frontmatter, your prompt in the body. Habitat runs it.
+- [Concepts](docs/concepts.md): the five parts, and what happens when things go wrong.
+- [Defining agents](docs/guides/defining-agents.md): the Markdown format, and verifying the goal.
+- [Models](docs/guides/models.md): providers, fallbacks, cost and budget.
+- [Lifecycle](docs/guides/lifecycle.md): sleep, new goals, the daemon, halted runs, notifications.
+- [Agents that spawn agents](docs/guides/orchestration.md), [Moving agents](docs/guides/moving.md), [Network and secrets](docs/guides/network.md), [Browsers](docs/guides/browsers.md), [MCP servers](docs/guides/mcp.md).
+- [Command reference](docs/reference/cli.md) and the [history format](docs/spec/history-v0.md).
 
-```markdown
----
-name: hn-digest
-mind: openrouter/deepseek/deepseek-v4.1-flash-1017
-goal: Summarize today's top 5 stories on https://news.ycombinator.com
-done_when: report.md has a real summary and the main discussion points of each story
-budget_usd: 1
-tools: [web.fetch, file.write, file.read]
----
-# Role
-You are a tech news analyst writing for busy engineers. ...
-```
+## Principles
 
-```bash
-habitat create --from hn-digest.md
-habitat run hn-digest                      # crash it, run again: it resumes
-habitat memory hn-digest
-```
-
-Its whole life:
-
-```bash
-habitat sleep hn-digest --until 1d         # or the agent sleeps itself
-habitat mutate hn-digest --goal "..." --done "..."   # a new goal; memory stays
-habitat move hn-digest --to ssh://my-server  # encrypted, over SSH; resumes there, memory intact
-habitat retire hn-digest                   # leaves legacy.md
-```
-
-## Design principles
-
-- **Neutral.** Any model, any machine. The history is plain files you own.
-- **Isolated by default.** Every agent runs in a VM of its own, with no network card. Its traffic goes through an egress broker that allows only the domains you list and logs every request.
-- **Secrets never reach the agent.** The definition names a secret; the broker fills it into requests to that secret's domains, and the agent never sees the value.
-- **Bounded.** Every agent has a goal, a done condition, a budget and a lifetime. An answer that takes spending past the budget is kept, but its actions do not run.
-- **Open format.** The history format is a public, versioned spec so others can implement it.
+- **Any model, any machine.** No account, no service in the middle: Habitat talks to the providers with your keys, and the history is plain files you own.
+- **Isolated by default.** Every agent runs in a VM of its own, with no network card. Its traffic goes through a broker that allows only the domains you list and logs every request.
+- **Secrets never reach the agent.** A definition names a secret; the broker fills it into requests to that secret's domains.
+- **Bounded.** Every agent has a goal, a done condition, a budget and a lifetime.
+- **Checked, not trusted.** The model's "done" is a claim; your checks decide.
+- **Infrastructure, not an agent.** Habitat's own prompt is neutral and minimal; the agent's behavior is yours.
+- **Open.** Apache 2.0, no telemetry, and a public, versioned history format others can implement.
 
 ## Status
 
-Built:
+Habitat is young and moving fast: it runs on Windows, macOS and Linux, and
+commands and formats may still change. What is built, by part:
 
-- [x] Agents defined in Markdown with frontmatter; `AGENTS.md` supported
-- [x] Agent loop: the mind chooses tools until the goal is met; working memory summarized as it grows, and facts the agent saves on purpose
-- [x] Resumes from the last committed step after a crash or a lost body
-- [x] Lifecycle: `create`, `run`, `sleep`, `wake`, `mutate`, `retire` with a legacy, `move` and `import` with encrypted bundles (passphrase or post-quantum keys), and `habitat daemon` to wake agents on time and end their lifetimes
-- [x] Minds: Anthropic, OpenAI, OpenRouter, Fireworks, Ollama and any OpenAI-compatible API with tool use
-- [x] Bodies: `vm`, its own VM (QEMU with WHPX, KVM or HVF; Ubuntu with Python, curl, git; 384 MiB), and `host`, on your computer, with permissions you grant
-- [x] VMs on x86-64 and ARM64: Windows, Linux, Intel and Apple silicon Macs, Raspberry Pi 4 and 5
-- [x] Egress broker: allowed domains, secrets filled in without the agent seeing them, a log of every request
-- [x] Pluggable browsers over CDP: Lightpanda in the VM, or any remote browser (Kernel, Browserbase, your Chromium)
-- [x] Installers: PowerShell and shell scripts, Homebrew, pip; `habitat setup` installs QEMU and the VM image
-- [x] Move an agent to another machine over SSH in one command
-- [x] MCP servers: local or remote, imported from Claude Code's `.mcp.json`, granted per agent
-- [x] Reliability: checks that must pass before an agent finishes, a strict budget, retries when a provider fails, runs cut off or stuck run again, and notifications (webhook or command) when an agent finishes or needs you
-- [x] The daemon as a service of your system (`habitat service install`): systemd, launchd or a Windows sign-in entry
+- **Mind:** five providers and any OpenAI-compatible API; fallbacks; retries when a provider is down or busy; cost reported or counted at a safe default.
+- **Body:** VMs with QEMU (WHPX, HVF, KVM) on x86-64 and ARM64, including Raspberry Pi 4 and 5; the host with grants; Lightpanda or any CDP browser; MCP servers.
+- **History:** resume after a crash, memory, legacy, sleep and wake, new goals, encrypted moves (passphrase or post-quantum keys), over SSH in one command.
+- **Policy:** strict budget, lifetime, tools, domains, grants, secrets, limits for spawned agents, retries with backoff, stuck runs stopped, a clear `blocked` state with what to do.
+- **Verification:** `verify:` checks (files, commands) that gate `finish`.
+- **Around them:** a daemon that wakes agents and runs them side by side, as a service of your system; notifications; agents that spawn agents.
 
-Next:
+Next, and open for discussion in the [issues](https://github.com/habitat-ai-labs/habitat/issues):
 
-- [ ] Remote body: any Linux server over SSH, then a hosted cloud
-- [ ] Browser: screenshots, approval before irreversible clicks, saved sessions
-- [ ] libkrun: faster VMs on macOS and Linux, with nothing else to install
-- [ ] History stored in any S3-compatible bucket
-- [ ] Bring the agent you already have: wrap any process (for example Claude Code in headless mode); Python and TypeScript SDKs; adapters for the Claude Agent SDK and LangGraph
-- [ ] winget and npm
+- Policy in one place, with human approval before chosen actions.
+- More kinds of checks (output schemas, a second model's review).
+- Bring the agent you already have: wrap any process (Claude Code, a Python script, LangGraph) and give it the same five parts.
+- A remote body: any Linux server over SSH.
+- History in any S3-compatible bucket; faster VMs with libkrun; winget and npm.
+
+## Contributing
+
+Habitat is built in the open, for the community, and stays free. Every kind
+of help counts: trying it and reporting what breaks, examples of agents you
+run, a new provider, docs, code. Start with [CONTRIBUTING.md](CONTRIBUTING.md).
+Security issues: [SECURITY.md](SECURITY.md).
 
 ## Repository layout
 
 ```text
 crates/
-  core/      history types: log, goal, lifecycle, secret references
-  runtime/   runs an agent in a body and resumes it from its log
+  core/      history types: log, goal, lifecycle, definitions, checks
+  runtime/   the agent loop: runs an agent in a body, resumes it, verifies it
   minds/     model adapters: Anthropic, OpenAI, OpenRouter, Fireworks, Ollama
-  bodies/    body adapters and capability manifests
+  bodies/    the VM and the host
   broker/    egress policy and secret resolution
   cli/       the `habitat` command (published as `habitat-ai`)
   guest/     the program Habitat runs inside each VM
 images/      builds the VMs' Linux image
-examples/    agent definitions you can run, and orchestration recipes
+examples/    agents you can run, and orchestration recipes
+tests/       end-to-end reliability checks against a fake provider
 docs/        documentation and the history format spec (docs/spec)
-packages/    PyPI (and, later, npm) packages
+packages/    the PyPI package
 packaging/   the Homebrew formula generator
 ```
-
-## Contributing
-
-We would love your feedback, especially if you already run long-lived agents.
-See [CONTRIBUTING.md](CONTRIBUTING.md). Security issues: see [SECURITY.md](SECURITY.md).
 
 ## License
 
