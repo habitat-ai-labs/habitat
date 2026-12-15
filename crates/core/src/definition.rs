@@ -109,12 +109,12 @@ impl Check {
         }
         match kind {
             "file" => {
-                let path = std::path::Path::new(arg);
-                if path.is_absolute()
-                    || path
-                        .components()
-                        .any(|c| matches!(c, std::path::Component::ParentDir))
-                {
+                // The same rule on every system, wherever the definition was
+                // written: `\` is a separator too, and `C:` a drive.
+                let outside = arg.starts_with(['/', '\\'])
+                    || arg.contains(':')
+                    || arg.split(['/', '\\']).any(|part| part == "..");
+                if outside {
                     return Err(format!(
                         "`{arg}`: a path inside the workspace, such as report.md"
                     ));
@@ -633,6 +633,18 @@ mod tests {
             ),
             (
                 "---\nverify:\n  - file: /etc/passwd\n---\n",
+                "inside the workspace",
+            ),
+            (
+                "---\nverify:\n  - file: C:\\x.md\n---\n",
+                "inside the workspace",
+            ),
+            (
+                "---\nverify:\n  - file: \\\\server\\x\n---\n",
+                "inside the workspace",
+            ),
+            (
+                "---\nverify:\n  - file: out\\..\\..\\x\n---\n",
                 "inside the workspace",
             ),
             (

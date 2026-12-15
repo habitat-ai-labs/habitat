@@ -4225,7 +4225,7 @@ mod tests {
         // After too many in a row, it waits for a person.
         for _ in 1..MAX_RETRIES {
             start();
-            halt_after(&root, "flaky", down()).unwrap();
+            let _ = halt_after(&root, "flaky", down()).unwrap();
         }
         assert_eq!(manifest().halt.unwrap().kind, HaltKind::Blocked);
 
@@ -4253,7 +4253,7 @@ mod tests {
             spent: 0.3,
             budget: 0.25,
         };
-        halt_after(&root, "flaky", over).unwrap();
+        let _ = halt_after(&root, "flaky", over).unwrap();
         let halt = manifest().halt.unwrap();
         assert_eq!(halt.kind, HaltKind::Blocked);
         assert!(halt.reason.contains("not run"), "{}", halt.reason);
