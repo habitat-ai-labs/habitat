@@ -1,0 +1,162 @@
+# Reviewing code
+
+`habitat review` reviews a change to a git repository with agents, on your
+computer, with your own model keys. Several reviewers read the change side by
+side, each with its own focus. A verifier then checks what they found
+against the code, keeps what is real and drops the rest, with a reason for
+each.
+
+It is a recipe built from the same pieces any agent uses: a parent that
+holds the budget, [children](orchestration.md) that get the diff as a
+file, [read-only git tools](bodies.md#reading-a-git-repository), output held
+to a [JSON Schema](defining-agents.md#a-json-result-with-a-fixed-shape) and
+[privacy](models.md#privacy-and-routing) asked of the provider.
+
+## Review a branch
+
+From inside the repository:
+
+```bash
+habitat review --base main --head my-branch --mind openrouter/<vendor>/<model>
+```
+
+```text
+Reviewing my-branch (686be7df) against main (6d8cf10e): 2 files changed, 7 insertions(+), 1 deletion(-)
+Running the reviewers: correctness (openrouter/...) (logs in ~/.habitat/agents/review-686be7df-6d8cf10e/workspace/logs)
+  correctness: 3 finding(s)
+Running the verifier: verifier (openrouter/...)
+2 finding(s) to look at, of 3 found; 1 dropped by the verifier. Spent $0.0142.
+  F1 high   price.py:2 Division by zero when the cart is empty
+  F2 medium api/orders.py:48 Order total read before the discount applies
+Report: ~/.habitat/agents/review-686be7df-6d8cf10e/workspace/REVIEW.md
+        ~/.habitat/agents/review-686be7df-6d8cf10e/workspace/review.json
+```
+
+| Option | Default | |
+| --- | --- | --- |
+| `--base` | `main` | the branch or commit the change goes into |
+| `--head` | `HEAD` | the change |
+| `--repo` | `.` | any folder inside the repository |
+| `--mind` | the settings' `mind` | the mind of every agent that does not name its own |
+| `--budget` | the settings', else $1 | dollars for the whole review |
+| `--out` | the review agent's workspace | where `REVIEW.md` and `review.json` go |
+
+The change reviewed is what `--head` adds since it left `--base` (`git diff
+$(git merge-base base head) head`). Your working tree is never touched: the
+agents read the commits.
+
+## What happens
+
+```mermaid
+flowchart LR
+  S[Settings at the base] --> P[review-HEAD-BASE<br/>holds the budget]
+  D[diff.patch] --> P
+  P --> R1[reviewer: rules]
+  P --> R2[reviewer: correctness]
+  R1 -- findings.json --> M[Merge: one per problem]
+  R2 -- findings.json --> M
+  M -- candidates.json --> V[verifier]
+  V -- verdicts.json --> O[REVIEW.md<br/>review.json]
+```
+
+1. Habitat reads the settings from `.habitat/review/` **at the base commit**,
+   so a change can't loosen its own review (a branch that turns the verifier
+   off is reviewed with the verifier on).
+2. It makes an agent named `review-<head>-<base>` that holds the budget, and
+   one child per reviewer. Each child runs on this computer (`body: host`)
+   with only `repo.*` (to read the repository at the head), `file.read` and
+   `file.write`. It gets `diff.patch` in its workspace and writes
+   `findings.json`, which must match the findings schema before it may
+   finish.
+3. Findings on the same file, with lines that overlap and the same rule,
+   become one, at the highest severity found.
+4. The verifier gets the diff, the findings with ids (`F1`, `F2`, ...) and
+   the reviewers' instructions, and writes a verdict for each: keep or drop,
+   the severity, and why. A bug is kept only if its scenario can happen in
+   the code; a rule finding, if the code breaks the rule as written.
+5. `REVIEW.md` lists what was kept (or not verified), highest severity first,
+   then what was dropped and why, then each agent's mind, outcome, cost and
+   time. `review.json` holds the same for programs.
+
+Each agent has its own history. Running the same command again resumes the
+review: agents that finished are not run again, and no model call is made
+twice. `habitat agents` shows the review as a tree; `habitat log NAME` shows
+each step of a reviewer.
+
+## Settings
+
+`.habitat/review/review.toml`, committed to the repository:
+
+```toml
+mind = "openrouter/<vendor>/<model>"   # every agent, unless it names its own
+language = "Spanish"        # for what, why and suggestion; default English
+budget_usd = 0.50           # the whole review; default 1
+privacy = "zdr"             # zdr (default), no-training or none
+context = "context.md"      # about the repository; default context.md if it exists
+max_diff_kib = 400          # larger changes are refused
+
+[[reviewers]]
+name = "rules"
+instructions = "rules.md"   # a file in .habitat/review/
+
+[[reviewers]]
+name = "correctness"
+instructions = "builtin:correctness"
+
+[[reviewers]]
+name = "security"
+instructions = "builtin:security"
+mind = "openrouter/<vendor>/<other-model>"   # its own mind
+max_steps = 80
+
+[verifier]
+enabled = true
+mind = "openrouter/<vendor>/<model>"
+```
+
+- With no settings at the base, the review uses one reviewer,
+  `builtin:correctness`, and the mind from `--mind`.
+- Built-in focuses: `builtin:correctness` (defects) and `builtin:security`
+  (vulnerabilities). Your own instructions are a Markdown file: say what to
+  look for, and for project rules give each an id the findings can cite.
+- `context.md` tells every agent about the repository: how it is built, what
+  its folders hold, what not to report.
+- Unknown keys are an error, so a typo does not pass silently.
+
+## Budget and privacy
+
+The reviewers share 60% of the budget equally; the verifier gets what is
+left, including what the reviewers did not spend. The whole review never
+spends more than `budget_usd`.
+
+`privacy = "zdr"` is the default: with an `openrouter/` mind, only providers
+that keep nothing and train on nothing get your code. A direct provider
+(`anthropic/`, `openai/`, `fireworks/`) can't be asked per call: each
+agent's log (in `logs/`) warns about it, and that provider's own policy
+applies.
+
+## Findings
+
+Each finding in `findings.json` and `review.json`:
+
+| Field | |
+| --- | --- |
+| `rule` | the project rule's id, `bug` or `security` |
+| `title` | one line |
+| `severity` | `high`, `medium` or `low` (the verifier may change it) |
+| `file`, `line_start`, `line_end` | where, at the head |
+| `what` | what is wrong |
+| `why` | for a bug, a concrete scenario; for a rule, how it is broken |
+| `suggestion` | the smallest fix |
+| `confidence` | `high`, `medium` or `low` |
+
+In `review.json`, each also has its `id`, `found_by` (the reviewers) and the
+`verdict` (`keep` and `reason`, or `null` when not verified).
+
+## Limits for now
+
+- Reviews read code; they don't run it yet. Running the project's tests, and
+  bringing the whole service up to try a finding, come later.
+- Local branches only: pull requests and comments on GitHub come later.
+- The reviewers and the verifier run on this computer, with no shell: they
+  can read the repository and write in their own workspace, nothing else.
