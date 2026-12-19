@@ -151,7 +151,9 @@ Each finding in `findings.json` and `review.json`:
 | `confidence` | `high`, `medium` or `low` |
 
 In `review.json`, each also has its `id`, `found_by` (the reviewers) and the
-`verdict` (`keep` and `reason`, or `null` when not verified).
+`verdict` (`keep`, `reason` and, for a dropped duplicate, `duplicate_of`;
+`null` when not verified). A finding kept over its duplicates lists their
+reviewers in `found_by` too.
 
 ## Limits for now
 
