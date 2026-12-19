@@ -38,6 +38,9 @@ if os.name == "nt" and not CLI.suffix:
 
 calls = []
 replies = []
+# Replies for the agent whose first messages hold the key, for agents that
+# run side by side; the rest come from `replies`, in order.
+routes = {}
 failed = []
 
 
@@ -57,10 +60,13 @@ class FakeProvider(BaseHTTPRequestHandler):
         self.send_json(200, {"data": [{"id": "fixture", "context_length": 16000}]})
 
     def do_POST(self):
-        calls.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
-        if not replies:
+        request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        calls.append(request)
+        start = json.dumps(request.get("messages", [])[:2])
+        queue = next((q for key, q in routes.items() if key in start and q), replies)
+        if not queue:
             return self.send_json(400, {"error": {"message": "fixture: no reply left"}})
-        tool, args, cost = replies.pop(0)
+        tool, args, cost = queue.pop(0)
         if tool == "hang":
             time.sleep(15)
             return self.send_json(503, {"error": {"message": "fixture: too late"}})
@@ -296,6 +302,76 @@ Write report.md in the workspace, then finish.
               "app.py (+1 -1)" in json.dumps(results.get("repo.diff")), json.dumps(results)[:800])
         check("without checking anything out",
               "return a + b" in (code_dir / "app.py").read_text(encoding="utf-8"))
+
+        # 8. A review: settings from the base, reviewers side by side, a verifier.
+        repo_dir = home / "shop"
+        (repo_dir / ".habitat" / "review").mkdir(parents=True)
+
+        def shop(*args):
+            subprocess.run(["git", "-C", str(repo_dir), "-c", "user.name=t", "-c", "user.email=t@t",
+                            "-c", "commit.gpgsign=false", *args], check=True, capture_output=True)
+
+        settings = repo_dir / ".habitat" / "review" / "review.toml"
+        settings.write_text('mind = "openai/fixture"\nlanguage = "Spanish"\nprivacy = "none"\n'
+                            '[[reviewers]]\nname = "rules"\ninstructions = "rules.md"\n'
+                            '[[reviewers]]\nname = "correctness"\ninstructions = "builtin:correctness"\n',
+                            encoding="utf-8")
+        (repo_dir / ".habitat" / "review" / "rules.md").write_text(
+            "R1 (shop-rule): never divide without checking for zero.\n", encoding="utf-8")
+        (repo_dir / "price.py").write_text("def unit(total, n):\n    return total\n", encoding="utf-8")
+        shop("init", "-q", "-b", "main")
+        shop("add", ".")
+        shop("commit", "-q", "-m", "first")
+        shop("switch", "-q", "-c", "feature")
+        (repo_dir / "price.py").write_text(
+            "def unit(total, n):\n    return total / n\n\n\ndef tax(x):\n    return x * 0.16\n",
+            encoding="utf-8")
+        settings.write_text(settings.read_text(encoding="utf-8") + "[verifier]\nenabled = false\n",
+                            encoding="utf-8")
+        shop("commit", "-q", "-am", "divide")
+
+        def found(*items):
+            keys = ("rule", "file", "line_start", "line_end", "severity")
+            findings = [dict(zip(keys, item), title=f"{item[0]} {item[2]}", what="w", why="y")
+                        for item in items]
+            return ("file__write", {"path": "findings.json",
+                                    "content": json.dumps({"findings": findings})}, 0.001)
+
+        done = ("finish", {"summary": "Reviewed"}, 0.001)
+        verdicts = [{"id": "F1", "keep": True, "severity": "high", "reason": "n puede ser 0"},
+                    {"id": "F2", "keep": True, "severity": "high", "reason": "falla con n=0"},
+                    {"id": "F3", "keep": False, "severity": "low", "reason": "no es un bug"}]
+        calls.clear()
+        replies.clear()
+        routes.clear()
+        routes.update({
+            "shop-rule": [found(("R1", "price.py", 2, 2, "medium")), done],
+            "code that does the wrong thing": [
+                found(("bug", "price.py", 2, 2, "medium"), ("bug", "price.py", 6, 6, "low")), done],
+            "You check what other reviewers found": [
+                ("file__write", {"path": "verdicts.json",
+                                 "content": json.dumps({"verdicts": verdicts})}, 0.001), done],
+        })
+        code, out = run("review", "--repo", str(repo_dir), "--base", "main", "--head", "feature")
+        check("a review runs its reviewers and its verifier",
+              code == 0 and "2 finding(s) to look at, of 3 found; 1 dropped by the verifier" in out, out)
+        reviews = sorted(p for p in agents.glob("review-*") if p.name.count("-") == 2)
+        report = (reviews[0] / "workspace" / "REVIEW.md") if reviews else Path("missing")
+        text = report.read_text(encoding="utf-8") if report.exists() else ""
+        check("its report says what was kept and why the rest was dropped",
+              "## F1 · high · `price.py:2`" in text and "no es un bug" in text, text or out)
+        check("settings come from the base, not from the change under review",
+              "verifier" in text and "Not verified" not in text, text)
+        given = sorted(agents.glob("review-*-rules/workspace/diff.patch"))
+        check("each reviewer gets the diff", bool(given)
+              and "return total / n" in given[0].read_text(encoding="utf-8"), str(given))
+        check("the reviewers work side by side, each with its own instructions",
+              all(not q for q in routes.values()), json.dumps({k: len(q) for k, q in routes.items()}))
+        before = len(calls)
+        code, again = run("review", "--repo", str(repo_dir), "--base", "main", "--head", "feature")
+        check("running the same review again makes no new model call",
+              code == 0 and len(calls) == before and "2 finding(s) to look at" in again, again)
+        routes.clear()
 
         # 7. The owner was told.
         events = told.read_text(encoding="utf-8").splitlines() if told.exists() else []
