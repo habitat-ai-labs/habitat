@@ -57,8 +57,7 @@ class FakeProvider(BaseHTTPRequestHandler):
         self.send_json(200, {"data": [{"id": "fixture", "context_length": 16000}]})
 
     def do_POST(self):
-        json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        calls.append(1)
+        calls.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
         if not replies:
             return self.send_json(400, {"error": {"message": "fixture: no reply left"}})
         tool, args, cost = replies.pop(0)
@@ -187,6 +186,21 @@ Write report.md in the workspace, then finish.
         check("an agent that keeps saying it is done without the report is blocked",
               code != 0 and (m.get("halt") or {}).get("kind") == "blocked"
               and m["state"] != "retired", out)
+
+        # 3b. A JSON result held to the schema in its definition.
+        schema = ('output_schema: |\n  {"type": "object", "required": ["findings"],\n'
+                  '   "properties": {"findings": {"type": "array"}}}\n')
+        create("shaped", budget="1", extra="verify:\n  - schema: out.json\n" + schema)
+        bad = ("file__write", {"path": "out.json", "content": '{"findings": "none"}'}, 0.01)
+        good = ("file__write", {"path": "out.json", "content": '{"findings": []}'}, 0.01)
+        replies.extend([bad, finish, good, finish])
+        code, out = run("run", "shaped")
+        refusal = json.dumps(calls[2]["messages"][-1]) if len(calls) > 2 else ""
+        check("a JSON result that breaks the schema is not taken as done",
+              "checks failed: out.json matches the output schema" in out, out)
+        check("the agent is told where it breaks the schema",
+              "/findings" in refusal and "array" in refusal, refusal)
+        check("once it matches, it finishes", code == 0 and "Goal met" in out, out)
 
         # 4. A provider that stays down: retried, then waits; a later run resumes.
         create("outage")

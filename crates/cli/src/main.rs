@@ -1941,6 +1941,10 @@ fn prepare_agent(
             let text =
                 definition::fill_inputs(&raw, &values).map_err(|e| format!("{label}: {e}"))?;
             let def = AgentDefinition::parse(&text).map_err(|e| format!("{label}: {e}"))?;
+            if let Some(schema) = &def.output_schema {
+                habitat_runtime::verify::check_schema(schema)
+                    .map_err(|e| format!("{label}: {e}"))?;
+            }
             (Some(text), def)
         }
         None => (None, AgentDefinition::default()),
@@ -2526,6 +2530,12 @@ fn run_agent(
         Some(text) => AgentDefinition::parse(&text)?,
         None => AgentDefinition::default(),
     };
+    if let Some(schema) = &definition.output_schema
+        && let Err(e) = habitat_runtime::verify::check_schema(schema)
+    {
+        eprintln!("habitat run: `{name}`: {e}");
+        return Ok(ExitCode::from(2));
+    }
     let mut mind = build_mind(
         &spec,
         price_in.or(definition.price_in),
@@ -2967,6 +2977,7 @@ fn run_agent(
                     .verify_attempts
                     .unwrap_or(habitat_runtime::verify::DEFAULT_ATTEMPTS),
                 shell: verify_shell,
+                schema: definition.output_schema.clone(),
             }),
         ..defaults
     };
