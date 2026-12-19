@@ -1,6 +1,6 @@
 # Review a change with agents
 
-A toy Python shop with a branch that plants six problems on purpose, to try
+A toy Python shop with a branch that plants seven problems on purpose, to try
 [`habitat review`](../../docs/guides/reviewing-code.md) and compare models.
 
 | File | |

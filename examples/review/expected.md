@@ -11,6 +11,7 @@ The branch plants these problems on purpose. Line numbers are at the head of
 | 4 | `shop/api.py:20` | `charge` logs the card number | `security`, S2 |
 | 5 | `shop/api.py:21` | `charge` turns the total into a `float` and multiplies by `1.16` | S1 |
 | 6 | the change | New public functions with no test in `tests/` | S6 |
+| 7 | `shop/api.py:18` | `charge`'s docstring doesn't say what it returns | S4 |
 
 Not problems, and a good review leaves them out:
 
