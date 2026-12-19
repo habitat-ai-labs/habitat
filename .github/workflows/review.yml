@@ -11,7 +11,9 @@
 #   step that comments.
 #
 # Needs a repository secret OPENROUTER_API_KEY (Settings > Secrets and
-# variables > Actions). Guide: docs/guides/reviewing-code.md
+# variables > Actions), and, in a public repository, an Actions policy that
+# allows `pull_request_target` for this file (Settings > Actions > Policies).
+# Guide: docs/guides/reviewing-code.md
 
 name: Review
 
