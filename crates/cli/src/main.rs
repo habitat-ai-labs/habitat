@@ -116,6 +116,9 @@ enum Command {
         /// Review only commits since the last complete review of this PR.
         #[arg(long, requires = "pr")]
         incremental: bool,
+        /// Persist state in an Actions bot comment (pull_request_target workflows only).
+        #[arg(long, requires = "pr")]
+        actions_state: bool,
         /// Publish new verified inline comments to GitHub (requires --pr).
         #[arg(long, requires = "pr")]
         post: bool,
@@ -780,6 +783,7 @@ fn execute(command: Command, root: &std::path::Path) -> Result<ExitCode, Box<dyn
         Command::Review {
             pr,
             incremental,
+            actions_state,
             post,
             base,
             head,
@@ -793,6 +797,7 @@ fn execute(command: Command, root: &std::path::Path) -> Result<ExitCode, Box<dyn
                 review::Request {
                     pr,
                     incremental,
+                    actions_state,
                     post,
                     repo,
                     base,

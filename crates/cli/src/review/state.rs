@@ -29,12 +29,13 @@ struct Checkpoint {
 
 pub(super) struct Store {
     path: PathBuf,
+    pub remote: Option<super::actions::Remote>,
     _lock: File,
     pub state: State,
 }
 
 impl Store {
-    pub fn open(root: &Path, pr: &Pull) -> Result<Self> {
+    pub fn open(root: &Path, pr: &Pull, ci: Option<&Path>) -> Result<Self> {
         let folder = root
             .parent()
             .ok_or("no Habitat home")?
@@ -50,6 +51,15 @@ impl Store {
         lock.try_lock()
             .map_err(|e| format!("cannot lock review state for this repository: {e}"))?;
         let path = folder.join(format!("{}.json", pr.number));
+        if let Some(repo) = ci {
+            let (remote, state) = super::actions::Remote::load(repo, pr)?;
+            return Ok(Self {
+                path,
+                _lock: lock,
+                state,
+                remote: Some(remote),
+            });
+        }
         let state = match fs::read(&path) {
             Ok(bytes) => serde_json::from_slice(&bytes)?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => State::default(),
@@ -57,12 +67,16 @@ impl Store {
         };
         Ok(Self {
             path,
+            remote: None,
             _lock: lock,
             state,
         })
     }
 
-    pub fn save(&self) -> Result<()> {
+    pub fn save(&mut self) -> Result<()> {
+        if let Some(remote) = &mut self.remote {
+            return remote.save(&self.state);
+        }
         let tmp = self.path.with_extension("tmp");
         let mut file = File::create(&tmp)?;
         file.write_all(&serde_json::to_vec(&self.state)?)?;
@@ -74,6 +88,12 @@ impl Store {
 }
 
 impl State {
+    pub fn reviewed(&self, pr: &Pull, settings: &str) -> bool {
+        self.checkpoint
+            .as_ref()
+            .is_some_and(|c| c.head == pr.head && c.base == pr.base && c.settings == settings)
+    }
+
     pub fn start(&self, repo: &Path, pr: &Pull, settings: &str, merge_base: &str) -> String {
         let Some(c) = &self.checkpoint else {
             return merge_base.to_owned();
@@ -228,6 +248,12 @@ impl State {
 impl Store {
     fn others(&self, day: &str, author: u64) -> Result<Daily> {
         let mut other = Daily::default();
+        if let Some(remote) = &self.remote {
+            for state in remote.others(day)? {
+                other.include(&state.usage, day, author);
+            }
+            return Ok(other);
+        }
         for item in fs::read_dir(self.path.parent().unwrap())? {
             let path = item?.path();
             if path != self.path && path.extension().is_some_and(|e| e == "json") {
@@ -273,7 +299,13 @@ impl Store {
         self.state.settle(ticket, spent);
         // Finished agents replay without calling a model. Partial runs may still spend.
         let paid = if complete { u64::MAX } else { micros(spent) };
-        self.state.receipts.insert(name.to_owned(), paid);
+        if self.remote.is_none() {
+            self.state.receipts.insert(name.to_owned(), paid);
+        } else if let Some(remote) = &mut self.remote {
+            remote.message = format!(
+                "Habitat finished processing ({spent:.4} USD). Report publication pending."
+            );
+        }
         self.save()
     }
 }

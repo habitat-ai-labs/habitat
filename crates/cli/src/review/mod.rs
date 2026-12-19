@@ -27,6 +27,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::Duration;
 
+mod actions;
 mod github;
 mod reliability;
 mod state;
@@ -55,6 +56,7 @@ const DEFAULT_MAX_DIFF_KIB: u64 = 400;
 pub struct Request {
     pub pr: Option<u64>,
     pub incremental: bool,
+    pub actions_state: bool,
     pub post: bool,
     pub repo: PathBuf,
     pub base: String,
@@ -784,14 +786,27 @@ pub fn review(root: &Path, mut request: Request) -> Result<ExitCode, Box<dyn Err
         return Err(format!("{CONFIG_DIR}/{context_name} is not at the base commit").into());
     }
 
-    let settings = serde_json::to_string(&(env!("CARGO_PKG_VERSION"), &mind, request.budget))?;
+    use sha2::{Digest, Sha256};
+    let settings = format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&(
+            env!("CARGO_PKG_VERSION"),
+            &mind,
+            request.budget,
+            request.post && request.actions_state
+        ))?)
+    );
     let mut store = pull
         .as_ref()
-        .filter(|_| request.incremental || config.limits.cumulative())
-        .map(|pr| state::Store::open(root, pr))
+        .filter(|_| request.incremental || config.limits.cumulative() || request.actions_state)
+        .map(|pr| state::Store::open(root, pr, request.actions_state.then_some(repo.as_path())))
         .transpose()?;
     let since = match (&store, &pull) {
         (Some(store), Some(pr)) if request.incremental => {
+            if request.actions_state && store.state.reviewed(pr, &settings) {
+                println!("Already reviewed this PR revision.");
+                return Ok(ExitCode::SUCCESS);
+            }
             store.state.start(&repo, pr, &settings, &merge_base)
         }
         _ => merge_base.clone(),
@@ -887,7 +902,6 @@ pub fn review(root: &Path, mut request: Request) -> Result<ExitCode, Box<dyn Err
         &request.budget.map(|b| b.to_string()).unwrap_or_default(),
     ]);
     let name = if delta || config.limits.cumulative() {
-        use sha2::{Digest, Sha256};
         let key = serde_json::to_vec(&(&base, &head, &since, &settings))?;
         format!("review-{:.24}", format!("{:x}", Sha256::digest(key)))
     } else {
@@ -1214,10 +1228,13 @@ pub fn review(root: &Path, mut request: Request) -> Result<ExitCode, Box<dyn Err
     }
     if let Some(pr) = pull {
         pr.report(&repo, &merge_base, &summary, &out, request.post)?;
-        if summary.status() == reliability::Status::Complete
-            && let Some(store) = &mut store
-        {
-            store.state.advance(&pr, since, settings);
+        if let Some(store) = &mut store {
+            if summary.status() == reliability::Status::Complete {
+                store.state.advance(&pr, since, settings);
+            }
+            if let Some(remote) = &mut store.remote {
+                remote.message = std::fs::read_to_string(out.join("REVIEW.md"))?;
+            }
             store.save()?;
         }
     }

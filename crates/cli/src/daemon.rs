@@ -29,8 +29,12 @@ pub type Launcher = Box<dyn Fn(&Path, &str, std::fs::File) -> std::io::Result<Ch
 pub fn this_program(env: Vec<(String, String)>) -> Launcher {
     Box::new(move |root, name, log| {
         let home = root.parent().unwrap_or(root);
-        Command::new(std::env::current_exe()?)
-            .envs(env.iter().map(|(k, v)| (k, v)))
+        let mut command = Command::new(std::env::current_exe()?);
+        command.envs(env.iter().map(|(k, v)| (k, v)));
+        if name.starts_with("review-") {
+            command.env_remove("GH_TOKEN").env_remove("GITHUB_TOKEN");
+        }
+        command
             .arg("--home")
             .arg(home)
             .args(["run", name])

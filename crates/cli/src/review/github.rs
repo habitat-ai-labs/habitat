@@ -60,7 +60,12 @@ fn slug(remote: &str) -> Result<&str> {
     Ok(path)
 }
 
-fn api(repo: &Path, endpoint: &str, pages: bool, post: Option<&Value>) -> Result<Value> {
+pub(super) fn api(
+    repo: &Path,
+    endpoint: &str,
+    pages: bool,
+    post: Option<(&str, &Value)>,
+) -> Result<Value> {
     let mut cmd = Command::new("gh");
     cmd.current_dir(repo)
         .args(["api", "--hostname", "github.com", endpoint])
@@ -73,14 +78,14 @@ fn api(repo: &Path, endpoint: &str, pages: bool, post: Option<&Value>) -> Result
     if pages {
         cmd.args(["--paginate", "--slurp"]);
     }
-    if post.is_some() {
-        cmd.args(["-X", "POST", "--input", "-"])
+    if let Some((method, _)) = post {
+        cmd.args(["-X", method, "--input", "-"])
             .stdin(Stdio::piped());
     }
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("could not run GitHub CLI (gh): {e}"))?;
-    let write = if let Some(data) = post {
+    let write = if let Some((_, data)) = post {
         child
             .stdin
             .take()
@@ -196,7 +201,7 @@ impl Pull {
             repo,
             &format!("{}/reviews", self.endpoint),
             false,
-            Some(&payload),
+            Some(("POST", &payload)),
         )?;
         println!(
             "Posted {} inline comment(s). {}",

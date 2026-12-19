@@ -442,6 +442,46 @@ Write report.md in the workspace, then finish.
         check("posting a delta reuses its preview", code == 0 and len(calls) == before, output)
         shop("switch", "-q", "feature")
 
+        # Each Actions run starts with an empty home, sharing only the fake bot comment.
+        shop("switch", "-q", "-c", "ci-base", "main")
+        with settings.open("a", encoding="utf-8") as config:
+            config.write("\n[limits]\nper_review_usd = 0.50\nper_pr_usd = 0.507\n"
+                         "per_author_daily_usd = 5.0\nper_repo_daily_usd = 20.0\n")
+        shop("commit", "-q", "-am", "review caps")
+        def tip():
+            return subprocess.check_output(["git", "-C", str(repo_dir), "rev-parse", "HEAD"], text=True).strip()
+
+        base = tip()
+        shop("switch", "-q", "-c", "ci-feature")
+        saved_env = env.copy()
+        event = home / "event.json"
+        env.update(GITHUB_EVENT_PATH=str(event), GITHUB_REPOSITORY="fixture/shop",
+                   GITHUB_EVENT_NAME="pull_request_target", GITHUB_ACTIONS="true")
+        ci_args = (*pr_args, "--incremental", "--actions-state", "--post", "--budget", "1")
+        for push in range(3):
+            env["HABITAT_HOME"] = str(home / f"runner-{push}")
+            (repo_dir / "price.py").write_text(f"price = {push}\n", encoding="utf-8")
+            shop("commit", "-q", "-am", f"push {push}")
+            pr = dict(number=42, user={"id": 101}, head={"sha": tip()}, base={"sha": base}, state="open")
+            (git_dir / "pr.json").write_text(json.dumps(pr), encoding="utf-8")
+            event.write_text(json.dumps({"pull_request": pr}), encoding="utf-8")
+            routes.update({"shop-rule": [found(), done], "code that does the wrong thing": [found(), done]})
+            before = len(calls)
+            code, output = run(*ci_args)
+            if push < 2:
+                check(f"GitHub Actions push {push} restores review progress",
+                      code == 0 and len(calls) == before + 4 and ("Incremental review since" in output) == bool(push)
+                      and (git_dir / "bot.json").exists(), output)
+                code, output = run(*ci_args)
+                check("GitHub Actions retry spends nothing", code == 0 and "Already reviewed" in output
+                      and len(calls) == before + 4, output)
+            else:
+                check("GitHub Actions blocks a PR over its budget cap before any call",
+                      code != 0 and "per_pr_usd" in output and len(calls) == before, output)
+        env.clear()
+        env.update(saved_env)
+        shop("switch", "-q", "feature")
+
         def review_case(budget, first, second, status, completed, extra=None):
             routes.clear()
             replies.clear()
