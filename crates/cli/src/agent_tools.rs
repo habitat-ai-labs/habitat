@@ -71,8 +71,9 @@ impl Tool for Spawn {
                 part of your budget (set aside now; what it does not spend comes back when it ends), \
                 and no more permissions than you. It starts when this machine has room. Give it a goal \
                 and how to check it is done, or a definition file from your workspace (with `inputs` \
-                for its {{placeholders}}). Its files listed in `exports` reach you under \
-                children/<name>/ when it ends. Then `agent.wait` to sleep until your children end, and \
+                for its {{placeholders}}). Give it files of your workspace with `files`: they \
+                are copied to the same place in its workspace before it starts. Its files listed in \
+                `exports` reach you under children/<name>/ when it ends. Then `agent.wait` to sleep until your children end, and \
                 `agent.result` for what they left. Spawning a name you already spawned does nothing."
                 .into(),
             input_schema: json!({
@@ -88,7 +89,8 @@ impl Tool for Spawn {
                     "ttl_days": {"type": "integer"},
                     "mind": {"type": "string", "description": "Default: its definition's, else yours."},
                     "allow_domains": {"type": "array", "items": {"type": "string"}, "description": "Domains you reach. Default: yours."},
-                    "permissions": {"type": "array", "items": {"type": "string"}, "description": "Of yours, to share: shell, browser, spawn, read:/folder, write:/folder, secret:NAME, mcp:NAME."}
+                    "permissions": {"type": "array", "items": {"type": "string"}, "description": "Of yours, to share: shell, browser, spawn, read:/folder, write:/folder, secret:NAME, mcp:NAME."},
+                    "files": {"type": "array", "items": {"type": "string"}, "description": "Files or folders of your workspace to copy into its workspace, at the same paths."}
                 }
             }),
         }
@@ -133,7 +135,10 @@ impl Tool for Spawn {
             allow_domains: strings(&input["allow_domains"]),
             inputs,
         };
-        let mut reach = ChildReach::default();
+        let mut reach = ChildReach {
+            files: strings(&input["files"]),
+            ..ChildReach::default()
+        };
         for wanted in strings(&input["permissions"]) {
             let (kind, value) = wanted.split_once(':').unwrap_or((wanted.as_str(), ""));
             match kind {
@@ -183,6 +188,9 @@ impl Tool for Spawn {
                     .map(ToString::to_string)
                     .collect::<Vec<_>>()
             );
+        }
+        if !child.files.is_empty() {
+            result["files"] = json!(child.files);
         }
         if !child.notes.is_empty() {
             result["notes"] = json!(child.notes);

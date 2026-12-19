@@ -158,6 +158,10 @@ enum Command {
         /// Let it use this MCP server, if PARENT may. Repeat for several.
         #[arg(long, value_name = "NAME")]
         mcp: Vec<String>,
+        /// A file or folder of PARENT's workspace (relative to it), copied
+        /// to the same place in the child's. Repeat for several.
+        #[arg(long = "file", value_name = "PATH")]
+        files: Vec<String>,
         /// Let it spawn its own children: as many as PARENT may and one level
         /// less, unless --max-children or --max-depth say fewer.
         #[arg(long)]
@@ -753,6 +757,7 @@ fn execute(command: Command, root: &std::path::Path) -> Result<ExitCode, Box<dyn
             write,
             secret,
             mcp,
+            files,
             spawn,
             max_children,
             max_depth,
@@ -771,6 +776,7 @@ fn execute(command: Command, root: &std::path::Path) -> Result<ExitCode, Box<dyn
             let reach = tree::ChildReach {
                 permissions: permissions(shell, browser, &read, &write, &secret, &mcp)?,
                 spawn: spawn.then_some((max_children, max_depth)),
+                files,
             };
             return tree::spawn(root, &parent, name, spec, reach);
         }
@@ -5255,6 +5261,7 @@ mod tests {
             write: Vec::new(),
             secret: Vec::new(),
             mcp: Vec::new(),
+            files: Vec::new(),
             spawn: false,
             max_children: None,
             max_depth: None,
@@ -5728,6 +5735,88 @@ mod tests {
         assert!(news.contains("$0.50 of the budget"), "{news}");
         assert!(news.contains("children/w2/: legacy.md"), "{news}");
         assert_eq!(tree::collect_ended(&root, &mut history).unwrap(), None);
+    }
+
+    #[test]
+    fn a_child_gets_the_files_its_parent_gives_it() {
+        use habitat_runtime::StepContext;
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("agents");
+        lead(&root, Vec::new());
+        assert_eq!(
+            execute(grant_of("lead", false, true, None), &root).unwrap(),
+            ExitCode::SUCCESS
+        );
+        let workspace = root.join("lead/workspace");
+        std::fs::create_dir_all(workspace.join("rules")).unwrap();
+        std::fs::write(workspace.join("diff.patch"), "+a").unwrap();
+        std::fs::write(workspace.join("rules/style.md"), "short").unwrap();
+        std::fs::write(workspace.join("private.md"), "mine").unwrap();
+        let tools = agent_tools::tools(&root, "lead");
+        let spawn = tools
+            .iter()
+            .find(|t| t.spec().name == "agent.spawn")
+            .unwrap();
+        let ctx = StepContext {
+            step: 4,
+            idempotency_key: "k:4".into(),
+            resumed: false,
+        };
+        let ask = |files: serde_json::Value| {
+            serde_json::json!({
+                "name": "reviewer",
+                "goal": "Review the diff",
+                "done_when": "findings.json",
+                "budget_usd": 0.2,
+                "instructions": "Review diff.patch with rules/.",
+                "files": files,
+            })
+        };
+
+        for (files, expected) in [
+            (
+                serde_json::json!(["../lead/secret"]),
+                "inside your workspace",
+            ),
+            (serde_json::json!(["/etc/passwd"]), "inside your workspace"),
+            (
+                serde_json::json!(["missing.md"]),
+                "is not in your workspace",
+            ),
+        ] {
+            let err = spawn.call(&ctx, &ask(files)).unwrap_err();
+            assert!(err.contains(expected), "{err}");
+        }
+        assert_eq!(History::list(&root).unwrap().len(), 1, "nothing made");
+
+        let given = spawn
+            .call(&ctx, &ask(serde_json::json!(["diff.patch", "rules/"])))
+            .unwrap();
+        assert_eq!(
+            given["files"],
+            serde_json::json!(["diff.patch", "rules/style.md"])
+        );
+        let theirs = root.join("reviewer/workspace");
+        assert_eq!(
+            std::fs::read_to_string(theirs.join("diff.patch")).unwrap(),
+            "+a"
+        );
+        assert_eq!(
+            std::fs::read_to_string(theirs.join("rules/style.md")).unwrap(),
+            "short"
+        );
+        assert!(!theirs.join("private.md").exists());
+
+        // Resumed: the same child, its files not copied again over its work.
+        std::fs::write(theirs.join("diff.patch"), "its own").unwrap();
+        let again = spawn
+            .call(&ctx, &ask(serde_json::json!(["diff.patch", "rules/"])))
+            .unwrap();
+        assert_eq!(again["spawned"], "reviewer");
+        assert_eq!(
+            std::fs::read_to_string(theirs.join("diff.patch")).unwrap(),
+            "its own"
+        );
     }
 
     #[test]

@@ -36,6 +36,8 @@ pub const DEFAULT_DEPTH: u32 = 2;
 /// A child's budget when neither its flags nor its definition say, at most
 /// what its parent has left.
 pub const DEFAULT_CHILD_BUDGET_USD: f64 = 1.0;
+/// The most a child may be given from its parent's workspace, in bytes.
+pub const MAX_CHILD_FILES_BYTES: u64 = 64 * 1024 * 1024;
 
 /// What the child may do beyond its workspace: each must be covered by
 /// what its parent holds.
@@ -45,6 +47,9 @@ pub struct ChildReach {
     /// Let it spawn its own children: how many and how many levels, by
     /// default as many as its parent and one level less.
     pub spawn: Option<(Option<u32>, Option<u32>)>,
+    /// Files or folders of the parent's workspace, copied to the same
+    /// place in the child's before it starts.
+    pub files: Vec<String>,
 }
 
 /// A child made by [`make_child`].
@@ -58,6 +63,8 @@ pub struct Child {
     pub granted: Vec<Permission>,
     pub notes: Vec<String>,
     pub has_mind: bool,
+    /// The files copied from its parent's workspace, relative to its own.
+    pub files: Vec<String>,
     /// What the parent's log must record, unless it is there already (the
     /// child was spawned before): one `spawned` entry.
     pub record: Option<LogEntry>,
@@ -101,6 +108,9 @@ pub fn spawn(
     );
     for permission in &child.granted {
         println!("granted  {permission}");
+    }
+    for file in &child.files {
+        println!("gave     {file}");
     }
     for note in &child.notes {
         println!("note: {note}");
@@ -223,6 +233,7 @@ pub fn make_child(
     }
     limit_domains(parent_history, &mut made, &name, parent)?;
 
+    let given = files_to_give(parent_history, &reach_wanted.files)?;
     let mut wanted = reach_wanted.permissions;
     if let Some((children, depth)) = reach_wanted.spawn {
         wanted.push(Permission::Spawn {
@@ -245,6 +256,8 @@ pub fn make_child(
 
     let mut child = make_agent(root, &name, &made)?;
     let child_id = child.manifest()?.agent_id.0;
+    // Before it is its parent's child: a child that exists has its files.
+    let files = give_files(&given, &child.dir().join("workspace"))?;
     child.set_parent(parent, &parent_id)?;
     let granted = grants.grant(&mut child, &wanted, &host_label())?;
     Ok(Ok(Child {
@@ -260,7 +273,84 @@ pub fn make_child(
         granted,
         notes,
         has_mind: made.mind.is_some(),
+        files,
     }))
+}
+
+/// The files of `parent`'s workspace named in `wanted`, checked before
+/// anything is made: inside the workspace, there, not a link, and within
+/// [`MAX_CHILD_FILES_BYTES`] in all. Each comes with its path relative to
+/// the workspace.
+fn files_to_give(
+    parent: &History,
+    wanted: &[String],
+) -> Result<Vec<(PathBuf, String)>, Box<dyn Error>> {
+    let workspace = parent.dir().join("workspace");
+    let mut given = Vec::new();
+    let mut bytes = 0;
+    for path in wanted {
+        let relative = path.trim().trim_end_matches(['/', '\\']);
+        if !definition::valid_export(relative) || relative == "." {
+            return Err(format!(
+                "`{path}`: give a file or folder inside your workspace, such as diff.patch"
+            )
+            .into());
+        }
+        let from = workspace.join(relative);
+        match std::fs::symlink_metadata(&from) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(format!("`{path}` is a link; give the file itself").into());
+            }
+            Ok(meta) if meta.is_dir() => bytes += dir_bytes(&from)?,
+            Ok(meta) => bytes += meta.len(),
+            Err(_) => return Err(format!("`{path}` is not in your workspace").into()),
+        }
+        if bytes > MAX_CHILD_FILES_BYTES {
+            return Err(format!(
+                "the files come to more than {} MiB; give a child less",
+                MAX_CHILD_FILES_BYTES / (1024 * 1024)
+            )
+            .into());
+        }
+        given.push((from, relative.replace('\\', "/")));
+    }
+    Ok(given)
+}
+
+/// Copies what [`files_to_give`] checked into `workspace`. Returns the
+/// files copied, relative to it.
+fn give_files(given: &[(PathBuf, String)], workspace: &Path) -> std::io::Result<Vec<String>> {
+    if given.is_empty() {
+        return Ok(Vec::new());
+    }
+    std::fs::create_dir_all(workspace)?;
+    for (from, relative) in given {
+        let to = workspace.join(relative);
+        if from.is_dir() {
+            copy_dir(from, &to)?;
+        } else {
+            if let Some(dir) = to.parent() {
+                std::fs::create_dir_all(dir)?;
+            }
+            std::fs::copy(from, &to)?;
+        }
+    }
+    list_files(workspace, workspace)
+}
+
+/// The bytes of the files under `dir`, links not followed.
+fn dir_bytes(dir: &Path) -> std::io::Result<u64> {
+    let mut bytes = 0;
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            bytes += dir_bytes(&entry.path())?;
+        } else if kind.is_file() {
+            bytes += entry.metadata()?.len();
+        }
+    }
+    Ok(bytes)
 }
 
 /// A child of `parent` named `name` that already exists. If the parent's
@@ -292,6 +382,7 @@ fn existing_child(
         granted: Vec::new(),
         notes: Vec::new(),
         has_mind: manifest.mind.is_some(),
+        files: Vec::new(),
         record,
     }))
 }
