@@ -31,6 +31,7 @@ const REVIEWER: &str = include_str!("reviewer.md");
 const VERIFIER: &str = include_str!("verifier.md");
 const CORRECTNESS: &str = include_str!("correctness.md");
 const SECURITY: &str = include_str!("security.md");
+const FIXER: &str = include_str!("fixer.md");
 
 /// Where a project keeps its review settings, at the base commit.
 pub const CONFIG_DIR: &str = ".habitat/review";
@@ -38,8 +39,9 @@ pub const CONFIG_DIR: &str = ".habitat/review";
 pub const CONFIG_FILE: &str = "review.toml";
 /// The whole review's budget when the settings don't say.
 pub const DEFAULT_BUDGET_USD: f64 = 1.0;
-/// The share of the budget the reviewers get; the verifier gets the rest.
-const REVIEWERS_SHARE: f64 = 0.6;
+/// The share of the budget the reviewers get. The verifier gets the rest,
+/// or half of it when the fixer runs, and the fixer what is left then.
+const REVIEWERS_SHARE: f64 = 0.5;
 /// The largest diff reviewed when the settings don't say, in KiB.
 const DEFAULT_MAX_DIFF_KIB: u64 = 400;
 
@@ -72,6 +74,7 @@ pub struct Config {
     #[serde(default)]
     pub reviewers: Vec<ReviewerConfig>,
     pub verifier: Option<VerifierConfig>,
+    pub fixer: Option<VerifierConfig>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -171,6 +174,310 @@ pub fn findings_schema() -> Value {
             }
         }}}
     })
+}
+
+/// The schema of `fixes.json`.
+pub fn fixes_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["fixes", "skipped"],
+        "additionalProperties": false,
+        "properties": {
+            "fixes": {"type": "array", "items": {
+                "type": "object",
+                "required": ["id", "edits", "note"],
+                "additionalProperties": false,
+                "properties": {
+                    "id": {"type": "string", "pattern": "^F[0-9]+$"},
+                    "edits": {"type": "array", "minItems": 1, "items": {
+                        "type": "object",
+                        "required": ["file", "old", "new"],
+                        "additionalProperties": false,
+                        "properties": {
+                            "file": {"type": "string", "minLength": 1},
+                            "old": {"type": "string", "minLength": 1},
+                            "new": {"type": "string"}
+                        }
+                    }},
+                    "note": {"type": "string", "minLength": 1}
+                }
+            }},
+            "skipped": {"type": "array", "items": {
+                "type": "object",
+                "required": ["id", "reason"],
+                "additionalProperties": false,
+                "properties": {
+                    "id": {"type": "string", "pattern": "^F[0-9]+$"},
+                    "reason": {"type": "string", "minLength": 1}
+                }
+            }}
+        }
+    })
+}
+
+/// One replacement of a fix.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Edit {
+    pub file: String,
+    pub old: String,
+    pub new: String,
+}
+
+/// What the fixer proposed for one finding.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Fix {
+    pub id: String,
+    pub edits: Vec<Edit>,
+    pub note: String,
+}
+
+/// A finding the fixer did not fix.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Skip {
+    pub id: String,
+    pub reason: String,
+}
+
+/// The fixes and skips in a `fixes.json`, or why it can't be read.
+pub fn read_fixes(text: &str) -> Result<(Vec<Fix>, Vec<Skip>), String> {
+    #[derive(Deserialize)]
+    struct File {
+        fixes: Vec<Fix>,
+        skipped: Vec<Skip>,
+    }
+    serde_json::from_str::<File>(text)
+        .map(|f| (f.fixes, f.skipped))
+        .map_err(|e| e.to_string())
+}
+
+/// What became of the fix for one finding.
+#[derive(Debug, Clone, Serialize)]
+pub struct FixResult {
+    pub id: String,
+    /// What the fixer said the fix does, or why it skipped it.
+    pub note: String,
+    /// The patch, when it applies to the head.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub patch: Option<String>,
+    /// Why there is no patch: skipped, or the edits don't apply.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+}
+
+/// Applies `edit` to `text`: its `old` must be there exactly once. A file
+/// with Windows line ends takes edits written with `\n`.
+pub fn apply_edit(text: &str, edit: &Edit) -> Result<String, String> {
+    let mut old = edit.old.clone();
+    let mut new = edit.new.clone();
+    if text.matches(&old).count() == 0 && text.contains("\r\n") && !old.contains('\r') {
+        old = old.replace('\n', "\r\n");
+        new = new.replace('\n', "\r\n");
+    }
+    match text.matches(&old).count() {
+        1 => Ok(text.replacen(&old, &new, 1)),
+        0 => Err(format!(
+            "{}: the text to replace is not in the file",
+            edit.file
+        )),
+        n => Err(format!(
+            "{}: the text to replace is there {n} times; it must be there once",
+            edit.file
+        )),
+    }
+}
+
+/// Turns fixes into patches against `head`, each checked with
+/// `git apply --check`, and one patch with every fix that applies on top of
+/// the others. `scratch` is an empty folder to work in.
+pub fn build_patches(
+    repo: &Path,
+    head: &str,
+    fixes: &[Fix],
+    scratch: &Path,
+) -> Result<(Vec<FixResult>, Option<String>), Box<dyn Error>> {
+    let mut results = Vec::new();
+    let mut originals: std::collections::BTreeMap<String, String> = Default::default();
+    let mut together: std::collections::BTreeMap<String, String> = Default::default();
+    for fix in fixes {
+        let mut changed: std::collections::BTreeMap<String, String> = Default::default();
+        let mut problem = None;
+        for edit in &fix.edits {
+            if !habitat_core::definition::valid_export(&edit.file) {
+                problem = Some(format!("{}: not a path inside the repository", edit.file));
+                break;
+            }
+            let current = match changed.get(&edit.file) {
+                Some(text) => text.clone(),
+                None => match file_at(repo, head, &edit.file, &mut originals) {
+                    Ok(text) => text,
+                    Err(why) => {
+                        problem = Some(why);
+                        break;
+                    }
+                },
+            };
+            match apply_edit(&current, edit) {
+                Ok(text) => {
+                    changed.insert(edit.file.clone(), text);
+                }
+                Err(why) => {
+                    problem = Some(why);
+                    break;
+                }
+            }
+        }
+        let patch = match problem {
+            Some(_) => None,
+            None => {
+                let patch = diff(&originals, &changed, scratch)?;
+                match check(repo, head, &patch, scratch) {
+                    Ok(()) => Some(patch),
+                    Err(why) => {
+                        problem = Some(format!("the patch does not apply: {why}"));
+                        None
+                    }
+                }
+            }
+        };
+        if patch.is_some() {
+            let mut next = together.clone();
+            let mut fits = true;
+            for edit in &fix.edits {
+                let current = next
+                    .get(&edit.file)
+                    .cloned()
+                    .unwrap_or_else(|| originals[&edit.file].clone());
+                match apply_edit(&current, edit) {
+                    Ok(text) => {
+                        next.insert(edit.file.clone(), text);
+                    }
+                    Err(_) => {
+                        fits = false;
+                        break;
+                    }
+                }
+            }
+            if fits {
+                together = next;
+            } else {
+                problem = Some("it overlaps an earlier fix; apply it alone".into());
+            }
+        }
+        results.push(FixResult {
+            id: fix.id.clone(),
+            note: fix.note.clone(),
+            patch,
+            problem,
+        });
+    }
+    let combined = if together.is_empty() {
+        None
+    } else {
+        let patch = diff(&originals, &together, scratch)?;
+        check(repo, head, &patch, scratch).ok().map(|()| patch)
+    };
+    Ok((results, combined))
+}
+
+fn file_at(
+    repo: &Path,
+    head: &str,
+    file: &str,
+    originals: &mut std::collections::BTreeMap<String, String>,
+) -> Result<String, String> {
+    if let Some(text) = originals.get(file) {
+        return Ok(text.clone());
+    }
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["show", &format!("{head}:{file}")])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("can't run git: {e}"))?;
+    if !output.status.success() {
+        return Err(format!("{file}: not a file at the head"));
+    }
+    let text = String::from_utf8(output.stdout).map_err(|_| format!("{file}: not text"))?;
+    originals.insert(file.to_owned(), text.clone());
+    Ok(text)
+}
+
+/// A patch from `originals` to `changed`, with `a/` and `b/` paths.
+fn diff(
+    originals: &std::collections::BTreeMap<String, String>,
+    changed: &std::collections::BTreeMap<String, String>,
+    scratch: &Path,
+) -> Result<String, Box<dyn Error>> {
+    let mut patch = String::new();
+    for (file, text) in changed {
+        let _ = std::fs::remove_dir_all(scratch);
+        for (side, content) in [("a", &originals[file]), ("b", text)] {
+            let path = scratch.join(side).join(file);
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir)?;
+            }
+            std::fs::write(&path, content)?;
+        }
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(scratch)
+            .args([
+                "-c",
+                "core.autocrlf=false",
+                "diff",
+                "--no-index",
+                "--no-color",
+                "--no-ext-diff",
+                "--src-prefix=",
+                "--dst-prefix=",
+                "--",
+                &format!("a/{file}"),
+                &format!("b/{file}"),
+            ])
+            .stdin(Stdio::null())
+            .output()?;
+        patch.push_str(&String::from_utf8_lossy(&output.stdout));
+    }
+    let _ = std::fs::remove_dir_all(scratch);
+    Ok(patch)
+}
+
+/// Whether `patch` applies to `head`, checked in an index of its own: the
+/// working tree and the repository's index are not touched.
+fn check(repo: &Path, head: &str, patch: &str, scratch: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(scratch).map_err(|e| e.to_string())?;
+    let index = scratch.join("index");
+    let file = scratch.join("fix.patch");
+    std::fs::write(&file, patch).map_err(|e| e.to_string())?;
+    let run = |args: &[&std::ffi::OsStr]| {
+        Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(args)
+            .env("GIT_INDEX_FILE", &index)
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| e.to_string())
+    };
+    let read = run(&["read-tree".as_ref(), head.as_ref()])?;
+    let result = if !read.status.success() {
+        Err(String::from_utf8_lossy(&read.stderr).trim().to_owned())
+    } else {
+        let applied = run(&[
+            "apply".as_ref(),
+            "--cached".as_ref(),
+            "--check".as_ref(),
+            file.as_os_str(),
+        ])?;
+        if applied.status.success() {
+            Ok(())
+        } else {
+            Err(String::from_utf8_lossy(&applied.stderr).trim().to_owned())
+        }
+    };
+    let _ = std::fs::remove_dir_all(scratch);
+    result
 }
 
 /// The schema of `verdicts.json`.
@@ -275,6 +582,19 @@ fn valid_role(name: &str) -> bool {
         && name
             .chars()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
+/// Four hex digits that tell apart reviews of the same commits: FNV-1a over
+/// `parts`.
+fn fingerprint(parts: &[&str]) -> String {
+    let mut hash: u32 = 0x811c_9dc5;
+    for part in parts {
+        for byte in part.bytes().chain([0]) {
+            hash ^= u32::from(byte);
+            hash = hash.wrapping_mul(0x0100_0193);
+        }
+    }
+    format!("{:04x}", hash & 0xffff)
 }
 
 /// Text written by people, made safe for a definition: `{{` would be read
@@ -515,14 +835,22 @@ pub fn review(root: &Path, request: Request) -> Result<ExitCode, Box<dyn Error>>
         instructions.push(text);
     }
     let verifier = config.verifier.unwrap_or_default();
+    let fixer = config.fixer.unwrap_or_default();
+    let fixing = fixer.enabled.unwrap_or(true);
     let total = request
         .budget
         .or(config.budget_usd)
         .unwrap_or(DEFAULT_BUDGET_USD);
 
-    // The agent that holds the budget: one per base and head, so running
-    // the same review again resumes it.
-    let name = format!("review-{}-{}", short(&head), short(&base));
+    // The agent that holds the budget: one per base, head, settings and
+    // mind, so running the same review again resumes it, and another mind
+    // or other settings make a new one.
+    let digest = fingerprint(&[
+        config_text.as_deref().unwrap_or(""),
+        request.mind.as_deref().unwrap_or(""),
+        &request.budget.map(|b| b.to_string()).unwrap_or_default(),
+    ]);
+    let name = format!("review-{}-{}-{digest}", short(&head), short(&base));
     let change = Change {
         repo: &repo,
         base: &base,
@@ -539,9 +867,29 @@ pub fn review(root: &Path, request: Request) -> Result<ExitCode, Box<dyn Error>>
         short(&base),
         stat.trim_end()
     );
+    let children = reviewers.len() as u32 + 2;
     let mut parent = match History::open(root, &name) {
-        Ok(history) => {
+        Ok(mut history) => {
             println!("Resuming `{name}`: what is done is not done again.");
+            let mut grants = Grants::open(&crate::grants_path(root))?;
+            let id = history.manifest()?.agent_id.0;
+            if let Some((most, depth)) = grants.spawn_of(&id)
+                && most < children
+            {
+                grants.revoke(
+                    &mut history,
+                    Some(&[Permission::Spawn {
+                        children: most,
+                        depth,
+                    }]),
+                    "the review needs more agents",
+                )?;
+                grants.grant(
+                    &mut history,
+                    &[Permission::Spawn { children, depth: 1 }],
+                    &crate::host_label(),
+                )?;
+            }
             history
         }
         Err(_) => {
@@ -561,10 +909,7 @@ pub fn review(root: &Path, request: Request) -> Result<ExitCode, Box<dyn Error>>
                 &mut history,
                 &[
                     Permission::folder(&repo, false)?,
-                    Permission::Spawn {
-                        children: reviewers.len() as u32 + 1,
-                        depth: 1,
-                    },
+                    Permission::Spawn { children, depth: 1 },
                 ],
                 &crate::host_label(),
             )?;
@@ -652,7 +997,7 @@ pub fn review(root: &Path, request: Request) -> Result<ExitCode, Box<dyn Error>>
                 &change.fill(VERIFIER),
             ),
             mind,
-            budget_usd: left,
+            budget_usd: if fixing { left / 2.0 } else { left },
             files: vec![
                 "diff.patch".into(),
                 "candidates.json".into(),
@@ -673,7 +1018,7 @@ pub fn review(root: &Path, request: Request) -> Result<ExitCode, Box<dyn Error>>
         }
     }
 
-    let summary = Summary {
+    let mut summary = Summary {
         repo: repo.display().to_string(),
         base: request.base.clone(),
         base_sha: base.clone(),
@@ -681,10 +1026,97 @@ pub fn review(root: &Path, request: Request) -> Result<ExitCode, Box<dyn Error>>
         head_sha: head.clone(),
         candidates,
         verdicts,
-        agents,
+        agents: Vec::new(),
+        fixes: Vec::new(),
     };
+    let kept: Vec<Value> = summary
+        .shown()
+        .iter()
+        .map(|j| {
+            let mut value = serde_json::to_value(j.candidate).unwrap_or_default();
+            value["severity"] = json!(j.severity);
+            value
+        })
+        .collect();
+    let mut combined = None;
+    if fixing && !kept.is_empty() {
+        std::fs::write(
+            workspace.join("kept.json"),
+            serde_json::to_string_pretty(&json!({"findings": kept}))?,
+        )?;
+        let records = parent.records()?;
+        let left = parent.manifest()?.limits.budget_usd - history::set_aside_usd(&records);
+        let mind = fixer.mind.clone().unwrap_or_else(|| mind.clone());
+        let role = Role {
+            role: "fixer".into(),
+            name: format!("{name}-fixer"),
+            definition: change.definition(
+                "fixer",
+                &format!(
+                    "Write the smallest fix for each finding kept about {}",
+                    short(&head)
+                ),
+                "fixes.json has a fix or a reason to skip for every finding in kept.json",
+                &mind,
+                fixer.max_steps.unwrap_or(80),
+                "fixes.json",
+                &fixes_schema(),
+                &change.fill(FIXER),
+            ),
+            mind,
+            budget_usd: left,
+            files: vec!["diff.patch".into(), "kept.json".into()],
+        };
+        if left <= 0.0 && History::open(root, &role.name).is_err() {
+            println!("  fixer: no budget left; no fixes are proposed");
+        } else {
+            run_roles(root, &mut parent, std::slice::from_ref(&role), "fixer")?;
+            let (report, file) = gather(root, &mut parent, &role, "fixes.json")?;
+            match file.map(|text| read_fixes(&text)) {
+                Some(Ok((fixes, skipped))) => {
+                    let ids: Vec<String> = summary
+                        .shown()
+                        .iter()
+                        .map(|j| j.candidate.id.clone())
+                        .collect();
+                    let fixes: Vec<Fix> =
+                        fixes.into_iter().filter(|f| ids.contains(&f.id)).collect();
+                    let (mut results, together) =
+                        build_patches(&repo, &head, &fixes, &workspace.join(".fix"))?;
+                    for skip in skipped.into_iter().filter(|s| ids.contains(&s.id)) {
+                        if !results.iter().any(|r| r.id == skip.id) {
+                            results.push(FixResult {
+                                id: skip.id,
+                                note: skip.reason,
+                                patch: None,
+                                problem: Some("skipped".into()),
+                            });
+                        }
+                    }
+                    println!(
+                        "  fixer: {} of {} fix(es) apply to the head",
+                        results.iter().filter(|r| r.patch.is_some()).count(),
+                        ids.len()
+                    );
+                    summary.fixes = results;
+                    combined = together;
+                }
+                Some(Err(why)) => println!("  fixer: fixes.json can't be read: {why}"),
+                None => println!("  fixer: {}", report.outcome),
+            }
+            agents.push(report);
+        }
+    }
+    summary.agents = agents;
     let out = request.out.clone().unwrap_or_else(|| workspace.clone());
     std::fs::create_dir_all(&out)?;
+    let patch_path = out.join("fixes.patch");
+    match &combined {
+        Some(patch) => std::fs::write(&patch_path, patch)?,
+        None => {
+            let _ = std::fs::remove_file(&patch_path);
+        }
+    }
     std::fs::write(out.join("REVIEW.md"), summary.markdown())?;
     std::fs::write(
         out.join("review.json"),
@@ -696,6 +1128,13 @@ pub fn review(root: &Path, request: Request) -> Result<ExitCode, Box<dyn Error>>
     }
     println!("Report: {}", out.join("REVIEW.md").display());
     println!("        {}", out.join("review.json").display());
+    if combined.is_some() {
+        println!(
+            "Fixes:  {}  (apply them with `git apply {}`)",
+            patch_path.display(),
+            patch_path.display()
+        );
+    }
     Ok(ExitCode::SUCCESS)
 }
 
@@ -874,6 +1313,8 @@ pub struct Summary {
     /// `None` when the verifier did not run or left nothing readable.
     pub verdicts: Option<Vec<Verdict>>,
     pub agents: Vec<AgentReport>,
+    /// What the fixer proposed for the findings shown.
+    pub fixes: Vec<FixResult>,
 }
 
 /// A candidate with what became of it.
@@ -989,6 +1430,22 @@ impl Summary {
             if let Some(suggestion) = &f.suggestion {
                 md.push_str(&format!("\n**Suggestion:** {suggestion}\n"));
             }
+            if let Some(fix) = self.fixes.iter().find(|x| x.id == c.id) {
+                match (&fix.patch, &fix.problem) {
+                    (Some(patch), _) => md.push_str(&format!(
+                        "\n**Fix:** {}\n\n```diff\n{}```\n",
+                        fix.note, patch
+                    )),
+                    (None, Some(problem)) if problem == "skipped" => {
+                        md.push_str(&format!("\n**Fix:** skipped: {}\n", fix.note));
+                    }
+                    (None, problem) => md.push_str(&format!(
+                        "\n**Fix:** none that applies ({}). The fixer proposed: {}\n",
+                        problem.as_deref().unwrap_or("it does not apply"),
+                        fix.note
+                    )),
+                }
+            }
             md.push_str(&format!(
                 "\n_Rule: {}. Found by: {}. {}_\n",
                 f.rule,
@@ -1041,6 +1498,11 @@ impl Summary {
             let mut value = serde_json::to_value(j.candidate).unwrap_or_default();
             value["severity"] = json!(j.severity);
             value["found_by"] = json!(j.found_by);
+            value["fix"] = self
+                .fixes
+                .iter()
+                .find(|x| x.id == j.candidate.id)
+                .map_or(Value::Null, |x| serde_json::to_value(x).unwrap_or_default());
             value["verdict"] = match j.verdict {
                 Some(v) => {
                     json!({"keep": v.keep, "reason": v.reason, "duplicate_of": v.duplicate_of})
@@ -1147,6 +1609,7 @@ mod tests {
                 spent_usd: 0.0123,
                 seconds: 42,
             }],
+            fixes: Vec::new(),
         };
         assert_eq!(
             summary.headline(),
@@ -1204,6 +1667,7 @@ mod tests {
                 },
             ]),
             agents: Vec::new(),
+            fixes: Vec::new(),
         };
         let md = summary.markdown();
         assert!(md.contains("Found by: rules, security."), "{md}");
@@ -1218,8 +1682,125 @@ mod tests {
     }
 
     #[test]
+    fn fixes_become_patches_that_apply_to_the_head() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args([
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@t",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "core.autocrlf=false",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        git(&["init", "-q"]);
+        std::fs::write(
+            repo.join("src/price.py"),
+            "def unit(total, n):\n    return total / n\n\n\ndef tax(x):\n    return x * 16\n",
+        )
+        .unwrap();
+        std::fs::write(repo.join("win.txt"), "one\r\ntwo\r\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "first"]);
+        let head = git(&["rev-parse", "HEAD"]);
+        let edit = |file: &str, old: &str, new: &str| Edit {
+            file: file.into(),
+            old: old.into(),
+            new: new.into(),
+        };
+        let fix = |id: &str, edits: Vec<Edit>| Fix {
+            id: id.into(),
+            edits,
+            note: format!("fix {id}"),
+        };
+        let fixes = vec![
+            fix(
+                "F1",
+                vec![edit(
+                    "src/price.py",
+                    "    return total / n\n",
+                    "    if n == 0:\n        return 0\n    return total / n\n",
+                )],
+            ),
+            fix("F2", vec![edit("src/price.py", "x * 16", "x * 0.16")]),
+            fix("F3", vec![edit("src/price.py", "not there", "x")]),
+            fix("F4", vec![edit("src/price.py", "return", "yield")]),
+            fix("F5", vec![edit("src/price.py", "x * 16", "x * 0.15")]),
+            fix("F6", vec![edit("win.txt", "two\n", "2\n")]),
+            fix("F7", vec![edit("../outside", "a", "b")]),
+        ];
+        let scratch = dir.path().join("scratch");
+        let (results, together) = build_patches(&repo, &head, &fixes, &scratch).unwrap();
+        let by = |id: &str| results.iter().find(|r| r.id == id).unwrap();
+        assert!(
+            by("F1")
+                .patch
+                .as_deref()
+                .unwrap()
+                .contains("+    if n == 0:")
+        );
+        assert!(
+            by("F1")
+                .patch
+                .as_deref()
+                .unwrap()
+                .starts_with("diff --git a/src/price.py b/src/price.py")
+        );
+        assert!(by("F2").patch.is_some());
+        assert!(
+            by("F3")
+                .problem
+                .as_deref()
+                .unwrap()
+                .contains("not in the file")
+        );
+        assert!(by("F4").problem.as_deref().unwrap().contains("2 times"));
+        assert!(by("F5").patch.is_some(), "applies alone");
+        assert!(
+            by("F5")
+                .problem
+                .as_deref()
+                .unwrap()
+                .contains("overlaps an earlier fix")
+        );
+        assert!(by("F6").patch.as_deref().unwrap().contains("+2\r"));
+        assert!(
+            by("F7")
+                .problem
+                .as_deref()
+                .unwrap()
+                .contains("not a path inside")
+        );
+        let together = together.unwrap();
+        assert!(together.contains("x * 0.16") && !together.contains("x * 0.15"));
+        assert!(!scratch.exists(), "the scratch folder is cleaned up");
+        assert_eq!(
+            git(&["status", "--porcelain"]),
+            "",
+            "the working tree is untouched"
+        );
+    }
+
+    #[test]
     fn the_schemas_are_valid_and_hold_the_files() {
-        for schema in [findings_schema(), verdicts_schema()] {
+        for schema in [findings_schema(), verdicts_schema(), fixes_schema()] {
             habitat_runtime::verify::check_schema(&schema).unwrap();
         }
         let good = r#"{"findings": [{"rule": "bug", "title": "t", "severity": "high", "file": "a.py",
