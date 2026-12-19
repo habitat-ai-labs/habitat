@@ -83,6 +83,9 @@ pub struct AgentDefinition {
     /// How many times in a row the checks may fail before the agent is
     /// blocked (`verify_attempts`, default 3).
     pub verify_attempts: Option<u32>,
+    /// The JSON Schema a `schema:` check holds a file to (`output_schema`).
+    /// It lives in the definition, out of the agent's reach.
+    pub output_schema: Option<serde_json::Value>,
     /// The author's prompt: everything after the frontmatter.
     pub body: String,
 }
@@ -95,6 +98,9 @@ pub enum Check {
     /// `run: COMMAND`: a command, run in the agent's body from its
     /// workspace, exits with 0.
     Run(String),
+    /// `schema: PATH`: a file in the workspace is JSON that matches the
+    /// definition's `output_schema`.
+    Schema(String),
 }
 
 impl Check {
@@ -108,7 +114,7 @@ impl Check {
             return Err(format!("`{item}`: says what to check after `{kind}:`"));
         }
         match kind {
-            "file" => {
+            "file" | "schema" => {
                 // The same rule on every system, wherever the definition was
                 // written: `\` is a separator too, and `C:` a drive.
                 let outside = arg.starts_with(['/', '\\'])
@@ -119,10 +125,16 @@ impl Check {
                         "`{arg}`: a path inside the workspace, such as report.md"
                     ));
                 }
-                Ok(Check::File(arg.to_owned()))
+                Ok(if kind == "file" {
+                    Check::File(arg.to_owned())
+                } else {
+                    Check::Schema(arg.to_owned())
+                })
             }
             "run" => Ok(Check::Run(arg.to_owned())),
-            _ => Err(format!("`{item}`: expected `file: PATH` or `run: COMMAND`")),
+            _ => Err(format!(
+                "`{item}`: expected `file: PATH`, `run: COMMAND` or `schema: PATH`"
+            )),
         }
     }
 }
@@ -132,6 +144,7 @@ impl std::fmt::Display for Check {
         match self {
             Check::File(path) => write!(f, "{path} exists"),
             Check::Run(command) => write!(f, "`{command}` passes"),
+            Check::Schema(path) => write!(f, "{path} matches the output schema"),
         }
     }
 }
@@ -161,6 +174,7 @@ pub const KEYS: &[&str] = &[
     "exports",
     "verify",
     "verify_attempts",
+    "output_schema",
 ];
 
 #[derive(Debug, Clone, PartialEq)]
@@ -230,6 +244,16 @@ impl AgentDefinition {
                         ));
                     }
                     def.verify = Some(checks);
+                }
+                "output_schema" => {
+                    let schema: serde_json::Value = serde_json::from_str(&text()?)
+                        .map_err(|e| bad(&format!("expected a JSON Schema in JSON: {e}")))?;
+                    if !(schema.is_object() || schema.is_boolean()) {
+                        return Err(bad(
+                            "expected a JSON Schema: an object such as {\"type\": \"object\"}",
+                        ));
+                    }
+                    def.output_schema = Some(schema);
                 }
                 "verify_attempts" => {
                     def.verify_attempts = Some(
@@ -318,6 +342,16 @@ impl AgentDefinition {
                     )));
                 }
             }
+        }
+        let wants_schema = def
+            .verify
+            .iter()
+            .flatten()
+            .any(|c| matches!(c, Check::Schema(_)));
+        if wants_schema && def.output_schema.is_none() {
+            return Err(CoreError::Corrupt(
+                "frontmatter `verify`: a `schema:` check needs `output_schema`, the JSON Schema the file must match".into(),
+            ));
         }
         Ok(def)
     }
@@ -606,6 +640,44 @@ mod tests {
         let windows = AgentDefinition::parse("\u{feff}---\r\ngoal: g\r\n---\r\nbody\r\n").unwrap();
         assert_eq!(windows.goal.as_deref(), Some("g"));
         assert_eq!(windows.body, "body");
+    }
+
+    #[test]
+    fn a_schema_check_holds_a_file_to_the_output_schema() {
+        let def = AgentDefinition::parse(
+            "---\nverify:\n  - schema: findings.json\noutput_schema: |\n  {\"type\": \"object\",\n   \"required\": [\"findings\"]}\n---\n",
+        )
+        .unwrap();
+        assert_eq!(
+            def.verify,
+            Some(vec![Check::Schema("findings.json".into())])
+        );
+        assert_eq!(
+            def.output_schema,
+            Some(serde_json::json!({"type": "object", "required": ["findings"]}))
+        );
+        assert_eq!(
+            Check::Schema("findings.json".into()).to_string(),
+            "findings.json matches the output schema"
+        );
+        for (text, expected) in [
+            (
+                "---\nverify:\n  - schema: out.json\n---\n",
+                "needs `output_schema`",
+            ),
+            (
+                "---\nverify:\n  - schema: ../out.json\noutput_schema: {}\n---\n",
+                "inside the workspace",
+            ),
+            (
+                "---\noutput_schema: {type: object}\n---\n",
+                "JSON Schema in JSON",
+            ),
+            ("---\noutput_schema: 3\n---\n", "an object such as"),
+        ] {
+            let err = AgentDefinition::parse(text).unwrap_err().to_string();
+            assert!(err.contains(expected), "{text}: {err}");
+        }
     }
 
     #[test]

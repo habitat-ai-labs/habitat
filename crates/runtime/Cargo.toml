@@ -17,6 +17,8 @@ ureq.workspace = true
 serde.workspace = true
 sha2.workspace = true
 serde_json.workspace = true
+# No remote or file references: a schema is checked with what it holds.
+jsonschema = { version = "0.66", default-features = false }
 thiserror.workspace = true
 
 [dev-dependencies]

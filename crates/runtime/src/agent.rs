@@ -790,9 +790,68 @@ mod tests {
                 checks,
                 attempts: 2,
                 shell,
+                schema: None,
             }),
             ..AgentConfig::default()
         }
+    }
+
+    #[test]
+    fn a_file_must_match_the_output_schema() {
+        use habitat_core::definition::Check;
+        let root = tempfile::tempdir().unwrap();
+        let mut config = checked(vec![Check::Schema("findings.json".into())], None);
+        config.verify.as_mut().unwrap().schema = Some(json!({
+            "type": "object",
+            "required": ["findings"],
+            "properties": {"findings": {"type": "array", "items": {
+                "type": "object",
+                "required": ["file", "severity"],
+                "properties": {"severity": {"enum": ["high", "medium", "low"]}}
+            }}}
+        }));
+        let finish = || vec![(FINISH, json!({"summary": "done"}))];
+        let workspace = root.path().join("worker/workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let write = |text: &str| std::fs::write(workspace.join("findings.json"), text).unwrap();
+
+        write(r#"{"findings": [{"file": "a.rs", "severity": "urgent"}, {"severity": "low"}]}"#);
+        let mind = Scripted::new(vec![finish(), finish()]);
+        let mut runner = Runner::new(agent(root.path())).unwrap();
+        let err = run(&mut runner, &mind, &spec(), &[], &config, &mut |_| {}).unwrap_err();
+        let why = err.to_string();
+        assert!(
+            why.contains("findings.json matches the output schema"),
+            "{why}"
+        );
+        assert!(why.contains("/findings/0/severity"), "{why}");
+        assert!(
+            why.contains("/findings/1") && why.contains("\"file\""),
+            "{why}"
+        );
+        assert!(
+            mind.seen.borrow()[0].tools.iter().any(|t| t.name == FINISH
+                && t.description.contains("The output schema (JSON Schema): {"))
+        );
+        drop(runner);
+
+        write("not json");
+        let mind = Scripted::new(vec![finish(), finish()]);
+        let mut runner = Runner::new(History::open(root.path(), "worker").unwrap()).unwrap();
+        let err = run(&mut runner, &mind, &spec(), &[], &config, &mut |_| {}).unwrap_err();
+        assert!(err.to_string().contains("not valid JSON"), "{err}");
+        drop(runner);
+
+        write(r#"{"findings": [{"file": "a.rs", "severity": "high"}]}"#);
+        let mind = Scripted::new(vec![finish()]);
+        let mut runner = Runner::new(History::open(root.path(), "worker").unwrap()).unwrap();
+        let end = run(&mut runner, &mind, &spec(), &[], &config, &mut |_| {}).unwrap();
+        assert_eq!(
+            end,
+            AgentEnd::Finished {
+                summary: "done".into()
+            }
+        );
     }
 
     #[test]
