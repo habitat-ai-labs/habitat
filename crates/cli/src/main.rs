@@ -105,9 +105,10 @@ enum Command {
         inputs: Vec<String>,
     },
     /// Review a change to a git repository with agents: reviewers side by
-    /// side, then a verifier that keeps or drops each finding. Settings come
-    /// from .habitat/review/review.toml at the base commit. Running it again
-    /// resumes it. Writes REVIEW.md and review.json.
+    /// side, a verifier that keeps or drops each finding, and a fixer that
+    /// proposes a patch for each one kept. Settings come from
+    /// .habitat/review/review.toml at the base commit. Running it again
+    /// resumes it. Writes REVIEW.md, review.json and fixes.patch.
     Review {
         /// The branch or commit the change goes into.
         #[arg(long, default_value = "main")]
@@ -125,8 +126,8 @@ enum Command {
         /// Dollars for the whole review (default: the settings', else 1).
         #[arg(long)]
         budget: Option<f64>,
-        /// Where to write REVIEW.md and review.json (default: the review
-        /// agent's workspace).
+        /// Where to write REVIEW.md, review.json and fixes.patch (default:
+        /// the review agent's workspace).
         #[arg(long, value_name = "DIR")]
         out: Option<PathBuf>,
     },
@@ -3844,7 +3845,21 @@ fn lock_run(history: &History) -> Result<std::fs::File, Box<dyn Error>> {
         .truncate(false)
         .write(true)
         .open(history.dir().join("run.lock"))?;
-    match file.try_lock() {
+    // Others hold the lock for an instant too: the daemon checking whether a
+    // run is going (`tree::running_now`), or a program this process starts
+    // that inherits it until it begins. Only a lock still held after a
+    // moment is a run.
+    let mut tries = 0;
+    let locked = loop {
+        match file.try_lock() {
+            Err(std::fs::TryLockError::WouldBlock) if tries < 20 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            other => break other,
+        }
+    };
+    match locked {
         Ok(()) => Ok(file),
         Err(std::fs::TryLockError::WouldBlock) => Err(format!(
             "`{}` is already running (in another terminal or the daemon)",
