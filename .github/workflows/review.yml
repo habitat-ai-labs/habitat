@@ -1,20 +1,3 @@
-# Reviews pull requests with `habitat review`, and posts the report as one
-# comment that each new review updates.
-#
-# - Runs for pull requests by owners, members and collaborators. For anyone
-#   else, a maintainer adds the `habitat-review` label; a new push needs the
-#   label again (remove it and add it back).
-# - `pull_request_target` runs this file and the review settings as they are
-#   on the base branch, never the pull request's. The pull request's code is
-#   only read, as git objects: nothing from it runs.
-# - The model key goes only to the review step; the GitHub token only to the
-#   step that comments.
-#
-# Needs a repository secret OPENROUTER_API_KEY (Settings > Secrets and
-# variables > Actions), and, in a public repository, an Actions policy that
-# allows `pull_request_target` for this file (Settings > Actions > Policies).
-# Guide: docs/guides/reviewing-code.md
-
 name: Review
 
 on:
@@ -26,8 +9,8 @@ permissions:
   pull-requests: write
 
 concurrency:
-  group: review-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
+  group: habitat-review-spending
+  queue: max
 
 jobs:
   review:
@@ -39,68 +22,16 @@ jobs:
       )
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    env:
-      BASE_SHA: ${{ github.event.pull_request.base.sha }}
-      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-      PR: ${{ github.event.pull_request.number }}
+
     steps:
-      - name: Check out the base branch
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.pull_request.base.sha }}
           fetch-depth: 0
           persist-credentials: false
-
-      - name: Fetch the pull request's commits, without checking them out
-        run: git fetch --no-tags origin "+refs/pull/$PR/head:refs/remotes/pr/head"
-
-      - name: Install Habitat
-        env:
-          HABITAT_NO_SETUP: "1"
-          HABITAT_VERSION: v0.9.3
-        run: |
-          curl -fsSL "https://raw.githubusercontent.com/habitat-ai-labs/habitat/$HABITAT_VERSION/docs/install.sh" -o "$RUNNER_TEMP/install-habitat.sh"
-          sh "$RUNNER_TEMP/install-habitat.sh"
-          test "$("$HOME/.local/bin/habitat" --version)" = "habitat ${HABITAT_VERSION#v}"
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-
-      - name: Review
-        env:
-          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
-        run: |
-          habitat --version
-          habitat review --base "$BASE_SHA" --head "$HEAD_SHA" --out review
-
-      - name: Comment on the pull request
-        if: always() && hashFiles('review/REVIEW.md') != ''
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: |
-          marker='<!-- habitat-review -->'
-          python3 - <<'PY'
-          import os
-          report = open("review/REVIEW.md", encoding="utf-8").read()
-          if len(report) > 60000:
-              report = report[:60000] + "\n\n(The report is longer: the whole of it is in the run's files.)"
-          head, run = os.environ["HEAD_SHA"][:8], os.environ["RUN_URL"]
-          with open("comment.md", "w", encoding="utf-8") as out:
-              out.write(f"<!-- habitat-review -->\n{report}\n\n---\n"
-                        f"Reviewed {head} with [Habitat](https://github.com/habitat-ai-labs/habitat). "
-                        f"The report, review.json and fixes.patch are in the [run's files]({run}).\n")
-          PY
-          id=$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR/comments" --paginate \
-                 --jq ".[] | select(.body | startswith(\"$marker\")) | .id" | head -n 1)
-          if [ -n "$id" ]; then
-            gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$id" -F body=@comment.md >/dev/null
-          else
-            gh api -X POST "repos/$GITHUB_REPOSITORY/issues/$PR/comments" -F body=@comment.md >/dev/null
-          fi
-
-      - name: Keep the review's files
-        if: always()
-        uses: actions/upload-artifact@v4
+      # Run the Action from the trusted base, even before a release exists.
+      - uses: ./
         with:
-          name: review
-          path: review/
-          if-no-files-found: ignore
+          version: source
+          github-token: ${{ github.token }}
+          openrouter-api-key: ${{ secrets.OPENROUTER_API_KEY }}

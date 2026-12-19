@@ -1,0 +1,100 @@
+name: Habitat PR review
+description: Review an authorized GitHub pull request with Habitat and publish verified findings.
+inputs:
+  github-token:
+    description: Workflow GITHUB_TOKEN with pull-requests write and contents read
+    required: true
+  openrouter-api-key:
+    description: OpenRouter key for the review agents
+    required: true
+  model:
+    description: Override the default mind in the base branch review settings
+    required: false
+    default: ''
+  budget:
+    description: Requested USD per review, subject to the base branch limits
+    required: false
+    default: ''
+  incremental:
+    description: Review new pushes since the last completed review
+    default: 'true'
+  inline-comments:
+    description: Post verified inline comments in addition to the summary
+    default: 'true'
+  version:
+    description: Habitat release tag or source to build the trusted Action checkout
+    default: v0.10.0
+runs:
+  using: composite
+  steps:
+    - name: Check the event and trusted checkout
+      shell: bash
+      env:
+        BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        ASSOCIATION: ${{ github.event.pull_request.author_association }}
+        EVENT_ACTION: ${{ github.event.action }}
+        LABEL: ${{ github.event.label.name }}
+        DRAFT: ${{ github.event.pull_request.draft }}
+      run: |
+        set -euo pipefail
+        [[ "$GITHUB_EVENT_NAME" == pull_request_target && "$DRAFT" == false ]]
+        [[ "$(git rev-parse HEAD)" == "$BASE_SHA" ]]
+        if [[ "$EVENT_ACTION" == labeled ]]; then
+          [[ "$LABEL" == habitat-review ]]
+        else
+          [[ "$EVENT_ACTION" =~ ^(opened|synchronize|reopened|ready_for_review)$ ]]
+          [[ "$ASSOCIATION" =~ ^(OWNER|MEMBER|COLLABORATOR)$ ]]
+        fi
+    - name: Prepare Habitat
+      shell: bash
+      env:
+        VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        work=$(mktemp -d "$RUNNER_TEMP/habitat.XXXXXXXX")
+        echo "HABITAT_REVIEW_DIR=$work" >> "$GITHUB_ENV"
+        if [[ "$VERSION" == source ]]; then
+          cargo build --manifest-path "$GITHUB_ACTION_PATH/Cargo.toml" --locked -p habitat-ai --target-dir "$work/build"
+          cp "$work/build/debug/habitat" "$work/habitat"
+        else
+          [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          HABITAT_NO_SETUP=1 HABITAT_VERSION="$VERSION" HABITAT_INSTALL_DIR="$work" sh "$GITHUB_ACTION_PATH/docs/install.sh"
+          test "$("$work/habitat" --version)" = "habitat ${VERSION#v}"
+        fi
+    - name: Fetch the PR as git objects
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        PR: ${{ github.event.pull_request.number }}
+        HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      run: |
+        set -euo pipefail
+        git -c credential.helper= -c 'credential.helper=!gh auth git-credential' fetch --no-tags --no-recurse-submodules origin "+refs/pull/$PR/head:refs/remotes/pr/head"
+        test "$(git rev-parse refs/remotes/pr/head)" = "$HEAD_SHA"
+    - name: Review the event revision
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        OPENROUTER_API_KEY: ${{ inputs.openrouter-api-key }}
+        PR: ${{ github.event.pull_request.number }}
+        MODEL: ${{ inputs.model }}
+        BUDGET: ${{ inputs.budget }}
+        INCREMENTAL: ${{ inputs.incremental }}
+        INLINE: ${{ inputs.inline-comments }}
+      run: |
+        set -euo pipefail
+        [[ "$INCREMENTAL" =~ ^(true|false)$ && "$INLINE" =~ ^(true|false)$ ]]
+        export HABITAT_HOME="$HABITAT_REVIEW_DIR/home"
+        args=(review --pr "$PR" --actions-state --out "$HABITAT_REVIEW_DIR/report")
+        if [[ "$INCREMENTAL" == true ]]; then args+=(--incremental); fi
+        if [[ "$INLINE" == true ]]; then args+=(--post); fi
+        if [[ -n "$MODEL" ]]; then args+=(--mind "$MODEL"); fi
+        if [[ -n "$BUDGET" ]]; then args+=(--budget "$BUDGET"); fi
+        "$HABITAT_REVIEW_DIR/habitat" "${args[@]}"
+    - name: Keep the reports
+      if: always() && env.HABITAT_REVIEW_DIR != ''
+      uses: actions/upload-artifact@v4
+      with:
+        name: habitat-review-${{ github.event.pull_request.number }}-${{ github.run_attempt }}
+        path: ${{ env.HABITAT_REVIEW_DIR }}/report/
+        if-no-files-found: ignore
