@@ -2796,6 +2796,26 @@ fn run_agent(
         available.extend(habitat_runtime::host_tools::granted(body, &access, egress));
     }
     let mut body_fact = body_fact;
+    // Git repositories in granted folders, read at any commit from this
+    // machine, whatever the body.
+    let repo_access = habitat_runtime::host_tools::HostAccess {
+        agent_id: manifest.agent_id.0.clone(),
+        grants_path: grants_path(root),
+    };
+    let repo_tools = habitat_runtime::repo_tools::tools(&repo_access);
+    if !repo_tools.is_empty() {
+        let repos = habitat_runtime::repo_tools::Repos::new(&repo_access).granted();
+        body_fact.push_str(&format!(
+            " You can read these git repositories at any commit, without checking them out, with the \
+             repo.* tools: {}.",
+            repos
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+        available.extend(repo_tools);
+    }
     if let Some(source) = browser_source {
         body_fact.push_str(&format!(
             " You have a browser: {}; use the browser.* tools for pages that need JavaScript.",

@@ -10,6 +10,8 @@ agent did and what Habitat reports:
   at $0;
 - an agent that says it is done without what its checks ask for is not done;
 - the owner is told when an agent finishes, is blocked or will try again;
+- an agent reads a granted git repository at another commit without
+  checking it out;
 - a run that is killed midway is run again by the daemon;
 - a provider that is down is tried again within the run; if it stays down the
   agent waits to try again (not "working" forever), the daemon leaves it until
@@ -104,7 +106,7 @@ def main():
                               text=True, encoding="utf-8", timeout=60)
         return proc.returncode, proc.stdout + proc.stderr
 
-    def create(name, budget="0.25", extra=""):
+    def create(name, budget="0.25", extra="", tools="file.write, file.read"):
         calls.clear()
         replies.clear()
         (home / f"{name}.md").write_text(f"""---
@@ -114,7 +116,7 @@ goal: Write report.md
 done_when: report.md exists
 mind: openai/fixture
 budget_usd: {budget}
-tools: [file.write, file.read]
+tools: [{tools}]
 {extra}---
 Write report.md in the workspace, then finish.
 """, encoding="utf-8")
@@ -230,7 +232,41 @@ Write report.md in the workspace, then finish.
               manifest("killed")["state"] == "retired" and writes == 1,
               f"{writes} writes\n{out}")
 
-        # 6. The owner was told.
+        # 6. Reading a granted git repository at a commit, without checking it out.
+        code_dir = home / "code"
+        code_dir.mkdir()
+
+        def git(*args):
+            subprocess.run(["git", "-C", str(code_dir), "-c", "user.name=t", "-c", "user.email=t@t",
+                            "-c", "commit.gpgsign=false", *args], check=True, capture_output=True)
+
+        git("init", "-q", "-b", "main")
+        (code_dir / "app.py").write_text("def total(a, b):\n    return a + b\n", encoding="utf-8")
+        git("add", ".")
+        git("commit", "-q", "-m", "first")
+        git("switch", "-q", "-c", "feature")
+        (code_dir / "app.py").write_text("def total(a, b):\n    return a - b\n", encoding="utf-8")
+        git("commit", "-q", "-am", "subtract")
+        git("switch", "-q", "main")
+        create("reader", budget="1", tools="repo, file.write")
+        code, out = run("grant", "reader", "--read", str(code_dir))
+        assert code == 0, out
+        replies.extend([("repo__read", {"path": "app.py", "rev": "feature"}, 0.01),
+                        ("repo__diff", {"base": "main", "head": "feature", "files_only": True}, 0.01),
+                        finish])
+        code, out = run("run", "reader")
+        records = [json.loads(line) for line in
+                   (agents / "reader" / "log" / "000000.jsonl").read_text(encoding="utf-8").splitlines()]
+        results = {r.get("tool"): r.get("result") for r in records if r.get("tool")}
+        read = (results.get("repo.read") or {}).get("value") or results.get("repo.read") or {}
+        check("an agent reads a granted repository at another commit",
+              code == 0 and "return a - b" in json.dumps(read), out + json.dumps(results)[:800])
+        check("and sees what changed between two commits",
+              "app.py (+1 -1)" in json.dumps(results.get("repo.diff")), json.dumps(results)[:800])
+        check("without checking anything out",
+              "return a + b" in (code_dir / "app.py").read_text(encoding="utf-8"))
+
+        # 7. The owner was told.
         events = told.read_text(encoding="utf-8").splitlines() if told.exists() else []
         for event in ["blocked priced", "finished priced", "finished declared",
                       "blocked stubborn", "retrying outage", "finished outage"]:
