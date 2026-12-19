@@ -96,6 +96,8 @@ def main():
         HABITAT_HOME=str(home / "lab"),
         OPENAI_BASE_URL=f"http://127.0.0.1:{server.server_port}/v1",
         OPENAI_API_KEY="fixture-only", NO_PROXY="*",
+        OPENROUTER_BASE_URL=f"http://127.0.0.1:{server.server_port}/v1",
+        OPENROUTER_API_KEY="fixture-only",
         HABITAT_RETRY_DELAYS="0,0",
     )
     agents = home / "lab" / "agents"
@@ -105,7 +107,8 @@ def main():
                               text=True, encoding="utf-8", timeout=60)
         return proc.returncode, proc.stdout + proc.stderr
 
-    def create(name, budget="0.25", extra="", tools="file.write, file.read"):
+    def create(name, budget="0.25", extra="", tools="file.write, file.read",
+               mind="openai/fixture"):
         calls.clear()
         replies.clear()
         (home / f"{name}.md").write_text(f"""---
@@ -113,7 +116,7 @@ name: {name}
 body: host
 goal: Write report.md
 done_when: report.md exists
-mind: openai/fixture
+mind: {mind}
 budget_usd: {budget}
 tools: [{tools}]
 {extra}---
@@ -201,6 +204,20 @@ Write report.md in the workspace, then finish.
         check("the agent is told where it breaks the schema",
               "/findings" in refusal and "array" in refusal, refusal)
         check("once it matches, it finishes", code == 0 and "Goal met" in out, out)
+
+        # 3c. Privacy asked of the provider that routes the calls.
+        create("private", budget="1", extra="privacy: zdr\n",
+               mind="openrouter/fixture/m, openai/fixture")
+        replies.extend([write, finish])
+        code, out = run("run", "private")
+        sent = [c.get("provider") for c in calls]
+        check("privacy: zdr is asked of OpenRouter on every call",
+              code == 0 and len(sent) == 2
+              and all(p == {"zdr": True, "data_collection": "deny"} for p in sent), f"{sent}\n{out}")
+        check("a mind that can't be asked is named, not passed over silently",
+              "privacy: zdr can't be asked of openai/fixture" in out, out)
+        code, out = run("status", "private")
+        check("status shows what is asked of the provider", '"zdr":true' in out, out)
 
         # 4. A provider that stays down: retried, then waits; a later run resumes.
         create("outage")

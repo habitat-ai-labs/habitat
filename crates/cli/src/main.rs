@@ -968,6 +968,9 @@ fn execute(command: Command, root: &std::path::Path) -> Result<ExitCode, Box<dyn
             match history.instructions()? {
                 Some(text) => {
                     let def = AgentDefinition::parse(&text).unwrap_or_default();
+                    if let Some(preferences) = &def.provider {
+                        println!("Provider: {preferences}");
+                    }
                     let label = definition_label(&text);
                     let digest = manifest.instructions_digest.as_deref().unwrap_or("");
                     println!(
@@ -2559,6 +2562,30 @@ fn run_agent(
         mind = mind.map(|one| {
             if one.supports_reasoning_effort() {
                 one.with_reasoning_effort(effort.clone())
+            } else {
+                one
+            }
+        });
+    }
+    if let Some(preferences) = &definition.provider {
+        for one in mind.each() {
+            if one.supports_provider_preferences() || one.is_local() {
+                continue;
+            }
+            match &definition.privacy {
+                Some(privacy) => eprintln!(
+                    "warning: privacy: {privacy} can't be asked of {}; its own data policy applies to these calls.",
+                    one.spec()
+                ),
+                None => eprintln!(
+                    "note: provider preferences are for OpenRouter; {} answers without them.",
+                    one.spec()
+                ),
+            }
+        }
+        mind = mind.map(|one| {
+            if one.supports_provider_preferences() {
+                one.with_provider_preferences(preferences.clone())
             } else {
                 one
             }
