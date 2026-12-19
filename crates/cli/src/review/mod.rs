@@ -27,6 +27,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::Duration;
 
+mod reliability;
+use reliability::{checked_findings, checked_verdicts, exact_ids};
+
 const REVIEWER: &str = include_str!("reviewer.md");
 const VERIFIER: &str = include_str!("verifier.md");
 const CORRECTNESS: &str = include_str!("correctness.md");
@@ -805,9 +808,9 @@ pub fn review(root: &Path, request: Request) -> Result<ExitCode, Box<dyn Error>>
     }
     let mut instructions = Vec::new();
     for reviewer in &reviewers {
-        if !valid_role(&reviewer.name) || reviewer.name == "verifier" {
+        if !valid_role(&reviewer.name) || matches!(reviewer.name.as_str(), "verifier" | "fixer") {
             return Err(format!(
-                "reviewer `{}`: name it with a-z, 0-9 and `-` (not `verifier`)",
+                "reviewer `{}`: name it with a-z, 0-9 and `-` (verifier and fixer are reserved)",
                 reviewer.name
             )
             .into());
@@ -959,15 +962,16 @@ pub fn review(root: &Path, request: Request) -> Result<ExitCode, Box<dyn Error>>
     }
     let mut agents = Vec::new();
     let mut found = Vec::new();
+    let mut lengths = std::collections::HashMap::new();
     run_roles(root, &mut parent, &roles, "reviewers")?;
     for role in &roles {
-        let (report, file) = gather(root, &mut parent, role, "findings.json")?;
-        match file.map(|text| read_findings(&text)) {
+        let (mut report, file) = gather(root, &mut parent, role, "findings.json")?;
+        match file.map(|text| checked_findings(&text, &repo, &head, &mut lengths)) {
             Some(Ok(findings)) => {
                 println!("  {}: {} finding(s)", role.role, findings.len());
                 found.extend(findings.into_iter().map(|f| (role.role.clone(), f)));
             }
-            Some(Err(why)) => println!("  {}: findings.json can't be read: {why}", role.role),
+            Some(Err(why)) => report.outcome = format!("invalid findings.json: {why}"),
             None => println!("  {}: {}", role.role, report.outcome),
         }
         agents.push(report);
@@ -1005,13 +1009,14 @@ pub fn review(root: &Path, request: Request) -> Result<ExitCode, Box<dyn Error>>
             ],
         };
         if left <= 0.0 && History::open(root, &role.name).is_err() {
+            agents.push(role.unfunded());
             println!("  verifier: no budget left; the findings are not verified");
         } else {
             run_roles(root, &mut parent, std::slice::from_ref(&role), "verifier")?;
-            let (report, file) = gather(root, &mut parent, &role, "verdicts.json")?;
-            match file.map(|text| read_verdicts(&text)) {
+            let (mut report, file) = gather(root, &mut parent, &role, "verdicts.json")?;
+            match file.map(|text| checked_verdicts(&text, &candidates)) {
                 Some(Ok(list)) => verdicts = Some(list),
-                Some(Err(why)) => println!("  verifier: verdicts.json can't be read: {why}"),
+                Some(Err(why)) => report.outcome = format!("invalid verdicts.json: {why}"),
                 None => println!("  verifier: {}", report.outcome),
             }
             agents.push(report);
@@ -1068,30 +1073,40 @@ pub fn review(root: &Path, request: Request) -> Result<ExitCode, Box<dyn Error>>
             files: vec!["diff.patch".into(), "kept.json".into()],
         };
         if left <= 0.0 && History::open(root, &role.name).is_err() {
+            agents.push(role.unfunded());
             println!("  fixer: no budget left; no fixes are proposed");
         } else {
             run_roles(root, &mut parent, std::slice::from_ref(&role), "fixer")?;
-            let (report, file) = gather(root, &mut parent, &role, "fixes.json")?;
-            match file.map(|text| read_fixes(&text)) {
-                Some(Ok((fixes, skipped))) => {
-                    let ids: Vec<String> = summary
-                        .shown()
+            let (mut report, file) = gather(root, &mut parent, &role, "fixes.json")?;
+            let ids: Vec<_> = summary
+                .shown()
+                .iter()
+                .map(|j| j.candidate.id.as_str())
+                .collect();
+            match file.map(|text| {
+                let (fixes, skipped) = read_fixes(&text)?;
+                exact_ids(
+                    ids.iter().copied(),
+                    fixes
                         .iter()
-                        .map(|j| j.candidate.id.clone())
-                        .collect();
-                    let fixes: Vec<Fix> =
-                        fixes.into_iter().filter(|f| ids.contains(&f.id)).collect();
+                        .map(|f| f.id.as_str())
+                        .chain(skipped.iter().map(|s| s.id.as_str())),
+                )?;
+                Ok::<_, String>((fixes, skipped))
+            }) {
+                Some(Ok((fixes, skipped))) => {
                     let (mut results, together) =
                         build_patches(&repo, &head, &fixes, &workspace.join(".fix"))?;
-                    for skip in skipped.into_iter().filter(|s| ids.contains(&s.id)) {
-                        if !results.iter().any(|r| r.id == skip.id) {
-                            results.push(FixResult {
-                                id: skip.id,
-                                note: skip.reason,
-                                patch: None,
-                                problem: Some("skipped".into()),
-                            });
-                        }
+                    if results.iter().any(|r| r.patch.is_none()) {
+                        report.outcome = "one or more fixes did not apply".into();
+                    }
+                    for skip in skipped {
+                        results.push(FixResult {
+                            id: skip.id,
+                            note: skip.reason,
+                            patch: None,
+                            problem: Some("skipped".into()),
+                        });
                     }
                     println!(
                         "  fixer: {} of {} fix(es) apply to the head",
@@ -1101,7 +1116,7 @@ pub fn review(root: &Path, request: Request) -> Result<ExitCode, Box<dyn Error>>
                     summary.fixes = results;
                     combined = together;
                 }
-                Some(Err(why)) => println!("  fixer: fixes.json can't be read: {why}"),
+                Some(Err(why)) => report.outcome = format!("invalid fixes.json: {why}"),
                 None => println!("  fixer: {}", report.outcome),
             }
             agents.push(report);
@@ -1122,6 +1137,7 @@ pub fn review(root: &Path, request: Request) -> Result<ExitCode, Box<dyn Error>>
         out.join("review.json"),
         serde_json::to_string_pretty(&summary.json())?,
     )?;
+    println!("Review status: {}", summary.status().label());
     println!("{}", summary.headline());
     for line in summary.kept_lines() {
         println!("  {line}");
@@ -1135,7 +1151,7 @@ pub fn review(root: &Path, request: Request) -> Result<ExitCode, Box<dyn Error>>
             patch_path.display()
         );
     }
-    Ok(ExitCode::SUCCESS)
+    Ok(summary.status().exit_code())
 }
 
 /// Makes the agents of `roles` that don't exist yet and runs, side by side,
@@ -1278,6 +1294,7 @@ fn gather(
             }
         }
     };
+    let file = file.filter(|_| outcome == "Goal met");
     Ok((
         AgentReport {
             name: role.name.clone(),
@@ -1447,6 +1464,15 @@ impl Summary {
             name_of(&self.head, &self.head_sha),
             name_of(&self.base, &self.base_sha)
         );
+        let (finished, total) = self.coverage();
+        md.push_str(&format!(
+            "**Status: {}** - Reviewers completed: {finished}/{total}\n\n",
+            self.status().label()
+        ));
+        for agent in self.agents.iter().filter(|a| !a.completed()) {
+            md.push_str(&format!("- {}: {}\n", agent.role, agent.outcome));
+        }
+        md.push('\n');
         let mut counts = Vec::new();
         if self.candidates.len() > shown.len() || !shown.is_empty() {
             counts.push(format!("{} found", self.candidates.len()));
@@ -1460,6 +1486,9 @@ impl Summary {
         }
         counts.push(format!("${:.4}", self.spent_usd()));
         let lead = match shown.len() {
+            0 if self.status() != reliability::Status::Complete => {
+                "**Review incomplete. No reliable all-clear.**".to_owned()
+            }
             0 => "**No problems to look at.**".to_owned(),
             1 => "**1 problem to look at**".to_owned(),
             n => format!("**{n} problems to look at**"),
@@ -1590,13 +1619,16 @@ impl Summary {
             };
             value
         };
+        let (finished, total) = self.coverage();
         json!({
+            "status": self.status().label(),
+            "coverage": {"completed": finished, "total": total},
             "repo": self.repo,
             "base": {"ref": self.base, "sha": self.base_sha},
             "head": {"ref": self.head, "sha": self.head_sha},
             "findings": self.shown().iter().map(entry).collect::<Vec<_>>(),
             "dropped": self.judged().iter().filter(|j| j.verdict.is_some_and(|v| !v.keep)).map(entry).collect::<Vec<_>>(),
-            "verified": self.verdicts.is_some(),
+            "verified": self.verdicts.as_ref().is_some_and(|v| v.len() == self.candidates.len()),
             "agents": self.agents,
             "spent_usd": self.spent_usd(),
         })

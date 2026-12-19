@@ -161,6 +161,34 @@ that keep nothing and train on nothing get your code. A direct provider
 agent's log (in `logs/`) warns about it, and that provider's own policy
 applies.
 
+## Review status and exit codes
+
+Check `status` in `review.json` before interpreting an empty list of findings.
+The same status appears in the terminal and at the top of `REVIEW.md`.
+
+| Status | Exit | Meaning |
+| --- | --- | --- |
+| `complete` | 0 | Every reviewer and every required follow-up stage returned usable output. Findings may still need attention. |
+| `partial` | 3 | At least one reviewer succeeded, but another reviewer or a required follow-up stage failed or ran out of budget. |
+| `failed` | 1 | No reviewer returned usable output. |
+
+`coverage.completed` and `coverage.total` count reviewers only. See
+`agents[].outcome` for individual results, including the verifier and fixer.
+Disabled stages and stages with nothing to process do not count as failures.
+An explicit decision to skip a fix is valid. A proposed edit that cannot
+be applied makes the review partial. A complete review does not guarantee
+that all defects were found or that a patch passes tests.
+
+Habitat rejects a reviewer's entire export if a finding points outside a
+text file at the head commit or has an inverted range. Unchanged callers
+are valid locations. The verifier must cover every candidate exactly once,
+and duplicates must point to a kept finding. Invalid verdicts leave all
+candidates visible as unverified. The fixer must account for every visible
+ID exactly once, either with a fix or a reason to skip it.
+
+An empty diff exits successfully without starting agents. Setup errors can
+also exit before a report exists. Use a fresh output directory for each CI run.
+
 ## Findings
 
 Each finding in `findings.json` and `review.json`:
@@ -193,7 +221,7 @@ repository secret (`OPENROUTER_API_KEY`, in Settings › Secrets and variables
 1. checks out the base branch and fetches the pull request's commits without
    checking them out: the reviewers read them as git objects, and nothing
    from the pull request runs;
-2. installs the latest Habitat and runs `habitat review --base <base sha>
+2. installs the release pinned by `HABITAT_VERSION` and runs `habitat review --base <base sha>
    --head <head sha>`;
 3. posts `REVIEW.md` as one comment, and updates that comment on every new
    push instead of adding another;

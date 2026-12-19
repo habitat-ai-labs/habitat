@@ -57,8 +57,11 @@ jobs:
       - name: Install Habitat
         env:
           HABITAT_NO_SETUP: "1"
+          HABITAT_VERSION: v0.9.3
         run: |
-          curl -fsSL https://habitat-ai-labs.github.io/habitat/install.sh | sh
+          curl -fsSL "https://raw.githubusercontent.com/habitat-ai-labs/habitat/$HABITAT_VERSION/docs/install.sh" -o "$RUNNER_TEMP/install-habitat.sh"
+          sh "$RUNNER_TEMP/install-habitat.sh"
+          test "$("$HOME/.local/bin/habitat" --version)" = "habitat ${HABITAT_VERSION#v}"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
       - name: Review

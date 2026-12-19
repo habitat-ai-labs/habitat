@@ -385,6 +385,43 @@ Write report.md in the workspace, then finish.
         code, again = run("review", "--repo", str(repo_dir), "--base", "main", "--head", "feature")
         check("running the same review again makes no new model call",
               code == 0 and len(calls) == before and "2 finding(s) to look at" in again, again)
+        def review_case(budget, first, second, status, completed, extra=None):
+            routes.clear()
+            replies.clear()
+            routes.update({"shop-rule": first, "code that does the wrong thing": second})
+            routes.update(extra or {})
+            dest = home / f"report-{budget}"
+            code, output = run("review", "--repo", str(repo_dir), "--base", "main",
+                               "--head", "feature", "--budget", budget, "--out", str(dest))
+            data = json.loads((dest / "review.json").read_text(encoding="utf-8")) if (
+                dest / "review.json").exists() else {}
+            md = (dest / "REVIEW.md").read_text(encoding="utf-8") if data else ""
+            check(f"review {budget}: {status} with {completed}/2 reviewers",
+                  code == {"complete": 0, "partial": 3, "failed": 1}[status]
+                  and data.get("status") == status
+                  and data.get("coverage") == {"completed": completed, "total": 2}
+                  and f"Status: {status}" in md
+                  and ("No problems to look at" in md) == (status == "complete"),
+                  output + md)
+            return data
+
+        review_case("0.91", [found(), done], [found(), done], "complete", 2)
+        review_case("0.92", [], [found(), done], "partial", 1)
+        review_case("0.93", [found(("bug", "missing.py", 1, 1, "low")), done],
+                    [found(("bug", "price.py", 7, 9, "low")), done], "failed", 0)
+        expensive = ("file__write", {"path": "findings.json", "content": '{"findings":[]}'}, 1.0)
+        review_case("0.94", [expensive], [expensive], "failed", 0)
+        data = review_case("0.95", [found(("bug", "price.py", 2, 2, "high")), done],
+                           [found(), done], "partial", 2, {
+            "You check what other reviewers found": [
+                ("file__write", {"path": "verdicts.json", "content": '{"verdicts":[]}'}, 0.001), done],
+            "You write the smallest fix": [
+                ("file__write", {"path": "fixes.json", "content": json.dumps({
+                    "fixes": [], "skipped": [{"id": "F1", "reason": "Needs design."}]})}, 0.001), done],
+        })
+        check("incomplete verdicts cannot hide candidates",
+              data.get("verified") is False and len(data.get("findings", [])) == 1
+              and data["findings"][0]["verdict"] is None, str(data))
         routes.clear()
         example = subprocess.run([sys.executable, str(ROOT / "examples" / "review" / "make_shop.py"),
                                   str(home / "example-shop")], capture_output=True, text=True)
