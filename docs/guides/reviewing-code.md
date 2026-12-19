@@ -209,6 +209,14 @@ from the base branch: a pull request can't change how it is reviewed nor
 reach the secret. The model key is only given to the review step and the
 GitHub token only to the step that comments.
 
+Since December 2, 2026, GitHub blocks `pull_request_target` in public
+repositories unless an Actions policy allows it; until then each run ends in
+"Startup failure". Allow it for this workflow only: in the repository (or
+organization) **Settings › Actions › Policies**, create a policy that targets
+`.github/workflows/review.yml` and lists `pull_request_target` among its
+allowed events. Scope it to that file: a policy that restricts events lets
+only those events trigger the workflows it covers.
+
 ## Limits for now
 
 - Reviews read code; they don't run it yet. A fix is checked to apply, not
