@@ -52,8 +52,9 @@ Flags given to `create` win over the file.
 | `price_in`, `price_out` | The model's price in US dollars per million input and output tokens, for providers that do not report each call's cost (0 for a free local model). Without them, such calls are counted at $15 and $75 |
 | `inputs` | Names of the values it is created with, written `{{name}}` in its goal, done condition or prompt (see below) |
 | `exports` | For a child agent: files or folders in its workspace that its parent receives when it ends ([agents that spawn agents](orchestration.md)) |
-| `verify` | Checks that must pass before the run ends: `file: PATH`, `run: COMMAND` (see below) |
+| `verify` | Checks that must pass before the run ends: `file: PATH`, `run: COMMAND`, `schema: PATH` (see below) |
 | `verify_attempts` | How many times in a row the checks may fail before it is blocked (default 3) |
+| `output_schema` | The JSON Schema a `schema:` check holds a file to, as block text (see below) |
 
 Unknown keys are an error, so typos do not pass silently. Full format:
 [Agent definition](../architecture/agent-definition.md).
@@ -87,6 +88,46 @@ verify_attempts: 3
 
 Checks run after the model's work, so they are as strong as you write them: a
 test suite says more than a file that exists.
+
+### A JSON result with a fixed shape
+
+When another program reads what the agent writes, hold the file to a
+[JSON Schema](https://json-schema.org/). The schema lives in the definition,
+where the agent can't change it:
+
+```yaml
+verify:
+  - schema: findings.json
+output_schema: |
+  {
+    "type": "object",
+    "required": ["findings"],
+    "properties": {
+      "findings": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "required": ["file", "line", "severity", "what"],
+          "properties": {
+            "file": {"type": "string"},
+            "line": {"type": "integer", "minimum": 1},
+            "severity": {"enum": ["high", "medium", "low"]},
+            "what": {"type": "string"}
+          }
+        }
+      }
+    }
+  }
+```
+
+- `schema: PATH` passes when the file is valid JSON and matches
+  `output_schema`. A `schema:` check without `output_schema` is an error.
+- The agent sees the schema in the `finish` tool. When the file does not
+  match, it is told where and why (`at /findings/0/severity: "urgent" is not
+  one of ...`, up to 10 errors) and fixes it.
+- Habitat checks the schema itself when the agent is created and before each
+  run. Schemas can't load other files or URLs (`$ref` only within the
+  schema).
 
 ## AGENTS.md
 
