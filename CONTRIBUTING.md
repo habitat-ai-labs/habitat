@@ -67,6 +67,17 @@ cargo build -p habitat-ai
 python tests/reliability/check_reliability.py   # end to end, against a fake provider
 ```
 
+To have agents review your branch before you open it, with your own model
+key ([reviewing code](docs/guides/reviewing-code.md)):
+
+```bash
+habitat review --base main --head my-branch
+```
+
+It uses the settings in [`.habitat/review/`](.habitat/review): the rules
+above, written out for the reviewers in `rules.md`, plus a correctness and a
+security reviewer. Pass `--mind` to use another model.
+
 The reliability checks run Habitat against a local fake model provider and
 check what it promises when things go wrong: the budget, retries, cut-off and
 blocked runs, `verify`, notifications. A change to any of these needs a check

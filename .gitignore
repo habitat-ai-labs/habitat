@@ -2,9 +2,6 @@
 /target/
 **/*.rs.bk
 
-# Local agent state created during development
-/.habitat/
-
 # Python
 __pycache__/
 *.egg-info/
@@ -22,6 +19,12 @@ Thumbs.db
 
 # Agent bundles hold an agent's whole history
 *.habitat
+
+# Local agent state created during development; the review settings are
+# part of the repository
+!/.habitat/
+/.habitat/*
+!/.habitat/review/
 
 # Secrets: never commit these
 .env

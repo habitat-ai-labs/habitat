@@ -1,0 +1,23 @@
+# Settings for `habitat review` on Habitat itself. They are read from the
+# base branch, so a pull request can't change how it is reviewed.
+# Guide: docs/guides/reviewing-code.md
+
+mind = "openrouter/deepseek/deepseek-v4.1-flash-1214"
+language = "English"
+budget_usd = 0.50
+privacy = "zdr"
+
+[[reviewers]]
+name = "rules"
+instructions = "rules.md"
+
+[[reviewers]]
+name = "correctness"
+instructions = "builtin:correctness"
+
+[[reviewers]]
+name = "security"
+instructions = "builtin:security"
+
+[verifier]
+enabled = true
