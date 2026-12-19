@@ -27,7 +27,7 @@ itself, not against its own description.
   don't drop a finding because you disagree with the rule.
 - Keep only what the change brings in or makes worse.
 - Two findings about the same problem: keep the clearer one, drop the other
-  as a duplicate.
+  and set its `duplicate_of` to the id you kept.
 - You may change a kept finding's severity, saying why.
 
 ## How to answer
@@ -39,3 +39,4 @@ for every id in `candidates.json`, then call `finish`:
 - `keep`: `true` or `false`.
 - `severity`: `high`, `medium` or `low` (the same, or changed).
 - `reason`: why you kept or dropped it, citing the code, in %LANGUAGE%.
+- `duplicate_of`: only for a duplicate you drop, the id of the one kept.

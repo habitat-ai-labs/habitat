@@ -126,6 +126,9 @@ pub struct Verdict {
     pub keep: bool,
     pub severity: String,
     pub reason: String,
+    /// For a dropped duplicate: the id of the finding kept in its place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duplicate_of: Option<String>,
 }
 
 /// How one agent of the review went.
@@ -134,7 +137,11 @@ pub struct AgentReport {
     pub name: String,
     pub role: String,
     pub mind: String,
+    /// How it ended, in a few words: "Goal met", "did not finish: ...".
     pub outcome: String,
+    /// What it said when it finished.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
     pub spent_usd: f64,
     pub seconds: u64,
 }
@@ -180,7 +187,8 @@ pub fn verdicts_schema() -> Value {
                 "id": {"type": "string", "pattern": "^F[0-9]+$"},
                 "keep": {"type": "boolean"},
                 "severity": {"enum": ["high", "medium", "low"]},
-                "reason": {"type": "string", "minLength": 1}
+                "reason": {"type": "string", "minLength": 1},
+                "duplicate_of": {"type": "string", "pattern": "^F[0-9]+$"}
             }
         }}}
     })
@@ -811,9 +819,18 @@ fn gather(
                 .join(output)
         })
         .and_then(|path| std::fs::read_to_string(path).ok());
+    let mut summary = None;
     let outcome = match &result.outcome {
-        Some(outcome) if file.is_some() || !outcome.starts_with("Goal met") => outcome.clone(),
-        Some(outcome) => format!("{outcome} (no {output})"),
+        Some(outcome) if outcome.starts_with("Goal met") => {
+            let rest = outcome["Goal met".len()..].trim_start_matches('.').trim();
+            summary = (!rest.is_empty()).then(|| rest.to_owned());
+            if file.is_some() {
+                "Goal met".to_owned()
+            } else {
+                format!("Goal met, but no {output}")
+            }
+        }
+        Some(outcome) => outcome.clone(),
         None => {
             let manifest = History::open(root, &role.name)?.manifest()?;
             match manifest.halt {
@@ -828,6 +845,7 @@ fn gather(
             role: role.role.clone(),
             mind: role.mind.clone(),
             outcome,
+            summary,
             spent_usd: result.spent_usd,
             seconds: seconds(&History::open(root, &role.name)?.records()?),
         },
@@ -863,6 +881,8 @@ struct Judged<'a> {
     candidate: &'a Candidate,
     severity: &'a str,
     verdict: Option<&'a Verdict>,
+    /// Its reviewers, and those of the duplicates dropped in its favor.
+    found_by: Vec<String>,
 }
 
 impl Summary {
@@ -874,10 +894,23 @@ impl Summary {
                     .verdicts
                     .as_ref()
                     .and_then(|list| list.iter().find(|v| v.id == candidate.id));
+                let mut found_by = candidate.found_by.clone();
+                for other in self.verdicts.iter().flatten() {
+                    if other.duplicate_of.as_deref() == Some(candidate.id.as_str())
+                        && let Some(duplicate) = self.candidates.iter().find(|c| c.id == other.id)
+                    {
+                        for reviewer in &duplicate.found_by {
+                            if !found_by.contains(reviewer) {
+                                found_by.push(reviewer.clone());
+                            }
+                        }
+                    }
+                }
                 Judged {
                     candidate,
                     severity: verdict.map_or(&candidate.finding.severity, |v| &v.severity),
                     verdict,
+                    found_by,
                 }
             })
             .collect()
@@ -959,7 +992,7 @@ impl Summary {
             md.push_str(&format!(
                 "\n_Rule: {}. Found by: {}. {}_\n",
                 f.rule,
-                c.found_by.join(", "),
+                j.found_by.join(", "),
                 match j.verdict {
                     Some(v) => format!("Verifier: {}", v.reason),
                     None => "Not verified.".into(),
@@ -975,13 +1008,17 @@ impl Summary {
             md.push_str("\n## Dropped by the verifier\n\n");
             for j in dropped {
                 let f = &j.candidate.finding;
+                let reason = match j.verdict {
+                    Some(Verdict {
+                        duplicate_of: Some(kept),
+                        ..
+                    }) => format!("duplicate of {kept}"),
+                    Some(v) => v.reason.clone(),
+                    None => String::new(),
+                };
                 md.push_str(&format!(
-                    "- {} `{}:{}` {}: {}\n",
-                    j.candidate.id,
-                    f.file,
-                    f.line_start,
-                    f.title,
-                    j.verdict.map_or("", |v| v.reason.as_str())
+                    "- {} `{}:{}` {}: {reason}\n",
+                    j.candidate.id, f.file, f.line_start, f.title,
                 ));
             }
         }
@@ -1003,8 +1040,11 @@ impl Summary {
         let entry = |j: &Judged| {
             let mut value = serde_json::to_value(j.candidate).unwrap_or_default();
             value["severity"] = json!(j.severity);
+            value["found_by"] = json!(j.found_by);
             value["verdict"] = match j.verdict {
-                Some(v) => json!({"keep": v.keep, "reason": v.reason}),
+                Some(v) => {
+                    json!({"keep": v.keep, "reason": v.reason, "duplicate_of": v.duplicate_of})
+                }
                 None => Value::Null,
             };
             value
@@ -1085,6 +1125,7 @@ mod tests {
             keep,
             severity: severity.into(),
             reason: reason.into(),
+            duplicate_of: None,
         };
         let summary = Summary {
             repo: "/r".into(),
@@ -1101,7 +1142,8 @@ mod tests {
                 name: "review-x-correctness".into(),
                 role: "correctness".into(),
                 mind: "openrouter/a/b".into(),
-                outcome: "Goal met.".into(),
+                outcome: "Goal met".into(),
+                summary: Some("Read the diff.".into()),
                 spent_usd: 0.0123,
                 seconds: 42,
             }],
@@ -1124,12 +1166,55 @@ mod tests {
             md.contains("- F2 `a.py:30` bug at a.py:30: Guarded on line 28."),
             "{md}"
         );
-        assert!(md.contains("| correctness | openrouter/a/b | Goal met. | $0.0123 | 42 s |"));
+        assert!(md.contains("| correctness | openrouter/a/b | Goal met | $0.0123 | 42 s |"));
         let json = summary.json();
         assert_eq!(json["findings"][0]["id"], "F1");
         assert_eq!(json["findings"][0]["severity"], "high");
         assert_eq!(json["findings"][1]["verdict"], Value::Null);
         assert_eq!(json["dropped"][0]["verdict"]["keep"], false);
+    }
+
+    #[test]
+    fn a_dropped_duplicate_credits_its_reviewers_to_the_finding_kept() {
+        let candidates = merge(vec![
+            ("rules".into(), finding("a.rs", 4, 9, "H7", "high")),
+            ("security".into(), finding("a.rs", 4, 9, "security", "high")),
+        ]);
+        let summary = Summary {
+            repo: "/r".into(),
+            base: "main".into(),
+            base_sha: "a".into(),
+            head: "HEAD".into(),
+            head_sha: "b".into(),
+            candidates,
+            verdicts: Some(vec![
+                Verdict {
+                    id: "F1".into(),
+                    keep: true,
+                    severity: "high".into(),
+                    reason: "Real.".into(),
+                    duplicate_of: None,
+                },
+                Verdict {
+                    id: "F2".into(),
+                    keep: false,
+                    severity: "high".into(),
+                    reason: "Same as F1.".into(),
+                    duplicate_of: Some("F1".into()),
+                },
+            ]),
+            agents: Vec::new(),
+        };
+        let md = summary.markdown();
+        assert!(md.contains("Found by: rules, security."), "{md}");
+        assert!(
+            md.contains("- F2 `a.rs:4` security at a.rs:4: duplicate of F1"),
+            "{md}"
+        );
+        assert_eq!(
+            summary.json()["findings"][0]["found_by"],
+            json!(["rules", "security"])
+        );
     }
 
     #[test]
