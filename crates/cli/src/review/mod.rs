@@ -1302,6 +1302,36 @@ fn seconds(records: &[history::Record]) -> u64 {
     }
 }
 
+/// A ref for a person: `main` (`4c48bdd2`), or the short sha alone when
+/// the ref is the sha itself.
+fn name_of(reference: &str, sha: &str) -> String {
+    let short: String = sha.chars().take(8).collect();
+    if sha.starts_with(reference) {
+        format!("`{short}`")
+    } else {
+        format!("`{reference}` (`{short}`)")
+    }
+}
+
+/// A severity a reader spots at a glance.
+fn badge(severity: &str) -> &'static str {
+    match severity {
+        "high" => "🔴 High",
+        "medium" => "🟠 Medium",
+        "low" => "🟡 Low",
+        _ => "⚪ Unknown",
+    }
+}
+
+/// `file:line` or `file:start-end`.
+fn place(f: &Finding) -> String {
+    if f.line_end > f.line_start {
+        format!("{}:{}-{}", f.file, f.line_start, f.line_end)
+    } else {
+        format!("{}:{}", f.file, f.line_start)
+    }
+}
+
 /// Everything the report says.
 pub struct Summary {
     pub repo: String,
@@ -1406,89 +1436,138 @@ impl Summary {
     }
 
     pub fn markdown(&self) -> String {
-        let short = |sha: &str| sha.chars().take(8).collect::<String>();
-        let mut md = format!(
-            "# Review of {} ({}) against {} ({})\n\n{}\n",
-            self.head,
-            short(&self.head_sha),
-            self.base,
-            short(&self.base_sha),
-            self.headline()
-        );
-        for j in self.shown() {
-            let c = j.candidate;
-            let f = &c.finding;
-            let lines = if f.line_end > f.line_start {
-                format!("{}-{}", f.line_start, f.line_end)
-            } else {
-                f.line_start.to_string()
-            };
-            md.push_str(&format!(
-                "\n## {} · {} · `{}:{}`\n\n**{}**\n\n**What:** {}\n\n**Why:** {}\n",
-                c.id, j.severity, f.file, lines, f.title, f.what, f.why
-            ));
-            if let Some(suggestion) = &f.suggestion {
-                md.push_str(&format!("\n**Suggestion:** {suggestion}\n"));
-            }
-            if let Some(fix) = self.fixes.iter().find(|x| x.id == c.id) {
-                match (&fix.patch, &fix.problem) {
-                    (Some(patch), _) => md.push_str(&format!(
-                        "\n**Fix:** {}\n\n```diff\n{}```\n",
-                        fix.note, patch
-                    )),
-                    (None, Some(problem)) if problem == "skipped" => {
-                        md.push_str(&format!("\n**Fix:** skipped: {}\n", fix.note));
-                    }
-                    (None, problem) => md.push_str(&format!(
-                        "\n**Fix:** none that applies ({}). The fixer proposed: {}\n",
-                        problem.as_deref().unwrap_or("it does not apply"),
-                        fix.note
-                    )),
-                }
-            }
-            md.push_str(&format!(
-                "\n_Rule: {}. Found by: {}. {}_\n",
-                f.rule,
-                j.found_by.join(", "),
-                match j.verdict {
-                    Some(v) => format!("Verifier: {}", v.reason),
-                    None => "Not verified.".into(),
-                }
-            ));
-        }
+        let shown = self.shown();
         let dropped: Vec<Judged> = self
             .judged()
             .into_iter()
             .filter(|j| j.verdict.is_some_and(|v| !v.keep))
             .collect();
+        let mut md = format!(
+            "## Habitat review of {} against {}\n\n",
+            name_of(&self.head, &self.head_sha),
+            name_of(&self.base, &self.base_sha)
+        );
+        let mut counts = Vec::new();
+        if self.candidates.len() > shown.len() || !shown.is_empty() {
+            counts.push(format!("{} found", self.candidates.len()));
+        }
         if !dropped.is_empty() {
-            md.push_str("\n## Dropped by the verifier\n\n");
-            for j in dropped {
+            counts.push(format!("{} dropped by the verifier", dropped.len()));
+        }
+        let unchecked = shown.iter().filter(|j| j.verdict.is_none()).count();
+        if unchecked > 0 {
+            counts.push(format!("{unchecked} not verified"));
+        }
+        counts.push(format!("${:.4}", self.spent_usd()));
+        let lead = match shown.len() {
+            0 => "**No problems to look at.**".to_owned(),
+            1 => "**1 problem to look at**".to_owned(),
+            n => format!("**{n} problems to look at**"),
+        };
+        md.push_str(&format!("{lead} · {}\n", counts.join(" · ")));
+        if !shown.is_empty() {
+            md.push_str("\n| | Severity | Where | Finding |\n| --- | --- | --- | --- |\n");
+            for j in &shown {
+                md.push_str(&format!(
+                    "| {} | {} | `{}` | {} |\n",
+                    j.candidate.id,
+                    badge(j.severity),
+                    place(&j.candidate.finding),
+                    j.candidate.finding.title.replace('|', "\\|")
+                ));
+            }
+        }
+        for j in &shown {
+            let c = j.candidate;
+            let f = &c.finding;
+            md.push_str(&format!(
+                "\n---\n\n### {} · {} · `{}`\n\n**{}**\n\n{}\n\n**Why it matters:** {}\n",
+                c.id,
+                badge(j.severity),
+                place(f),
+                f.title,
+                f.what.trim(),
+                f.why.trim()
+            ));
+            if let Some(suggestion) = &f.suggestion {
+                md.push_str(&format!("\n**Suggestion:** {}\n", suggestion.trim()));
+            }
+            if let Some(fix) = self.fixes.iter().find(|x| x.id == c.id) {
+                match (&fix.patch, &fix.problem) {
+                    (Some(patch), _) => md.push_str(&format!(
+                        "\n<details><summary>Fix, checked to apply</summary>\n\n{}\n\n```diff\n{}```\n</details>\n",
+                        fix.note.trim(),
+                        patch
+                    )),
+                    (None, Some(problem)) if problem == "skipped" => md.push_str(&format!(
+                        "\n<details><summary>No fix: skipped</summary>\n\n{}\n</details>\n",
+                        fix.note.trim()
+                    )),
+                    (None, problem) => md.push_str(&format!(
+                        "\n<details><summary>No fix that applies</summary>\n\n{} The fixer proposed: {}\n</details>\n",
+                        problem.as_deref().unwrap_or("It does not apply."),
+                        fix.note.trim()
+                    )),
+                }
+            }
+            if let Some(v) = j.verdict {
+                md.push_str(&format!(
+                    "\n<details><summary>Why the verifier kept it</summary>\n\n{}\n</details>\n",
+                    v.reason.trim()
+                ));
+            }
+            md.push_str(&format!(
+                "\n<sub>Rule {} · found by {}{}</sub>\n",
+                f.rule,
+                j.found_by.join(", "),
+                if j.verdict.is_none() {
+                    " · not verified"
+                } else {
+                    ""
+                }
+            ));
+        }
+        if !dropped.is_empty() {
+            md.push_str(&format!(
+                "\n---\n\n<details><summary>{} dropped by the verifier</summary>\n\n",
+                dropped.len()
+            ));
+            for j in &dropped {
                 let f = &j.candidate.finding;
                 let reason = match j.verdict {
                     Some(Verdict {
                         duplicate_of: Some(kept),
                         ..
                     }) => format!("duplicate of {kept}"),
-                    Some(v) => v.reason.clone(),
+                    Some(v) => v.reason.trim().to_owned(),
                     None => String::new(),
                 };
                 md.push_str(&format!(
-                    "- {} `{}:{}` {}: {reason}\n",
-                    j.candidate.id, f.file, f.line_start, f.title,
+                    "- {} `{}` {}: {reason}\n",
+                    j.candidate.id,
+                    place(f),
+                    f.title,
                 ));
             }
+            md.push_str("\n</details>\n");
         }
-        md.push_str("\n## Agents\n\n| Agent | Mind | Outcome | Spent | Time |\n| --- | --- | --- | --- | --- |\n");
-        for a in &self.agents {
+        if !self.agents.is_empty() {
             md.push_str(&format!(
-                "| {} | {} | {} | ${:.4} | {} s |\n",
-                a.role,
-                a.mind,
-                a.outcome.replace('|', "/"),
-                a.spent_usd,
-                a.seconds
+                "\n<details><summary>Agents: {}, ${:.4}</summary>\n\n| Agent | Mind | Outcome | Spent | Time |\n| --- | --- | --- | --- | --- |\n",
+                self.agents.len(),
+                self.spent_usd()
             ));
+            for a in &self.agents {
+                md.push_str(&format!(
+                    "| {} | {} | {} | ${:.4} | {} s |\n",
+                    a.role,
+                    a.mind,
+                    a.outcome.replace('|', "/"),
+                    a.spent_usd,
+                    a.seconds
+                ));
+            }
+            md.push_str("\n</details>\n");
         }
         md
     }
@@ -1623,10 +1702,29 @@ mod tests {
             ]
         );
         let md = summary.markdown();
-        assert!(md.contains("## F1 · high · `a.py:5`"), "{md}");
-        assert!(md.contains("Verifier: Reachable from the API."), "{md}");
         assert!(
-            md.contains("- F2 `a.py:30` bug at a.py:30: Guarded on line 28."),
+            md.starts_with("## Habitat review of `HEAD` (`bbbbbbbb`) against `main` (`aaaaaaaa`)"),
+            "{md}"
+        );
+        assert!(
+            md.contains("**2 problems to look at** · 3 found · 1 dropped by the verifier · 1 not verified · $0.0123"),
+            "{md}"
+        );
+        assert!(
+            md.contains("| F1 | 🔴 High | `a.py:5` | bug at a.py:5 |"),
+            "{md}"
+        );
+        assert!(md.contains("### F1 · 🔴 High · `a.py:5`"), "{md}");
+        assert!(
+            md.contains("<summary>Why the verifier kept it</summary>\n\nReachable from the API."),
+            "{md}"
+        );
+        assert!(
+            md.contains("<sub>Rule R1 · found by rules · not verified</sub>"),
+            "{md}"
+        );
+        assert!(
+            md.contains("- F2 `a.py:30-31` bug at a.py:30: Guarded on line 28."),
             "{md}"
         );
         assert!(md.contains("| correctness | openrouter/a/b | Goal met | $0.0123 | 42 s |"));
@@ -1670,15 +1768,21 @@ mod tests {
             fixes: Vec::new(),
         };
         let md = summary.markdown();
-        assert!(md.contains("Found by: rules, security."), "{md}");
+        assert!(md.contains("found by rules, security</sub>"), "{md}");
         assert!(
-            md.contains("- F2 `a.rs:4` security at a.rs:4: duplicate of F1"),
+            md.contains("- F2 `a.rs:4-9` security at a.rs:4: duplicate of F1"),
             "{md}"
         );
         assert_eq!(
             summary.json()["findings"][0]["found_by"],
             json!(["rules", "security"])
         );
+        let same = Summary {
+            base: "aaaa".into(),
+            base_sha: "aaaaaaaaaaaa".into(),
+            ..summary
+        };
+        assert!(same.markdown().contains("against `aaaaaaaa`\n"));
     }
 
     #[test]

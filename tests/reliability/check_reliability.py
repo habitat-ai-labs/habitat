@@ -365,16 +365,17 @@ Write report.md in the workspace, then finish.
         report = (reviews[0] / "workspace" / "REVIEW.md") if reviews else Path("missing")
         text = report.read_text(encoding="utf-8") if report.exists() else ""
         check("its report says what was kept and why the rest was dropped",
-              "## F1 · high · `price.py:2`" in text and "no es un bug" in text, text or out)
+              "### F1 · 🔴 High · `price.py:2`" in text and "no es un bug" in text, text or out)
         patch = (reviews[0] / "workspace" / "fixes.patch") if reviews else Path("missing")
         applies = patch.exists() and subprocess.run(
             ["git", "-C", str(repo_dir), "apply", "--check", str(patch)], capture_output=True).returncode == 0
         check("the fixer's fix comes as a patch that applies to the branch",
               applies and "+    if n == 0:" in patch.read_text(encoding="utf-8")
-              and "**Fix:** Devuelve 0 sin unidades." in text and "skipped: Lo corrige F1." in text,
+              and "Fix, checked to apply</summary>\n\nDevuelve 0 sin unidades." in text
+              and "No fix: skipped</summary>\n\nLo corrige F1." in text,
               (patch.read_text(encoding="utf-8") if patch.exists() else "no fixes.patch") + text)
         check("settings come from the base, not from the change under review",
-              "verifier" in text and "Not verified" not in text, text)
+              "Why the verifier kept it" in text and "not verified" not in text, text)
         given = sorted(agents.glob("review-*-rules/workspace/diff.patch"))
         check("each reviewer gets the diff", bool(given)
               and "return total / n" in given[0].read_text(encoding="utf-8"), str(given))
