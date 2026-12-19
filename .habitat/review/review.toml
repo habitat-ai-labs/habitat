@@ -19,5 +19,11 @@ instructions = "builtin:correctness"
 name = "security"
 instructions = "builtin:security"
 
+[limits]
+per_review_usd = 0.50
+per_pr_usd = 2.00
+per_author_daily_usd = 5.00
+per_repo_daily_usd = 20.00
+
 [verifier]
 enabled = true

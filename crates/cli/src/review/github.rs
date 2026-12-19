@@ -16,7 +16,13 @@ struct Revision {
 }
 
 #[derive(Deserialize)]
+struct Author {
+    id: u64,
+}
+
+#[derive(Deserialize)]
 struct Metadata {
+    user: Option<Author>,
     base: Revision,
     head: Revision,
     state: String,
@@ -25,6 +31,7 @@ struct Metadata {
 pub(super) struct Pull {
     endpoint: String,
     pub number: u64,
+    pub author: Option<u64>,
     pub base: String,
     pub head: String,
 }
@@ -138,6 +145,7 @@ impl Pull {
         Ok(Self {
             endpoint,
             number,
+            author: info.user.map(|a| a.id),
             base: info.base.sha,
             head: info.head.sha,
         })
@@ -413,6 +421,7 @@ mod tests {
         let pull = Pull {
             endpoint: "".into(),
             number: 1,
+            author: None,
             base: "a".repeat(40),
             head: "b".repeat(40),
         };

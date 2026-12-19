@@ -73,6 +73,8 @@ pub struct Config {
     /// The language findings are written in. Default: English.
     pub language: Option<String>,
     pub budget_usd: Option<f64>,
+    #[serde(default)]
+    limits: state::Limits,
     /// `zdr` (default), `no-training` or `none`.
     pub privacy: Option<String>,
     /// A file of [`CONFIG_DIR`] about the repository, given to every agent.
@@ -785,11 +787,13 @@ pub fn review(root: &Path, mut request: Request) -> Result<ExitCode, Box<dyn Err
     let settings = serde_json::to_string(&(env!("CARGO_PKG_VERSION"), &mind, request.budget))?;
     let mut store = pull
         .as_ref()
-        .filter(|_| request.incremental)
+        .filter(|_| request.incremental || config.limits.cumulative())
         .map(|pr| state::Store::open(root, pr))
         .transpose()?;
     let since = match (&store, &pull) {
-        (Some(store), Some(pr)) => store.state.start(&repo, pr, &settings, &merge_base),
+        (Some(store), Some(pr)) if request.incremental => {
+            store.state.start(&repo, pr, &settings, &merge_base)
+        }
         _ => merge_base.clone(),
     };
     let delta = since != merge_base;
@@ -867,10 +871,12 @@ pub fn review(root: &Path, mut request: Request) -> Result<ExitCode, Box<dyn Err
     let verifier = config.verifier.unwrap_or_default();
     let fixer = config.fixer.unwrap_or_default();
     let fixing = fixer.enabled.unwrap_or(true);
-    let total = request
-        .budget
-        .or(config.budget_usd)
-        .unwrap_or(DEFAULT_BUDGET_USD);
+    let total = config.limits.budget(
+        request
+            .budget
+            .or(config.budget_usd)
+            .unwrap_or(DEFAULT_BUDGET_USD),
+    )?;
 
     // The agent that holds the budget: one per base, head, settings and
     // mind, so running the same review again resumes it, and another mind
@@ -880,7 +886,7 @@ pub fn review(root: &Path, mut request: Request) -> Result<ExitCode, Box<dyn Err
         request.mind.as_deref().unwrap_or(""),
         &request.budget.map(|b| b.to_string()).unwrap_or_default(),
     ]);
-    let name = if delta {
+    let name = if delta || config.limits.cumulative() {
         use sha2::{Digest, Sha256};
         let key = serde_json::to_vec(&(&base, &head, &since, &settings))?;
         format!("review-{:.24}", format!("{:x}", Sha256::digest(key)))
@@ -904,7 +910,14 @@ pub fn review(root: &Path, mut request: Request) -> Result<ExitCode, Box<dyn Err
         stat.trim_end()
     );
     let children = reviewers.len() as u32 + 2;
-    let mut parent = match History::open(root, &name) {
+    let existing = History::open(root, &name);
+    let reservation = match (&mut store, &pull) {
+        (Some(store), Some(pr)) if config.limits.cumulative() => {
+            Some(store.reserve(&config.limits, pr, total, &name, existing.is_ok())?)
+        }
+        _ => None,
+    };
+    let mut parent = match existing {
         Ok(mut history) => {
             println!("Resuming `{name}`: what is done is not done again.");
             let mut grants = Grants::open(&crate::grants_path(root))?;
@@ -1156,6 +1169,14 @@ pub fn review(root: &Path, mut request: Request) -> Result<ExitCode, Box<dyn Err
         }
     }
     summary.agents = agents;
+    if let (Some(store), Some(ticket)) = (&mut store, reservation) {
+        store.settle(
+            ticket,
+            &name,
+            summary.spent_usd(),
+            summary.status() == reliability::Status::Complete,
+        )?;
+    }
     let out = request.out.clone().unwrap_or_else(|| workspace.clone());
     std::fs::create_dir_all(&out)?;
     let patch_path = out.join("fixes.patch");
