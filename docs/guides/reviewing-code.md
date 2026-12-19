@@ -4,7 +4,8 @@
 computer, with your own model keys. Several reviewers read the change side by
 side, each with its own focus. A verifier then checks what they found
 against the code, keeps what is real and drops the rest, with a reason for
-each.
+each. A fixer writes the smallest fix for what was kept, as a patch you can
+apply.
 
 It is a recipe built from the same pieces any agent uses: a parent that
 holds the budget, [children](orchestration.md) that get the diff as a
@@ -22,14 +23,15 @@ habitat review --base main --head my-branch --mind openrouter/<vendor>/<model>
 
 ```text
 Reviewing my-branch (686be7df) against main (6d8cf10e): 2 files changed, 7 insertions(+), 1 deletion(-)
-Running the reviewers: correctness (openrouter/...) (logs in ~/.habitat/agents/review-686be7df-6d8cf10e/workspace/logs)
+Running the reviewers: correctness (openrouter/...) (logs in ~/.habitat/agents/review-686be7df-6d8cf10e-3f2a/workspace/logs)
   correctness: 3 finding(s)
 Running the verifier: verifier (openrouter/...)
 2 finding(s) to look at, of 3 found; 1 dropped by the verifier. Spent $0.0142.
   F1 high   price.py:2 Division by zero when the cart is empty
   F2 medium api/orders.py:48 Order total read before the discount applies
-Report: ~/.habitat/agents/review-686be7df-6d8cf10e/workspace/REVIEW.md
-        ~/.habitat/agents/review-686be7df-6d8cf10e/workspace/review.json
+Report: ~/.habitat/agents/review-686be7df-6d8cf10e-3f2a/workspace/REVIEW.md
+        ~/.habitat/agents/review-686be7df-6d8cf10e-3f2a/workspace/review.json
+Fixes:  ~/.habitat/agents/review-686be7df-6d8cf10e-3f2a/workspace/fixes.patch  (apply them with `git apply ...`)
 ```
 
 | Option | Default | |
@@ -39,7 +41,7 @@ Report: ~/.habitat/agents/review-686be7df-6d8cf10e/workspace/REVIEW.md
 | `--repo` | `.` | any folder inside the repository |
 | `--mind` | the settings' `mind` | the mind of every agent that does not name its own |
 | `--budget` | the settings', else $1 | dollars for the whole review |
-| `--out` | the review agent's workspace | where `REVIEW.md` and `review.json` go |
+| `--out` | the review agent's workspace | where `REVIEW.md`, `review.json` and `fixes.patch` go |
 
 The change reviewed is what `--head` adds since it left `--base` (`git diff
 $(git merge-base base head) head`). Your working tree is never touched: the
@@ -56,16 +58,19 @@ flowchart LR
   R1 -- findings.json --> M[Merge: one per problem]
   R2 -- findings.json --> M
   M -- candidates.json --> V[verifier]
-  V -- verdicts.json --> O[REVIEW.md<br/>review.json]
+  V -- kept.json --> F[fixer]
+  F -- fixes.json --> G[git apply --check]
+  G --> O[REVIEW.md<br/>review.json<br/>fixes.patch]
 ```
 
 1. Habitat reads the settings from `.habitat/review/` **at the base commit**,
    so a change can't loosen its own review (a branch that turns the verifier
    off is reviewed with the verifier on).
-2. It makes an agent named `review-<head>-<base>` that holds the budget, and
-   one child per reviewer. Each child runs on this computer (`body: host`)
-   with only `repo.*` (to read the repository at the head), `file.read` and
-   `file.write`. It gets `diff.patch` in its workspace and writes
+2. It makes an agent named `review-<head>-<base>-<settings>` that holds the
+   budget (the last part tells apart runs with other settings, `--mind` or
+   `--budget`), and one child per reviewer. Each child runs on this
+   computer (`body: host`) with only `repo.*` (to read the repository at the
+   head), `file.read` and `file.write`. It gets `diff.patch` in its workspace and writes
    `findings.json`, which must match the findings schema before it may
    finish.
 3. Findings on the same file, with lines that overlap and the same rule,
@@ -74,13 +79,29 @@ flowchart LR
    the reviewers' instructions, and writes a verdict for each: keep or drop,
    the severity, and why. A bug is kept only if its scenario can happen in
    the code; a rule finding, if the code breaks the rule as written.
-5. `REVIEW.md` lists what was kept (or not verified), highest severity first,
-   then what was dropped and why, then each agent's mind, outcome, cost and
-   time. `review.json` holds the same for programs.
+5. The fixer gets what was kept and writes, for each, its fix as exact text
+   replacements in files of the head (or why it skips it). Habitat turns each
+   into a patch and checks it with `git apply --check` against the head, in
+   an index of its own: your working tree and index are not touched. A fix
+   whose text is not in the file, or is there more than once, is reported and
+   left out. `fixes.patch` holds every fix that applies, together.
+6. `REVIEW.md` lists what was kept (or not verified), highest severity first,
+   each with its fix, then what was dropped and why, then each agent's mind,
+   outcome, cost and time. `review.json` holds the same for programs.
+
+To take the fixes, check out the branch and apply them, then look at the
+change before you commit it:
+
+```bash
+git switch my-branch
+git apply ~/.habitat/agents/review-686be7df-6d8cf10e-3f2a/workspace/fixes.patch
+git diff
+```
 
 Each agent has its own history. Running the same command again resumes the
 review: agents that finished are not run again, and no model call is made
-twice. `habitat agents` shows the review as a tree; `habitat log NAME` shows
+twice. The same change with another `--mind`, `--budget` or settings is a
+new review, next to the first one. `habitat agents` shows the review as a tree; `habitat log NAME` shows
 each step of a reviewer.
 
 ## Settings
@@ -112,6 +133,10 @@ max_steps = 80
 [verifier]
 enabled = true
 mind = "openrouter/<vendor>/<model>"
+
+[fixer]
+enabled = true              # false: findings only, no fixes
+mind = "openrouter/<vendor>/<model>"
 ```
 
 - With no settings at the base, the review uses one reviewer,
@@ -125,8 +150,9 @@ mind = "openrouter/<vendor>/<model>"
 
 ## Budget and privacy
 
-The reviewers share 60% of the budget equally; the verifier gets what is
-left, including what the reviewers did not spend. The whole review never
+The reviewers share half of the budget equally. The verifier gets half of
+what is left, including what the reviewers did not spend (all of it when the
+fixer is off), and the fixer gets what is left after the verifier. The whole review never
 spends more than `budget_usd`.
 
 `privacy = "zdr"` is the default: with an `openrouter/` mind, only providers
@@ -152,13 +178,15 @@ Each finding in `findings.json` and `review.json`:
 
 In `review.json`, each also has its `id`, `found_by` (the reviewers) and the
 `verdict` (`keep`, `reason` and, for a dropped duplicate, `duplicate_of`;
-`null` when not verified). A finding kept over its duplicates lists their
+`null` when not verified) and the `fix` (`note`, and `patch` or the
+`problem` that kept it out; `null` when there is none). A finding kept over its duplicates lists their
 reviewers in `found_by` too.
 
 ## Limits for now
 
-- Reviews read code; they don't run it yet. Running the project's tests, and
-  bringing the whole service up to try a finding, come later.
+- Reviews read code; they don't run it yet. A fix is checked to apply, not
+  to work: running the project's tests on it, and bringing the whole service
+  up to try a finding, come later.
 - Local branches only: pull requests and comments on GitHub come later.
 - The reviewers and the verifier run on this computer, with no shell: they
   can read the repository and write in their own workspace, nothing else.
