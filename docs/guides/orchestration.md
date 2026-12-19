@@ -142,7 +142,7 @@ An agent with `--spawn` gets three tools:
 
 | Tool | What it does |
 | --- | --- |
-| `agent.spawn` | Spawns a child: a goal and done condition with its prompt, or a definition file from its workspace with `inputs`; optionally `budget_usd`, `mind`, `allow_domains`, and `permissions` it holds (`shell`, `read:/folder`, `spawn`, ...) |
+| `agent.spawn` | Spawns a child: a goal and done condition with its prompt, or a definition file from its workspace with `inputs`; optionally `budget_usd`, `mind`, `allow_domains`, `permissions` it holds (`shell`, `read:/folder`, `spawn`, ...) and `files` of its workspace to give it |
 | `agent.wait` | Sleeps until its children end (all, or `any`), holding no body; the run ends and the daemon wakes it |
 | `agent.result` | Reads what its children left now: how each ended, what it spent, and their files under `children/<name>/` |
 
@@ -179,6 +179,7 @@ twice: what a tool changed is recorded with the step itself.
 | Mind | the definition's, else the parent's | |
 | Domains | the definition's, else the parent's | domains the parent reaches |
 | Permissions | none: only its workspace | the parent's, or narrower |
+| Files | none | files of the parent's workspace, up to 64 MiB |
 
 Give a child permissions when you spawn it, with the same flags as
 `habitat grant`: `--shell`, `--browser`, `--read DIR`, `--write DIR`,
@@ -190,6 +191,30 @@ takes it from its children too.
 
 The money set aside for a child is no longer the parent's to spend, so the
 whole tree never spends more than you gave the first agent.
+
+### Files for a child
+
+A child starts with an empty workspace. Give it files or folders of its
+parent's workspace with `--file PATH` (repeat it), or `files` in
+`agent.spawn`. Each is copied to the same path in the child's workspace
+before it starts:
+
+```bash
+habitat spawn lead reviewer --from reviewer.md --file diff.patch --file rules/
+```
+
+```text
+gave     diff.patch
+gave     rules/style.md
+```
+
+- Paths are relative to the parent's workspace; a path outside it, a link or
+  a file that isn't there is refused, and nothing is made.
+- They are copies: what the child changes stays in its workspace, and comes
+  back only through its `exports`.
+- Copied once, when the child is made. Spawning the same name again (a
+  resumed parent, a script run twice) does not copy them over the child's
+  work.
 
 ## Stopping a tree
 
