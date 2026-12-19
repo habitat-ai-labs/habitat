@@ -24,6 +24,7 @@ struct Metadata {
 
 pub(super) struct Pull {
     endpoint: String,
+    pub number: u64,
     pub base: String,
     pub head: String,
 }
@@ -104,6 +105,14 @@ fn metadata(data: Value) -> Result<Metadata> {
 }
 
 impl Pull {
+    pub fn repository(&self) -> &str {
+        self.endpoint
+            .trim_start_matches("repos/")
+            .rsplit_once("/pulls/")
+            .unwrap()
+            .0
+    }
+
     pub fn resolve(repo: &Path, number: u64) -> Result<Self> {
         let remote = git(repo, &["remote", "get-url", "origin"])?;
         let endpoint = format!("repos/{}/pulls/{number}", slug(remote.trim())?);
@@ -128,6 +137,7 @@ impl Pull {
         println!("Reviewing {endpoint}");
         Ok(Self {
             endpoint,
+            number,
             base: info.base.sha,
             head: info.head.sha,
         })
@@ -402,6 +412,7 @@ mod tests {
     fn refuse_to_post_after_a_push_or_close() {
         let pull = Pull {
             endpoint: "".into(),
+            number: 1,
             base: "a".repeat(40),
             head: "b".repeat(40),
         };

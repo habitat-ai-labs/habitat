@@ -422,6 +422,26 @@ Write report.md in the workspace, then finish.
             code, output = run("review", *flags)
             check(f"reject incompatible arguments {flags}", code == 2, output)
 
+        # A subsequent push should produce a delta and keep the base settings.
+        code, output = run(*pr_args, "--incremental")
+        check("first incremental review reuses the full review", code == 0 and len(calls) == before, output)
+        shop("switch", "-q", "-c", "next")
+        (repo_dir / "new.py").write_text("x = 1\n", encoding="utf-8")
+        shop("add", "new.py")
+        shop("commit", "-q", "-m", "next push")
+        new_head = subprocess.check_output(["git", "-C", str(repo_dir), "rev-parse", "HEAD"], text=True).strip()
+        (git_dir / "pr.json").write_text(json.dumps(dict(refs, head={"sha": new_head}, state="open")), encoding="utf-8")
+        routes.update({"shop-rule": [found(), done], "code that does the wrong thing": [found(), done]})
+        code, output = run(*pr_args, "--incremental")
+        report_data = json.loads((preview / "review.json").read_text(encoding="utf-8"))
+        check("the next review starts at the previous successful head",
+              code == 0 and report_data["incremental"] and report_data["diff_base_sha"] == refs["head"]["sha"]
+              and report_data["head"]["sha"] == new_head, output)
+        before = len(calls)
+        code, output = run(*pr_args, "--incremental", "--post")
+        check("posting a delta reuses its preview", code == 0 and len(calls) == before, output)
+        shop("switch", "-q", "feature")
+
         def review_case(budget, first, second, status, completed, extra=None):
             routes.clear()
             replies.clear()

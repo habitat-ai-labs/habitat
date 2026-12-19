@@ -113,6 +113,9 @@ enum Command {
         /// Review a GitHub pull request on origin using gh. Writes a local preview.
         #[arg(long, conflicts_with_all = ["base", "head"], value_parser = clap::value_parser!(u64).range(1..))]
         pr: Option<u64>,
+        /// Review only commits since the last complete review of this PR.
+        #[arg(long, requires = "pr")]
+        incremental: bool,
         /// Publish new verified inline comments to GitHub (requires --pr).
         #[arg(long, requires = "pr")]
         post: bool,
@@ -776,6 +779,7 @@ fn execute(command: Command, root: &std::path::Path) -> Result<ExitCode, Box<dyn
         }
         Command::Review {
             pr,
+            incremental,
             post,
             base,
             head,
@@ -788,6 +792,7 @@ fn execute(command: Command, root: &std::path::Path) -> Result<ExitCode, Box<dyn
                 root,
                 review::Request {
                     pr,
+                    incremental,
                     post,
                     repo,
                     base,

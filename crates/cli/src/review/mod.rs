@@ -29,6 +29,7 @@ use std::time::Duration;
 
 mod github;
 mod reliability;
+mod state;
 use reliability::{checked_findings, checked_verdicts, exact_ids};
 
 const REVIEWER: &str = include_str!("reviewer.md");
@@ -53,6 +54,7 @@ const DEFAULT_MAX_DIFF_KIB: u64 = 400;
 #[derive(Debug)]
 pub struct Request {
     pub pr: Option<u64>,
+    pub incremental: bool,
     pub post: bool,
     pub repo: PathBuf,
     pub base: String,
@@ -737,7 +739,7 @@ pub fn review(root: &Path, mut request: Request) -> Result<ExitCode, Box<dyn Err
     }
     let base = commit(&repo, &request.base)?;
     let head = commit(&repo, &request.head)?;
-    let since = git(&repo, &["merge-base", &base, &head])
+    let merge_base = git(&repo, &["merge-base", &base, &head])
         .map_err(|_| format!("`{}` and `{}` share no history", request.base, request.head))?
         .trim()
         .to_owned();
@@ -780,6 +782,20 @@ pub fn review(root: &Path, mut request: Request) -> Result<ExitCode, Box<dyn Err
         return Err(format!("{CONFIG_DIR}/{context_name} is not at the base commit").into());
     }
 
+    let settings = serde_json::to_string(&(env!("CARGO_PKG_VERSION"), &mind, request.budget))?;
+    let mut store = pull
+        .as_ref()
+        .filter(|_| request.incremental)
+        .map(|pr| state::Store::open(root, pr))
+        .transpose()?;
+    let since = match (&store, &pull) {
+        (Some(store), Some(pr)) => store.state.start(&repo, pr, &settings, &merge_base),
+        _ => merge_base.clone(),
+    };
+    let delta = since != merge_base;
+    if delta {
+        println!("Incremental review since {}", short(&since));
+    }
     let diff = git(
         &repo,
         &[
@@ -864,10 +880,16 @@ pub fn review(root: &Path, mut request: Request) -> Result<ExitCode, Box<dyn Err
         request.mind.as_deref().unwrap_or(""),
         &request.budget.map(|b| b.to_string()).unwrap_or_default(),
     ]);
-    let name = format!("review-{}-{}-{digest}", short(&head), short(&base));
+    let name = if delta {
+        use sha2::{Digest, Sha256};
+        let key = serde_json::to_vec(&(&base, &head, &since, &settings))?;
+        format!("review-{:.24}", format!("{:x}", Sha256::digest(key)))
+    } else {
+        format!("review-{}-{}-{digest}", short(&head), short(&base))
+    };
     let change = Change {
         repo: &repo,
-        base: &base,
+        base: &since,
         head: &head,
         language: &language,
         privacy,
@@ -1143,10 +1165,17 @@ pub fn review(root: &Path, mut request: Request) -> Result<ExitCode, Box<dyn Err
             let _ = std::fs::remove_file(&patch_path);
         }
     }
-    std::fs::write(out.join("REVIEW.md"), summary.markdown())?;
+    let mut markdown = summary.markdown();
+    let mut report = summary.json();
+    report["diff_base_sha"] = json!(since);
+    report["incremental"] = json!(delta);
+    if delta {
+        markdown.insert_str(0,&format!("**Incremental review** - only changes since {}. Earlier findings are outside this report.\n\n",short(&since)));
+    }
+    std::fs::write(out.join("REVIEW.md"), markdown)?;
     std::fs::write(
         out.join("review.json"),
-        serde_json::to_string_pretty(&summary.json())?,
+        serde_json::to_string_pretty(&report)?,
     )?;
     println!("Review status: {}", summary.status().label());
     println!("{}", summary.headline());
@@ -1163,7 +1192,13 @@ pub fn review(root: &Path, mut request: Request) -> Result<ExitCode, Box<dyn Err
         );
     }
     if let Some(pr) = pull {
-        pr.report(&repo, &since, &summary, &out, request.post)?;
+        pr.report(&repo, &merge_base, &summary, &out, request.post)?;
+        if summary.status() == reliability::Status::Complete
+            && let Some(store) = &mut store
+        {
+            store.state.advance(&pr, since, settings);
+            store.save()?;
+        }
     }
     Ok(summary.status().exit_code())
 }
