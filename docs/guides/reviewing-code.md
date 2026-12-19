@@ -13,6 +13,42 @@ file, [read-only git tools](bodies.md#reading-a-git-repository), output held
 to a [JSON Schema](defining-agents.md#a-json-result-with-a-fixed-shape) and
 [privacy](models.md#privacy-and-routing) asked of the provider.
 
+## Review a GitHub pull request
+
+Use a clone with a github.com `origin` (HTTPS or SSH) and an authenticated
+GitHub CLI (`gh auth login`). Git must also be able to fetch from origin.
+Run this from the clone, or give its path with `--repo`.
+
+```bash
+habitat review --pr 42 --out review
+```
+
+Habitat reads both commit IDs from GitHub and fetches any missing objects
+without switching branches. It reads settings from the base commit. Use
+`--mind` if the base has no default model. You cannot combine `--pr` with
+`--base` or `--head`.
+
+Read `review/REVIEW.md` and inspect `review/github-review.json` for the
+candidate inline comments. No comments are sent by default. To run the
+review and publish new comments in a single GitHub review, use:
+
+```bash
+habitat review --pr 42 --out review --post
+```
+
+This resolves the current commits again. If they changed since your preview,
+Habitat reviews the new revision. It does not upload an edited preview file.
+Only a complete review can post. Each comment needs a kept verdict and
+a line added or modified in the PR. Habitat includes a GitHub suggestion
+only for a checked replacement of that single line. Other fixes stay in
+the local patch. Comments over 60,000 bytes are local only.
+
+Habitat skips existing right-side comments with the same path, current
+line and first line of text (ignoring case and spacing). It checks both
+commit IDs and the open state again just before posting. Concurrent
+publishers can still race. A comment review never approves or blocks a PR.
+The GitHub Actions workflow below continues to publish a summary separately.
+
 ## Review a branch
 
 From inside the repository:

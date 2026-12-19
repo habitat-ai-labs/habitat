@@ -27,6 +27,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::Duration;
 
+mod github;
 mod reliability;
 use reliability::{checked_findings, checked_verdicts, exact_ids};
 
@@ -51,6 +52,8 @@ const DEFAULT_MAX_DIFF_KIB: u64 = 400;
 /// What `habitat review` was asked.
 #[derive(Debug)]
 pub struct Request {
+    pub pr: Option<u64>,
+    pub post: bool,
     pub repo: PathBuf,
     pub base: String,
     pub head: String,
@@ -718,12 +721,20 @@ impl Change<'_> {
 }
 
 /// Runs `habitat review`.
-pub fn review(root: &Path, request: Request) -> Result<ExitCode, Box<dyn Error>> {
+pub fn review(root: &Path, mut request: Request) -> Result<ExitCode, Box<dyn Error>> {
     let repo = PathBuf::from(
         git(&request.repo, &["rev-parse", "--show-toplevel"])
             .map_err(|_| format!("{} is not in a git repository", request.repo.display()))?
             .trim(),
     );
+    let pull = request
+        .pr
+        .map(|n| github::Pull::resolve(&repo, n))
+        .transpose()?;
+    if let Some(pr) = &pull {
+        request.base.clone_from(&pr.base);
+        request.head.clone_from(&pr.head);
+    }
     let base = commit(&repo, &request.base)?;
     let head = commit(&repo, &request.head)?;
     let since = git(&repo, &["merge-base", &base, &head])
@@ -1150,6 +1161,9 @@ pub fn review(root: &Path, request: Request) -> Result<ExitCode, Box<dyn Error>>
             patch_path.display(),
             patch_path.display()
         );
+    }
+    if let Some(pr) = pull {
+        pr.report(&repo, &since, &summary, &out, request.post)?;
     }
     Ok(summary.status().exit_code())
 }

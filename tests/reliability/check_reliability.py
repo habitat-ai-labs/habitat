@@ -385,6 +385,43 @@ Write report.md in the workspace, then finish.
         code, again = run("review", "--repo", str(repo_dir), "--base", "main", "--head", "feature")
         check("running the same review again makes no new model call",
               code == 0 and len(calls) == before and "2 finding(s) to look at" in again, again)
+        # Replay against a local gh stand-in. The previous review is cached.
+        fake = home / ("gh.exe" if os.name == "nt" else "gh")
+        subprocess.run(["rustc", "--edition=2024", str(Path(__file__).with_name("fake_gh.rs")),
+                        "-o", str(fake)], check=True, cwd=home)
+        env["PATH"] = str(home) + os.pathsep + env["PATH"]
+        shop("remote", "add", "origin", "git@github.com:fixture/shop.git")
+        git_dir = repo_dir / ".git"
+        refs = {key: {"sha": subprocess.check_output(
+            ["git", "-C", str(repo_dir), "rev-parse", ref], text=True).strip()}
+                for key, ref in [("base", "main"), ("head", "feature")]}
+        (git_dir / "pr.json").write_text(json.dumps(dict(refs, state="open")), encoding="utf-8")
+        (git_dir / "pages.json").write_text("[[]]", encoding="utf-8")
+        posted = git_dir / "posted.json"
+        preview = home / "preview"
+        pr_args = ("review", "--repo", str(repo_dir), "--pr", "42", "--out", str(preview))
+        code, output = run(*pr_args)
+        draft = preview / "github-review.json"
+        check("PR preview is local and reuses the exact commits",
+              code == 0 and not posted.exists() and draft.exists() and len(calls) == before, output)
+        code, output = run(*pr_args, "--post")
+        payload = json.loads(posted.read_text(encoding="utf-8")) if posted.exists() else {}
+        check("only verified findings on changed lines are posted",
+              code == 0 and payload.get("event") == "COMMENT"
+              and payload.get("commit_id") == refs["head"]["sha"]
+              and len(payload.get("comments", [])) == 2
+              and all(c["line"] == 2 and c["path"] == "price.py" and c["side"] == "RIGHT"
+                      for c in payload["comments"]), output + str(payload))
+        (git_dir / "pages.json").write_text(json.dumps([[], payload.get("comments", [])]),
+                                             encoding="utf-8")
+        code, output = run(*pr_args, "--post")
+        check("PR comments are deduplicated across pages",
+              code == 0 and "No new inline comments" in output, output)
+        for flags in [("--pr", "0"), ("--post",), ("--pr", "1", "--head", "feature"),
+                      ("--pr", "1", "--base", "main")]:
+            code, output = run("review", *flags)
+            check(f"reject incompatible arguments {flags}", code == 2, output)
+
         def review_case(budget, first, second, status, completed, extra=None):
             routes.clear()
             replies.clear()

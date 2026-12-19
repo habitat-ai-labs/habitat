@@ -110,6 +110,12 @@ enum Command {
     /// .habitat/review/review.toml at the base commit. Running it again
     /// resumes it. Writes REVIEW.md, review.json and fixes.patch.
     Review {
+        /// Review a GitHub pull request on origin using gh. Writes a local preview.
+        #[arg(long, conflicts_with_all = ["base", "head"], value_parser = clap::value_parser!(u64).range(1..))]
+        pr: Option<u64>,
+        /// Publish new verified inline comments to GitHub (requires --pr).
+        #[arg(long, requires = "pr")]
+        post: bool,
         /// The branch or commit the change goes into.
         #[arg(long, default_value = "main")]
         base: String,
@@ -769,6 +775,8 @@ fn execute(command: Command, root: &std::path::Path) -> Result<ExitCode, Box<dyn
             }
         }
         Command::Review {
+            pr,
+            post,
             base,
             head,
             repo,
@@ -779,6 +787,8 @@ fn execute(command: Command, root: &std::path::Path) -> Result<ExitCode, Box<dyn
             return review::review(
                 root,
                 review::Request {
+                    pr,
+                    post,
                     repo,
                     base,
                     head,
