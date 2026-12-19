@@ -291,6 +291,7 @@ Options:
       --write <DIR>            Let it change this folder, inside one PARENT may change. Repeat for several
       --secret <NAME>          Let it use this secret, if PARENT may. Repeat for several
       --mcp <NAME>             Let it use this MCP server, if PARENT may. Repeat for several
+      --file <PATH>            A file or folder of PARENT's workspace (relative to it), copied to the same place in the child's. Repeat for several
       --spawn                  Let it spawn its own children: as many as PARENT may and one level less, unless --max-children or --max-depth say fewer
       --max-children <N>       With --spawn: how many children it may spawn in all
       --max-depth <N>          With --spawn: how many levels below it
@@ -326,6 +327,26 @@ Arguments:
 
 Options:
       --json        Print JSON, one object per child, for scripts
+```
+
+## Review code
+
+See [Reviewing code](../guides/reviewing-code.md).
+
+### `habitat review`
+
+```text
+Review a change to a git repository with agents: reviewers side by side, a verifier that keeps or drops each finding, and a fixer that proposes a patch for each one kept. Settings come from .habitat/review/review.toml at the base commit. Running it again resumes it. Writes REVIEW.md, review.json and fixes.patch
+
+Usage: habitat review [OPTIONS]
+
+Options:
+      --base <BASE>      The branch or commit the change goes into [default: main]
+      --head <HEAD>      The change: a branch or commit [default: HEAD]
+      --repo <REPO>      The repository (any folder inside it) [default: .]
+      --mind <MIND>      The mind of every agent that does not name its own (default: the settings' `mind`)
+      --budget <BUDGET>  Dollars for the whole review (default: the settings', else 1)
+      --out <DIR>        Where to write REVIEW.md, review.json and fixes.patch (default: the review agent's workspace)
 ```
 
 ## Move between machines

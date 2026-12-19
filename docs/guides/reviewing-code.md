@@ -182,11 +182,39 @@ In `review.json`, each also has its `id`, `found_by` (the reviewers) and the
 `problem` that kept it out; `null` when there is none). A finding kept over its duplicates lists their
 reviewers in `found_by` too.
 
+## On GitHub pull requests
+
+Habitat reviews its own pull requests with
+[`.github/workflows/review.yml`](https://github.com/habitat-ai-labs/habitat/blob/main/.github/workflows/review.yml):
+copy it into your repository's `.github/workflows/`, add your model key as a
+repository secret (`OPENROUTER_API_KEY`, in Settings › Secrets and variables
+› Actions) and commit your `.habitat/review/`. On each pull request it:
+
+1. checks out the base branch and fetches the pull request's commits without
+   checking them out: the reviewers read them as git objects, and nothing
+   from the pull request runs;
+2. installs the latest Habitat and runs `habitat review --base <base sha>
+   --head <head sha>`;
+3. posts `REVIEW.md` as one comment, and updates that comment on every new
+   push instead of adding another;
+4. keeps `REVIEW.md`, `review.json` and `fixes.patch` as the run's files.
+
+Someone else's money is spent on every review, so it runs on its own only
+for the repository's owners, members and collaborators. For anyone else, a
+maintainer adds the `habitat-review` label after reading the change; a new
+push needs the label again (remove it and add it back).
+
+It uses `pull_request_target`, so the workflow and the review settings come
+from the base branch: a pull request can't change how it is reviewed nor
+reach the secret. The model key is only given to the review step and the
+GitHub token only to the step that comments.
+
 ## Limits for now
 
 - Reviews read code; they don't run it yet. A fix is checked to apply, not
   to work: running the project's tests on it, and bringing the whole service
   up to try a finding, come later.
-- Local branches only: pull requests and comments on GitHub come later.
+- On GitHub, one comment with the report: comments on the changed lines,
+  with suggestions you can commit, come later.
 - The reviewers and the verifier run on this computer, with no shell: they
   can read the repository and write in their own workspace, nothing else.
