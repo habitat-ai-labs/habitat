@@ -51,6 +51,21 @@ impl HostAccess {
             .unwrap_or(false)
     }
 
+    /// The folders granted now, read or read and write.
+    pub fn granted_folders(&self) -> Vec<PathBuf> {
+        let Ok(grants) = self.grants() else {
+            return Vec::new();
+        };
+        grants
+            .of(&self.agent_id)
+            .iter()
+            .filter_map(|g| match &g.permission {
+                Permission::Read { path } | Permission::Write { path } => Some(path.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// The folders granted now, as `path (read)` or `path (read and write)`.
     pub fn folders(&self) -> Vec<String> {
         let Ok(grants) = self.grants() else {

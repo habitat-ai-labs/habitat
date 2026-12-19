@@ -28,6 +28,7 @@ pub mod host_tools;
 pub mod lifecycle;
 pub mod mcp;
 pub mod memory;
+pub mod repo_tools;
 pub mod tools;
 pub mod verify;
 
