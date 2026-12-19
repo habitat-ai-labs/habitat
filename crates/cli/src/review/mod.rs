@@ -1,0 +1,1157 @@
+//! `habitat review`: reviews a change to a git repository with agents.
+//!
+//! A recipe built only from public pieces of Habitat. Code, not a model,
+//! runs it:
+//!
+//! 1. Resolve the base and head commits; read the project's settings from
+//!    `.habitat/review/` at the base, so a change can't loosen its own
+//!    review; write the diff.
+//! 2. Make a `review-...` agent that holds the budget, and one child per
+//!    reviewer, side by side, each reading the repository at the head with
+//!    the `repo.*` tools and writing `findings.json`, held to a schema.
+//! 3. Merge their findings, one per problem.
+//! 4. A verifier child keeps or drops each, with a reason.
+//! 5. Write `REVIEW.md` and `review.json`.
+//!
+//! Each step is an agent with its own history, so running the same review
+//! again resumes it: no model call is made twice.
+
+use crate::tree::{self, ChildReach};
+use crate::{NewAgent, daemon, service};
+use habitat_core::grants::{Grants, Permission};
+use habitat_core::history::{self, History};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::error::Error;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode, Stdio};
+use std::time::Duration;
+
+const REVIEWER: &str = include_str!("reviewer.md");
+const VERIFIER: &str = include_str!("verifier.md");
+const CORRECTNESS: &str = include_str!("correctness.md");
+const SECURITY: &str = include_str!("security.md");
+
+/// Where a project keeps its review settings, at the base commit.
+pub const CONFIG_DIR: &str = ".habitat/review";
+/// The settings file in [`CONFIG_DIR`].
+pub const CONFIG_FILE: &str = "review.toml";
+/// The whole review's budget when the settings don't say.
+pub const DEFAULT_BUDGET_USD: f64 = 1.0;
+/// The share of the budget the reviewers get; the verifier gets the rest.
+const REVIEWERS_SHARE: f64 = 0.6;
+/// The largest diff reviewed when the settings don't say, in KiB.
+const DEFAULT_MAX_DIFF_KIB: u64 = 400;
+
+/// What `habitat review` was asked.
+#[derive(Debug)]
+pub struct Request {
+    pub repo: PathBuf,
+    pub base: String,
+    pub head: String,
+    pub mind: Option<String>,
+    pub budget: Option<f64>,
+    pub out: Option<PathBuf>,
+}
+
+/// `.habitat/review/review.toml`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    /// The mind of every agent that does not name its own.
+    pub mind: Option<String>,
+    /// The language findings are written in. Default: English.
+    pub language: Option<String>,
+    pub budget_usd: Option<f64>,
+    /// `zdr` (default), `no-training` or `none`.
+    pub privacy: Option<String>,
+    /// A file of [`CONFIG_DIR`] about the repository, given to every agent.
+    /// Default: `context.md`, when it exists.
+    pub context: Option<String>,
+    pub max_diff_kib: Option<u64>,
+    #[serde(default)]
+    pub reviewers: Vec<ReviewerConfig>,
+    pub verifier: Option<VerifierConfig>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewerConfig {
+    pub name: String,
+    /// A file of [`CONFIG_DIR`], or `builtin:correctness`,
+    /// `builtin:security`.
+    pub instructions: String,
+    pub mind: Option<String>,
+    pub max_steps: Option<u64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VerifierConfig {
+    pub enabled: Option<bool>,
+    pub mind: Option<String>,
+    pub max_steps: Option<u64>,
+}
+
+/// One problem a reviewer found, as `findings.json` holds it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Finding {
+    pub rule: String,
+    pub title: String,
+    pub severity: String,
+    pub file: String,
+    pub line_start: u64,
+    pub line_end: u64,
+    pub what: String,
+    pub why: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggestion: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<String>,
+}
+
+/// A finding after merging, with the reviewers that found it.
+#[derive(Debug, Clone, Serialize)]
+pub struct Candidate {
+    pub id: String,
+    pub found_by: Vec<String>,
+    #[serde(flatten)]
+    pub finding: Finding,
+}
+
+/// What the verifier said of one candidate.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Verdict {
+    pub id: String,
+    pub keep: bool,
+    pub severity: String,
+    pub reason: String,
+}
+
+/// How one agent of the review went.
+#[derive(Debug, Serialize)]
+pub struct AgentReport {
+    pub name: String,
+    pub role: String,
+    pub mind: String,
+    pub outcome: String,
+    pub spent_usd: f64,
+    pub seconds: u64,
+}
+
+/// The schema of `findings.json`.
+pub fn findings_schema() -> Value {
+    let level = json!({"enum": ["high", "medium", "low"]});
+    json!({
+        "type": "object",
+        "required": ["findings"],
+        "additionalProperties": false,
+        "properties": {"findings": {"type": "array", "items": {
+            "type": "object",
+            "required": ["rule", "title", "severity", "file", "line_start", "line_end", "what", "why"],
+            "additionalProperties": false,
+            "properties": {
+                "rule": {"type": "string", "minLength": 1},
+                "title": {"type": "string", "minLength": 1, "maxLength": 200},
+                "severity": level,
+                "file": {"type": "string", "minLength": 1},
+                "line_start": {"type": "integer", "minimum": 1},
+                "line_end": {"type": "integer", "minimum": 1},
+                "what": {"type": "string", "minLength": 1},
+                "why": {"type": "string", "minLength": 1},
+                "suggestion": {"type": "string"},
+                "confidence": level
+            }
+        }}}
+    })
+}
+
+/// The schema of `verdicts.json`.
+pub fn verdicts_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["verdicts"],
+        "additionalProperties": false,
+        "properties": {"verdicts": {"type": "array", "items": {
+            "type": "object",
+            "required": ["id", "keep", "severity", "reason"],
+            "additionalProperties": false,
+            "properties": {
+                "id": {"type": "string", "pattern": "^F[0-9]+$"},
+                "keep": {"type": "boolean"},
+                "severity": {"enum": ["high", "medium", "low"]},
+                "reason": {"type": "string", "minLength": 1}
+            }
+        }}}
+    })
+}
+
+fn rank(severity: &str) -> u8 {
+    match severity {
+        "high" => 3,
+        "medium" => 2,
+        "low" => 1,
+        _ => 0,
+    }
+}
+
+/// One candidate per problem: findings on the same file, with lines that
+/// overlap and the same rule, are one, at the highest severity found and
+/// with every reviewer that found it. Ids follow file and line order.
+pub fn merge(found: Vec<(String, Finding)>) -> Vec<Candidate> {
+    let mut merged: Vec<Candidate> = Vec::new();
+    for (reviewer, finding) in found {
+        let same = merged.iter_mut().find(|c| {
+            let other = &c.finding;
+            other.file == finding.file
+                && other.rule.eq_ignore_ascii_case(&finding.rule)
+                && other.line_start <= finding.line_end.max(finding.line_start)
+                && finding.line_start <= other.line_end.max(other.line_start)
+        });
+        match same {
+            Some(candidate) => {
+                if !candidate.found_by.contains(&reviewer) {
+                    candidate.found_by.push(reviewer);
+                }
+                if rank(&finding.severity) > rank(&candidate.finding.severity) {
+                    let found_by = std::mem::take(&mut candidate.found_by);
+                    *candidate = Candidate {
+                        id: String::new(),
+                        found_by,
+                        finding,
+                    };
+                }
+            }
+            None => merged.push(Candidate {
+                id: String::new(),
+                found_by: vec![reviewer],
+                finding,
+            }),
+        }
+    }
+    merged.sort_by(|a, b| {
+        (&a.finding.file, a.finding.line_start).cmp(&(&b.finding.file, b.finding.line_start))
+    });
+    for (i, candidate) in merged.iter_mut().enumerate() {
+        candidate.id = format!("F{}", i + 1);
+    }
+    merged
+}
+
+/// The findings in a `findings.json`, or why it can't be read.
+pub fn read_findings(text: &str) -> Result<Vec<Finding>, String> {
+    #[derive(Deserialize)]
+    struct File {
+        findings: Vec<Finding>,
+    }
+    serde_json::from_str::<File>(text)
+        .map(|f| f.findings)
+        .map_err(|e| e.to_string())
+}
+
+/// The verdicts in a `verdicts.json`, or why it can't be read.
+pub fn read_verdicts(text: &str) -> Result<Vec<Verdict>, String> {
+    #[derive(Deserialize)]
+    struct File {
+        verdicts: Vec<Verdict>,
+    }
+    serde_json::from_str::<File>(text)
+        .map(|f| f.verdicts)
+        .map_err(|e| e.to_string())
+}
+
+/// Whether `name` can name a reviewer: a-z, 0-9, `-`, up to 32.
+fn valid_role(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 32
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
+/// Text written by people, made safe for a definition: `{{` would be read
+/// as an input to fill.
+fn plain(text: &str) -> String {
+    text.replace("{{", "{ {").trim().to_owned()
+}
+
+fn git(repo: &Path, args: &[&str]) -> Result<String, String> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["-c", "core.quotePath=false"])
+        .args(args)
+        .env("GIT_PAGER", "cat")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("can't run git: {e}"))?;
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    } else {
+        Err(String::from_utf8_lossy(&output.stderr).trim().to_owned())
+    }
+}
+
+fn commit(repo: &Path, rev: &str) -> Result<String, String> {
+    if rev.is_empty() || rev.starts_with('-') {
+        return Err(format!("`{rev}` is not a commit"));
+    }
+    git(
+        repo,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+            &format!("{rev}^{{commit}}"),
+        ],
+    )
+    .map(|sha| sha.trim().to_owned())
+    .map_err(|_| format!("`{rev}` is not a commit in {}", repo.display()))
+}
+
+/// A file of [`CONFIG_DIR`] at `base`, if it is there.
+fn config_file(repo: &Path, base: &str, name: &str) -> Result<Option<String>, String> {
+    if !habitat_core::definition::valid_export(name) {
+        return Err(format!(
+            "`{name}`: name a file inside {CONFIG_DIR}, such as rules.md"
+        ));
+    }
+    let path = format!("{base}:{CONFIG_DIR}/{name}");
+    if git(repo, &["cat-file", "-e", &path]).is_err() {
+        return Ok(None);
+    }
+    git(repo, &["show", &path]).map(Some)
+}
+
+/// One agent to make: its role, name and definition.
+struct Role {
+    role: String,
+    name: String,
+    mind: String,
+    definition: String,
+    budget_usd: f64,
+    files: Vec<String>,
+}
+
+struct Change<'a> {
+    repo: &'a Path,
+    base: &'a str,
+    head: &'a str,
+    language: &'a str,
+    privacy: Option<&'a str>,
+    context: Option<&'a str>,
+}
+
+impl Change<'_> {
+    fn fill(&self, template: &str) -> String {
+        template
+            .replace("%REPO%", &self.repo.display().to_string())
+            .replace("%BASE%", self.base)
+            .replace("%HEAD%", self.head)
+            .replace("%LANGUAGE%", self.language)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn definition(
+        &self,
+        name: &str,
+        goal: &str,
+        done: &str,
+        mind: &str,
+        max_steps: u64,
+        output: &str,
+        schema: &Value,
+        body: &str,
+    ) -> String {
+        let schema = serde_json::to_string_pretty(schema).unwrap_or_default();
+        let schema: String = schema.lines().map(|l| format!("  {l}\n")).collect();
+        let privacy = self
+            .privacy
+            .map(|p| format!("privacy: {p}\n"))
+            .unwrap_or_default();
+        let mut text = format!(
+            "---\nname: {name}\ngoal: {goal}\ndone_when: {done}\nmind: {mind}\nbody: host\n\
+             tools: [repo, file.read, file.write]\nmax_steps: {max_steps}\n{privacy}\
+             verify:\n  - schema: {output}\noutput_schema: |\n{schema}exports: [{output}]\n---\n{}\n",
+            body.trim()
+        );
+        if let Some(context) = self.context {
+            text.push_str("\n## About this repository\n\n");
+            text.push_str(&plain(context));
+            text.push('\n');
+        }
+        text
+    }
+}
+
+/// Runs `habitat review`.
+pub fn review(root: &Path, request: Request) -> Result<ExitCode, Box<dyn Error>> {
+    let repo = PathBuf::from(
+        git(&request.repo, &["rev-parse", "--show-toplevel"])
+            .map_err(|_| format!("{} is not in a git repository", request.repo.display()))?
+            .trim(),
+    );
+    let base = commit(&repo, &request.base)?;
+    let head = commit(&repo, &request.head)?;
+    let since = git(&repo, &["merge-base", &base, &head])
+        .map_err(|_| format!("`{}` and `{}` share no history", request.base, request.head))?
+        .trim()
+        .to_owned();
+    let short = |sha: &str| sha.chars().take(8).collect::<String>();
+
+    let config_text = config_file(&repo, &base, CONFIG_FILE)?;
+    let config: Config = match &config_text {
+        Some(text) => toml::from_str(text)
+            .map_err(|e| format!("{CONFIG_DIR}/{CONFIG_FILE} at {}: {e}", short(&base)))?,
+        None => Config::default(),
+    };
+    if config_text.is_none() {
+        println!(
+            "note: no {CONFIG_DIR}/{CONFIG_FILE} at {} ({}); using the built-in reviewers. \
+             Settings are read from the base, never from the change itself.",
+            request.base,
+            short(&base)
+        );
+    }
+    let Some(mind) = request.mind.clone().or(config.mind.clone()) else {
+        eprintln!(
+            "habitat review: say which mind reviews: --mind <provider>/<model>, or `mind` in {CONFIG_DIR}/{CONFIG_FILE}."
+        );
+        return Ok(ExitCode::from(2));
+    };
+    let privacy = match config.privacy.as_deref().unwrap_or("zdr") {
+        "none" => None,
+        p @ ("zdr" | "no-training") => Some(p),
+        other => {
+            return Err(format!("privacy = \"{other}\": use zdr, no-training or none").into());
+        }
+    };
+    let language = config.language.clone().unwrap_or_else(|| "English".into());
+    let context_name = config
+        .context
+        .clone()
+        .unwrap_or_else(|| "context.md".into());
+    let context = config_file(&repo, &base, &context_name)?;
+    if config.context.is_some() && context.is_none() {
+        return Err(format!("{CONFIG_DIR}/{context_name} is not at the base commit").into());
+    }
+
+    let diff = git(
+        &repo,
+        &[
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            &since,
+            &head,
+        ],
+    )?;
+    if diff.trim().is_empty() {
+        println!(
+            "Nothing to review: {} adds nothing to {}.",
+            request.head, request.base
+        );
+        return Ok(ExitCode::SUCCESS);
+    }
+    let max_kib = config.max_diff_kib.unwrap_or(DEFAULT_MAX_DIFF_KIB);
+    if diff.len() as u64 > max_kib * 1024 {
+        eprintln!(
+            "habitat review: the change is {} KiB, more than {max_kib} KiB. Review a smaller range, or raise `max_diff_kib` in {CONFIG_DIR}/{CONFIG_FILE}.",
+            diff.len() / 1024
+        );
+        return Ok(ExitCode::from(2));
+    }
+    let stat = git(&repo, &["diff", "--shortstat", &since, &head])?;
+
+    let mut reviewers = config.reviewers;
+    if reviewers.is_empty() {
+        reviewers.push(ReviewerConfig {
+            name: "correctness".into(),
+            instructions: "builtin:correctness".into(),
+            mind: None,
+            max_steps: None,
+        });
+    }
+    let mut instructions = Vec::new();
+    for reviewer in &reviewers {
+        if !valid_role(&reviewer.name) || reviewer.name == "verifier" {
+            return Err(format!(
+                "reviewer `{}`: name it with a-z, 0-9 and `-` (not `verifier`)",
+                reviewer.name
+            )
+            .into());
+        }
+        if reviewers.iter().filter(|r| r.name == reviewer.name).count() > 1 {
+            return Err(format!("two reviewers are named `{}`", reviewer.name).into());
+        }
+        let text = match reviewer.instructions.strip_prefix("builtin:") {
+            Some("correctness") => CORRECTNESS.to_owned(),
+            Some("security") => SECURITY.to_owned(),
+            Some(other) => {
+                return Err(format!(
+                    "reviewer `{}`: no builtin:{other}; there are builtin:correctness and builtin:security",
+                    reviewer.name
+                )
+                .into());
+            }
+            None => config_file(&repo, &base, &reviewer.instructions)?.ok_or_else(|| {
+                format!(
+                    "reviewer `{}`: {CONFIG_DIR}/{} is not at the base commit",
+                    reviewer.name, reviewer.instructions
+                )
+            })?,
+        };
+        instructions.push(text);
+    }
+    let verifier = config.verifier.unwrap_or_default();
+    let total = request
+        .budget
+        .or(config.budget_usd)
+        .unwrap_or(DEFAULT_BUDGET_USD);
+
+    // The agent that holds the budget: one per base and head, so running
+    // the same review again resumes it.
+    let name = format!("review-{}-{}", short(&head), short(&base));
+    let change = Change {
+        repo: &repo,
+        base: &base,
+        head: &head,
+        language: &language,
+        privacy,
+        context: context.as_deref(),
+    };
+    println!(
+        "Reviewing {} ({}) against {} ({}):{}",
+        request.head,
+        short(&head),
+        request.base,
+        short(&base),
+        stat.trim_end()
+    );
+    let mut parent = match History::open(root, &name) {
+        Ok(history) => {
+            println!("Resuming `{name}`: what is done is not done again.");
+            history
+        }
+        Err(_) => {
+            let made = crate::prepare_agent(
+                NewAgent {
+                    goal: Some(format!("Review {} against {}", short(&head), short(&base))),
+                    done: Some("REVIEW.md lists what the verifier kept".into()),
+                    budget: Some(total),
+                    ttl_days: Some(7),
+                    ..NewAgent::default()
+                },
+                &crate::Defaults::default(),
+            )??;
+            let mut history = crate::make_agent(root, &name, &made)?;
+            let mut grants = Grants::open(&crate::grants_path(root))?;
+            grants.grant(
+                &mut history,
+                &[
+                    Permission::folder(&repo, false)?,
+                    Permission::Spawn {
+                        children: reviewers.len() as u32 + 1,
+                        depth: 1,
+                    },
+                ],
+                &crate::host_label(),
+            )?;
+            history
+        }
+    };
+    let _lock = crate::lock_run(&parent)
+        .map_err(|_| format!("`{name}` is running in another `habitat review`"))?;
+    let workspace = parent.dir().join("workspace");
+    std::fs::create_dir_all(workspace.join("rules"))?;
+    std::fs::write(workspace.join("diff.patch"), &diff)?;
+    for (reviewer, text) in reviewers.iter().zip(&instructions) {
+        std::fs::write(
+            workspace
+                .join("rules")
+                .join(format!("{}.md", reviewer.name)),
+            text,
+        )?;
+    }
+    if let Some(context) = &context {
+        std::fs::write(workspace.join("rules").join("context.md"), context)?;
+    }
+
+    // Reviewers, side by side.
+    let share = total * REVIEWERS_SHARE / reviewers.len() as f64;
+    let mut roles = Vec::new();
+    for (reviewer, text) in reviewers.iter().zip(&instructions) {
+        let mind = reviewer.mind.clone().unwrap_or_else(|| mind.clone());
+        let body = change.fill(REVIEWER).replace("%FOCUS%", &plain(text));
+        roles.push(Role {
+            role: reviewer.name.clone(),
+            name: format!("{name}-{}", reviewer.name),
+            definition: change.definition(
+                &reviewer.name,
+                &format!("Review {} for: {}", short(&head), reviewer.name),
+                "findings.json lists the problems found, or none",
+                &mind,
+                reviewer.max_steps.unwrap_or(60),
+                "findings.json",
+                &findings_schema(),
+                &body,
+            ),
+            mind,
+            budget_usd: share,
+            files: vec!["diff.patch".into()],
+        });
+    }
+    let mut agents = Vec::new();
+    let mut found = Vec::new();
+    run_roles(root, &mut parent, &roles, "reviewers")?;
+    for role in &roles {
+        let (report, file) = gather(root, &mut parent, role, "findings.json")?;
+        match file.map(|text| read_findings(&text)) {
+            Some(Ok(findings)) => {
+                println!("  {}: {} finding(s)", role.role, findings.len());
+                found.extend(findings.into_iter().map(|f| (role.role.clone(), f)));
+            }
+            Some(Err(why)) => println!("  {}: findings.json can't be read: {why}", role.role),
+            None => println!("  {}: {}", role.role, report.outcome),
+        }
+        agents.push(report);
+    }
+
+    let candidates = merge(found);
+    std::fs::write(
+        workspace.join("candidates.json"),
+        serde_json::to_string_pretty(&json!({"findings": candidates}))?,
+    )?;
+    let mut verdicts = None;
+    if verifier.enabled.unwrap_or(true) && !candidates.is_empty() {
+        let records = parent.records()?;
+        let left = parent.manifest()?.limits.budget_usd - history::set_aside_usd(&records);
+        let mind = verifier.mind.clone().unwrap_or_else(|| mind.clone());
+        let role = Role {
+            role: "verifier".into(),
+            name: format!("{name}-verifier"),
+            definition: change.definition(
+                "verifier",
+                &format!("Keep or drop each finding about {}", short(&head)),
+                "verdicts.json has a verdict for every finding in candidates.json",
+                &mind,
+                verifier.max_steps.unwrap_or(80),
+                "verdicts.json",
+                &verdicts_schema(),
+                &change.fill(VERIFIER),
+            ),
+            mind,
+            budget_usd: left,
+            files: vec![
+                "diff.patch".into(),
+                "candidates.json".into(),
+                "rules".into(),
+            ],
+        };
+        if left <= 0.0 && History::open(root, &role.name).is_err() {
+            println!("  verifier: no budget left; the findings are not verified");
+        } else {
+            run_roles(root, &mut parent, std::slice::from_ref(&role), "verifier")?;
+            let (report, file) = gather(root, &mut parent, &role, "verdicts.json")?;
+            match file.map(|text| read_verdicts(&text)) {
+                Some(Ok(list)) => verdicts = Some(list),
+                Some(Err(why)) => println!("  verifier: verdicts.json can't be read: {why}"),
+                None => println!("  verifier: {}", report.outcome),
+            }
+            agents.push(report);
+        }
+    }
+
+    let summary = Summary {
+        repo: repo.display().to_string(),
+        base: request.base.clone(),
+        base_sha: base.clone(),
+        head: request.head.clone(),
+        head_sha: head.clone(),
+        candidates,
+        verdicts,
+        agents,
+    };
+    let out = request.out.clone().unwrap_or_else(|| workspace.clone());
+    std::fs::create_dir_all(&out)?;
+    std::fs::write(out.join("REVIEW.md"), summary.markdown())?;
+    std::fs::write(
+        out.join("review.json"),
+        serde_json::to_string_pretty(&summary.json())?,
+    )?;
+    println!("{}", summary.headline());
+    for line in summary.kept_lines() {
+        println!("  {line}");
+    }
+    println!("Report: {}", out.join("REVIEW.md").display());
+    println!("        {}", out.join("review.json").display());
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Makes the agents of `roles` that don't exist yet and runs, side by side,
+/// those that have not ended.
+fn run_roles(
+    root: &Path,
+    parent: &mut History,
+    roles: &[Role],
+    label: &str,
+) -> Result<(), Box<dyn Error>> {
+    for role in roles {
+        let child = tree::make_child(
+            root,
+            parent,
+            Some(role.name.clone()),
+            NewAgent {
+                text: Some(role.definition.clone()),
+                budget: Some(role.budget_usd),
+                ..NewAgent::default()
+            },
+            ChildReach {
+                permissions: vec![Permission::folder(Path::new(&repo_of(parent)?), false)?],
+                files: role.files.clone(),
+                ..ChildReach::default()
+            },
+            None,
+        )??;
+        if let Some(record) = child.record {
+            parent.append(record)?;
+        }
+    }
+    let waiting: Vec<&Role> = roles
+        .iter()
+        .filter(|r| !tree::ended(root, &r.name))
+        .collect();
+    if waiting.is_empty() {
+        return Ok(());
+    }
+    let logs = parent.dir().join("workspace").join("logs");
+    std::fs::create_dir_all(&logs)?;
+    println!(
+        "Running the {label}: {} (logs in {})",
+        waiting
+            .iter()
+            .map(|r| format!("{} ({})", r.role, r.mind))
+            .collect::<Vec<_>>()
+            .join(", "),
+        logs.display()
+    );
+    let home = root.parent().unwrap_or(root).to_owned();
+    std::thread::scope(|scope| {
+        for role in waiting {
+            let (root, home, logs) = (root, &home, &logs);
+            scope.spawn(move || run_until_ended(root, home, &role.name, logs));
+        }
+    });
+    Ok(())
+}
+
+/// The folder the review agent may read: the repository under review.
+fn repo_of(parent: &History) -> Result<String, Box<dyn Error>> {
+    let grants = Grants::open(&crate::grants_path(
+        parent.dir().parent().unwrap_or(parent.dir()),
+    ))?;
+    let id = parent.manifest()?.agent_id.0;
+    grants
+        .of(&id)
+        .iter()
+        .find_map(|g| match &g.permission {
+            Permission::Read { path } => Some(path.display().to_string()),
+            _ => None,
+        })
+        .ok_or_else(|| "the review agent may not read the repository".into())
+}
+
+/// Runs `name` until it ends, once: if another process (the daemon) is
+/// running it, waits for that run instead.
+fn run_until_ended(root: &Path, home: &Path, name: &str, logs: &Path) {
+    let dir = root.join(name);
+    let mut tried = false;
+    while !tree::ended(root, name) {
+        if tree::running_now(&dir) {
+            std::thread::sleep(Duration::from_millis(500));
+            continue;
+        }
+        if tried {
+            return;
+        }
+        tried = true;
+        let Ok(log) = std::fs::File::create(logs.join(format!("{name}.log"))) else {
+            return;
+        };
+        let launch = daemon::this_program(service::load_env(home));
+        match launch(root, name, log) {
+            Ok(mut child) => {
+                let _ = child.wait();
+            }
+            Err(_) => return,
+        }
+    }
+}
+
+/// Gives the parent what `role`'s agent left, and reads its `output`.
+fn gather(
+    root: &Path,
+    parent: &mut History,
+    role: &Role,
+    output: &str,
+) -> Result<(AgentReport, Option<String>), Box<dyn Error>> {
+    let result = tree::collect(root, parent, &role.name)?;
+    let file = result
+        .folder
+        .as_ref()
+        .map(|_| {
+            parent
+                .dir()
+                .join("workspace")
+                .join("children")
+                .join(&role.name)
+                .join(output)
+        })
+        .and_then(|path| std::fs::read_to_string(path).ok());
+    let outcome = match &result.outcome {
+        Some(outcome) if file.is_some() || !outcome.starts_with("Goal met") => outcome.clone(),
+        Some(outcome) => format!("{outcome} (no {output})"),
+        None => {
+            let manifest = History::open(root, &role.name)?.manifest()?;
+            match manifest.halt {
+                Some(halt) => format!("did not finish: {}", halt.reason),
+                None => "did not finish".into(),
+            }
+        }
+    };
+    Ok((
+        AgentReport {
+            name: role.name.clone(),
+            role: role.role.clone(),
+            mind: role.mind.clone(),
+            outcome,
+            spent_usd: result.spent_usd,
+            seconds: seconds(&History::open(root, &role.name)?.records()?),
+        },
+        file,
+    ))
+}
+
+/// Seconds from an agent's first record to its last.
+fn seconds(records: &[history::Record]) -> u64 {
+    use time::format_description::well_known::Rfc3339;
+    let at = |r: &history::Record| time::OffsetDateTime::parse(&r.at, &Rfc3339).ok();
+    match (records.first().and_then(at), records.last().and_then(at)) {
+        (Some(first), Some(last)) => (last - first).whole_seconds().max(0) as u64,
+        _ => 0,
+    }
+}
+
+/// Everything the report says.
+pub struct Summary {
+    pub repo: String,
+    pub base: String,
+    pub base_sha: String,
+    pub head: String,
+    pub head_sha: String,
+    pub candidates: Vec<Candidate>,
+    /// `None` when the verifier did not run or left nothing readable.
+    pub verdicts: Option<Vec<Verdict>>,
+    pub agents: Vec<AgentReport>,
+}
+
+/// A candidate with what became of it.
+struct Judged<'a> {
+    candidate: &'a Candidate,
+    severity: &'a str,
+    verdict: Option<&'a Verdict>,
+}
+
+impl Summary {
+    fn judged(&self) -> Vec<Judged<'_>> {
+        self.candidates
+            .iter()
+            .map(|candidate| {
+                let verdict = self
+                    .verdicts
+                    .as_ref()
+                    .and_then(|list| list.iter().find(|v| v.id == candidate.id));
+                Judged {
+                    candidate,
+                    severity: verdict.map_or(&candidate.finding.severity, |v| &v.severity),
+                    verdict,
+                }
+            })
+            .collect()
+    }
+
+    /// Kept by the verifier, or not checked: what a person should read,
+    /// highest severity first.
+    fn shown(&self) -> Vec<Judged<'_>> {
+        let mut shown: Vec<Judged> = self
+            .judged()
+            .into_iter()
+            .filter(|j| j.verdict.is_none_or(|v| v.keep))
+            .collect();
+        shown.sort_by_key(|j| std::cmp::Reverse(rank(j.severity)));
+        shown
+    }
+
+    pub fn spent_usd(&self) -> f64 {
+        self.agents.iter().map(|a| a.spent_usd).sum::<f64>() + 0.0
+    }
+
+    pub fn headline(&self) -> String {
+        let shown = self.shown();
+        let unchecked = shown.iter().filter(|j| j.verdict.is_none()).count();
+        let dropped = self.candidates.len() - shown.len();
+        let mut line = format!(
+            "{} finding(s) to look at, of {} found",
+            shown.len(),
+            self.candidates.len()
+        );
+        if dropped > 0 {
+            line.push_str(&format!("; {dropped} dropped by the verifier"));
+        }
+        if unchecked > 0 {
+            line.push_str(&format!("; {unchecked} not verified"));
+        }
+        line.push_str(&format!(". Spent ${:.4}.", self.spent_usd()));
+        line
+    }
+
+    pub fn kept_lines(&self) -> Vec<String> {
+        self.shown()
+            .iter()
+            .map(|j| {
+                let f = &j.candidate.finding;
+                format!(
+                    "{} {:<6} {}:{} {}",
+                    j.candidate.id, j.severity, f.file, f.line_start, f.title
+                )
+            })
+            .collect()
+    }
+
+    pub fn markdown(&self) -> String {
+        let short = |sha: &str| sha.chars().take(8).collect::<String>();
+        let mut md = format!(
+            "# Review of {} ({}) against {} ({})\n\n{}\n",
+            self.head,
+            short(&self.head_sha),
+            self.base,
+            short(&self.base_sha),
+            self.headline()
+        );
+        for j in self.shown() {
+            let c = j.candidate;
+            let f = &c.finding;
+            let lines = if f.line_end > f.line_start {
+                format!("{}-{}", f.line_start, f.line_end)
+            } else {
+                f.line_start.to_string()
+            };
+            md.push_str(&format!(
+                "\n## {} · {} · `{}:{}`\n\n**{}**\n\n**What:** {}\n\n**Why:** {}\n",
+                c.id, j.severity, f.file, lines, f.title, f.what, f.why
+            ));
+            if let Some(suggestion) = &f.suggestion {
+                md.push_str(&format!("\n**Suggestion:** {suggestion}\n"));
+            }
+            md.push_str(&format!(
+                "\n_Rule: {}. Found by: {}. {}_\n",
+                f.rule,
+                c.found_by.join(", "),
+                match j.verdict {
+                    Some(v) => format!("Verifier: {}", v.reason),
+                    None => "Not verified.".into(),
+                }
+            ));
+        }
+        let dropped: Vec<Judged> = self
+            .judged()
+            .into_iter()
+            .filter(|j| j.verdict.is_some_and(|v| !v.keep))
+            .collect();
+        if !dropped.is_empty() {
+            md.push_str("\n## Dropped by the verifier\n\n");
+            for j in dropped {
+                let f = &j.candidate.finding;
+                md.push_str(&format!(
+                    "- {} `{}:{}` {}: {}\n",
+                    j.candidate.id,
+                    f.file,
+                    f.line_start,
+                    f.title,
+                    j.verdict.map_or("", |v| v.reason.as_str())
+                ));
+            }
+        }
+        md.push_str("\n## Agents\n\n| Agent | Mind | Outcome | Spent | Time |\n| --- | --- | --- | --- | --- |\n");
+        for a in &self.agents {
+            md.push_str(&format!(
+                "| {} | {} | {} | ${:.4} | {} s |\n",
+                a.role,
+                a.mind,
+                a.outcome.replace('|', "/"),
+                a.spent_usd,
+                a.seconds
+            ));
+        }
+        md
+    }
+
+    pub fn json(&self) -> Value {
+        let entry = |j: &Judged| {
+            let mut value = serde_json::to_value(j.candidate).unwrap_or_default();
+            value["severity"] = json!(j.severity);
+            value["verdict"] = match j.verdict {
+                Some(v) => json!({"keep": v.keep, "reason": v.reason}),
+                None => Value::Null,
+            };
+            value
+        };
+        json!({
+            "repo": self.repo,
+            "base": {"ref": self.base, "sha": self.base_sha},
+            "head": {"ref": self.head, "sha": self.head_sha},
+            "findings": self.shown().iter().map(entry).collect::<Vec<_>>(),
+            "dropped": self.judged().iter().filter(|j| j.verdict.is_some_and(|v| !v.keep)).map(entry).collect::<Vec<_>>(),
+            "verified": self.verdicts.is_some(),
+            "agents": self.agents,
+            "spent_usd": self.spent_usd(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn finding(file: &str, start: u64, end: u64, rule: &str, severity: &str) -> Finding {
+        Finding {
+            rule: rule.into(),
+            title: format!("{rule} at {file}:{start}"),
+            severity: severity.into(),
+            file: file.into(),
+            line_start: start,
+            line_end: end,
+            what: "w".into(),
+            why: "y".into(),
+            suggestion: None,
+            confidence: None,
+        }
+    }
+
+    #[test]
+    fn findings_about_one_problem_become_one_candidate() {
+        let merged = merge(vec![
+            ("rules".into(), finding("b.py", 10, 12, "R3", "low")),
+            ("correctness".into(), finding("a.py", 5, 5, "bug", "medium")),
+            ("security".into(), finding("b.py", 12, 14, "r3", "high")),
+            ("correctness".into(), finding("b.py", 11, 11, "bug", "low")),
+            ("rules".into(), finding("b.py", 40, 40, "R3", "low")),
+        ]);
+        let ids: Vec<(&str, &str, u64, &str)> = merged
+            .iter()
+            .map(|c| {
+                (
+                    c.id.as_str(),
+                    c.finding.file.as_str(),
+                    c.finding.line_start,
+                    c.finding.severity.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                ("F1", "a.py", 5, "medium"),
+                ("F2", "b.py", 11, "low"),
+                ("F3", "b.py", 12, "high"),
+                ("F4", "b.py", 40, "low"),
+            ]
+        );
+        assert_eq!(merged[2].found_by, vec!["rules", "security"]);
+    }
+
+    #[test]
+    fn the_report_shows_what_the_verifier_kept_and_why_it_dropped_the_rest() {
+        let candidates = merge(vec![
+            ("correctness".into(), finding("a.py", 5, 5, "bug", "medium")),
+            ("correctness".into(), finding("a.py", 30, 31, "bug", "low")),
+            ("rules".into(), finding("c.py", 1, 1, "R1", "low")),
+        ]);
+        let verdict = |id: &str, keep, severity: &str, reason: &str| Verdict {
+            id: id.into(),
+            keep,
+            severity: severity.into(),
+            reason: reason.into(),
+        };
+        let summary = Summary {
+            repo: "/r".into(),
+            base: "main".into(),
+            base_sha: "aaaaaaaaaa".into(),
+            head: "HEAD".into(),
+            head_sha: "bbbbbbbbbb".into(),
+            candidates,
+            verdicts: Some(vec![
+                verdict("F1", true, "high", "Reachable from the API."),
+                verdict("F2", false, "low", "Guarded on line 28."),
+            ]),
+            agents: vec![AgentReport {
+                name: "review-x-correctness".into(),
+                role: "correctness".into(),
+                mind: "openrouter/a/b".into(),
+                outcome: "Goal met.".into(),
+                spent_usd: 0.0123,
+                seconds: 42,
+            }],
+        };
+        assert_eq!(
+            summary.headline(),
+            "2 finding(s) to look at, of 3 found; 1 dropped by the verifier; 1 not verified. Spent $0.0123."
+        );
+        assert_eq!(
+            summary.kept_lines(),
+            vec![
+                "F1 high   a.py:5 bug at a.py:5",
+                "F3 low    c.py:1 R1 at c.py:1"
+            ]
+        );
+        let md = summary.markdown();
+        assert!(md.contains("## F1 · high · `a.py:5`"), "{md}");
+        assert!(md.contains("Verifier: Reachable from the API."), "{md}");
+        assert!(
+            md.contains("- F2 `a.py:30` bug at a.py:30: Guarded on line 28."),
+            "{md}"
+        );
+        assert!(md.contains("| correctness | openrouter/a/b | Goal met. | $0.0123 | 42 s |"));
+        let json = summary.json();
+        assert_eq!(json["findings"][0]["id"], "F1");
+        assert_eq!(json["findings"][0]["severity"], "high");
+        assert_eq!(json["findings"][1]["verdict"], Value::Null);
+        assert_eq!(json["dropped"][0]["verdict"]["keep"], false);
+    }
+
+    #[test]
+    fn the_schemas_are_valid_and_hold_the_files() {
+        for schema in [findings_schema(), verdicts_schema()] {
+            habitat_runtime::verify::check_schema(&schema).unwrap();
+        }
+        let good = r#"{"findings": [{"rule": "bug", "title": "t", "severity": "high", "file": "a.py",
+            "line_start": 1, "line_end": 2, "what": "w", "why": "y"}]}"#;
+        assert_eq!(read_findings(good).unwrap().len(), 1);
+        assert!(read_findings(r#"{"findings": "none"}"#).is_err());
+    }
+
+    #[test]
+    fn settings_are_read_strictly() {
+        let config: Config = toml::from_str(
+            "mind = \"openrouter/a/b\"\nlanguage = \"Spanish\"\n\n[[reviewers]]\nname = \"rules\"\ninstructions = \"rules.md\"\n\n[verifier]\nenabled = false\n",
+        )
+        .unwrap();
+        assert_eq!(config.reviewers[0].instructions, "rules.md");
+        assert_eq!(config.verifier.unwrap().enabled, Some(false));
+        let err = toml::from_str::<Config>("reviewer = []\n").unwrap_err();
+        assert!(err.to_string().contains("unknown field"), "{err}");
+    }
+}

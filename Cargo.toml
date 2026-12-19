@@ -48,6 +48,7 @@ flate2 = "1"
 age = "0.13"
 rpassword = "7"
 tempfile = "3"
+toml = { version = "1", default-features = false, features = ["std", "serde", "parse"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

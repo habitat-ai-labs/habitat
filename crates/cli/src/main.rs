@@ -10,6 +10,7 @@ mod daemon;
 mod demo;
 mod notify;
 mod remote;
+mod review;
 mod service;
 mod setup;
 mod tree;
@@ -102,6 +103,32 @@ enum Command {
         /// customer, per file.
         #[arg(long = "input", value_name = "NAME=VALUE")]
         inputs: Vec<String>,
+    },
+    /// Review a change to a git repository with agents: reviewers side by
+    /// side, then a verifier that keeps or drops each finding. Settings come
+    /// from .habitat/review/review.toml at the base commit. Running it again
+    /// resumes it. Writes REVIEW.md and review.json.
+    Review {
+        /// The branch or commit the change goes into.
+        #[arg(long, default_value = "main")]
+        base: String,
+        /// The change: a branch or commit.
+        #[arg(long, default_value = "HEAD")]
+        head: String,
+        /// The repository (any folder inside it).
+        #[arg(long, default_value = ".")]
+        repo: PathBuf,
+        /// The mind of every agent that does not name its own (default: the
+        /// settings' `mind`).
+        #[arg(long)]
+        mind: Option<String>,
+        /// Dollars for the whole review (default: the settings', else 1).
+        #[arg(long)]
+        budget: Option<f64>,
+        /// Where to write REVIEW.md and review.json (default: the review
+        /// agent's workspace).
+        #[arg(long, value_name = "DIR")]
+        out: Option<PathBuf>,
     },
     /// Make a child agent that works for PARENT: from a definition or flags,
     /// with part of PARENT's budget, within PARENT's lifetime and domains,
@@ -739,6 +766,26 @@ fn execute(command: Command, root: &std::path::Path) -> Result<ExitCode, Box<dyn
             } else {
                 println!("Next: `habitat run {name}`.");
             }
+        }
+        Command::Review {
+            base,
+            head,
+            repo,
+            mind,
+            budget,
+            out,
+        } => {
+            return review::review(
+                root,
+                review::Request {
+                    repo,
+                    base,
+                    head,
+                    mind,
+                    budget,
+                    out,
+                },
+            );
         }
         Command::Spawn {
             parent,
