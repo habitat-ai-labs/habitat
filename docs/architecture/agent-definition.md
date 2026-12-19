@@ -49,6 +49,8 @@ done condition, from the file or from flags. Flags win over the file.
 | `tools` | Tools it may use; `finish` is always allowed | all | yes |
 | `allow_domains` | Domains it may reach; `"*"` for any. `create`/`set --allow-domain` write it | any | yes |
 | `reasoning` | `none` to `max` | provider default | yes |
+| `privacy` | `zdr` (zero data retention, no training) or `no-training`; merged into `provider`, and it wins | none | yes |
+| `provider` | JSON object sent as OpenRouter's `provider` ([privacy and routing](../guides/models.md#privacy-and-routing)) | none | yes |
 | `body` | `vm` or `host` | `vm` | yes |
 | `browser` | `lightpanda` or `cdp:ws(s)://...` | none | yes |
 | `memory` | Memory for its VM, in MiB (256 to 65536) | 384, or 1024 with `lightpanda` | yes |

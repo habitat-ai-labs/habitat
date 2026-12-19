@@ -45,6 +45,8 @@ Flags given to `create` win over the file.
 | `browser` | `lightpanda` (in its VM) or `cdp:wss://...`; see [Browsers](browsers.md) |
 | `memory` | Memory for its VM in MiB (default 384, or 1024 with `lightpanda`) |
 | `reasoning` | Reasoning effort: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` |
+| `privacy` | `zdr` or `no-training`: asked of OpenRouter on every call ([models](models.md#privacy-and-routing)) |
+| `provider` | OpenRouter routing preferences, a JSON object (`order`, `only`, `ignore`, ...) |
 | `compact_at` | Summarize older steps past this many tokens |
 | `context_window` | The model's context window, for providers that do not publish it |
 | `max_steps` | Stop after this many steps per run |

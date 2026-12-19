@@ -109,6 +109,41 @@ Or `reasoning:` in the definition. Supported by OpenRouter and OpenAI-style
 providers; the model's reasoning is kept in the log and sent back on the next
 step.
 
+## Privacy and routing
+
+OpenRouter sends each call to one of the companies that serve the model.
+Say which ones may get your agent's calls:
+
+```yaml
+privacy: zdr
+```
+
+| `privacy` | Sent as | Means |
+| --- | --- | --- |
+| `zdr` | `{"zdr": true, "data_collection": "deny"}` | only endpoints that keep nothing and train on nothing |
+| `no-training` | `{"data_collection": "deny"}` | only providers that don't collect your data |
+
+For more, `provider` takes OpenRouter's whole
+[`provider` object](https://openrouter.ai/docs/features/provider-routing) as
+JSON (`order`, `only`, `ignore`, `allow_fallbacks`, `sort`, `max_price`, ...):
+
+```yaml
+privacy: zdr
+provider: {"order": ["deepinfra", "together"], "allow_fallbacks": false}
+```
+
+- Both go with every call to an `openrouter/` mind. When both set the same
+  field, `privacy` wins, so `provider` can't weaken it.
+- OpenRouter refuses a call that no provider can serve that way, rather
+  than sending it elsewhere; `habitat status` shows its error. Pick another
+  model, or loosen `provider`.
+- They are in the definition, so they stay in the agent's history and travel
+  with it. `habitat status` shows them on its `Provider:` line.
+- A direct provider (`anthropic/`, `openai/`, `fireworks/`) can't be asked
+  per call: its own data policy and your account's settings apply. With
+  `privacy` set, the run warns about each such mind; `ollama/` runs on your
+  computer and needs no warning.
+
 ## Answer length
 
 Each answer may be as long as the model allows, up to 16,384 tokens (8,192
