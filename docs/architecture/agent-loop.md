@@ -76,6 +76,7 @@ flowchart TD
 | `web.fetch` | Read | GET a page and return its text, with links kept as `text (url)`, cut at 20,000 characters |
 | `file.read` | Read | Read a file from the agent's workspace |
 | `file.write` | External | Write a file in the agent's workspace |
+| `repo.read`, `repo.grep`, `repo.ls`, `repo.diff`, `repo.log` | Read | Read a git repository at a commit with `git`, on this machine, without checking it out. Only a repository in a folder granted with `read:` or `write:`; any body |
 | `shell` | External | Run a command line on the owner's computer, in the workspace. Only with the `shell` grant ([bodies.md](bodies.md)) |
 | `browser.show` | External | Open a page in the owner's browser. Only with the `browser` grant |
 | `memory.save` | Read | Remember a fact (see [memory.md](memory.md)) |

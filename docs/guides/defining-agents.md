@@ -106,6 +106,7 @@ every run, as other agent tools do.
 | --- | --- |
 | `web.fetch` | Reads a web page as text, keeping its links |
 | `file.read`, `file.write` | Reads and writes files in its workspace |
+| `repo.read`, `repo.grep`, `repo.ls`, `repo.diff`, `repo.log` | Reads a git repository at any commit without checking it out; only a repository in a folder you granted ([Reading code](bodies.md#reading-a-git-repository)) |
 | `shell` | Runs commands: in its VM, or on your computer with your grant |
 | `memory.save`, `memory.forget` | Keeps or drops facts to remember |
 | `sleep` | Sleeps until a time |

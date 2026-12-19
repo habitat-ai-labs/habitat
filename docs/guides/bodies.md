@@ -65,3 +65,28 @@ habitat revoke notes --shell    # without options: all of them
 - Every grant and revoke is recorded in the agent's log.
 - Pages and files the agent reads can try to steer it. Grant only what the
   task needs, and prefer the VM when it is enough.
+
+## Reading a git repository
+
+Grant a repository's folder and the agent can read it **at any commit**,
+without checking anything out, whatever its body (VM or host):
+
+```bash
+habitat grant reviewer --read ~/code/my-app
+```
+
+| Tool | What it does |
+| --- | --- |
+| `repo.read` | A file at a commit, with line numbers (`path`, `rev`, `start_line`, `end_line`) |
+| `repo.grep` | Search a commit's files with a regular expression (`pattern`, `path`, `rev`) |
+| `repo.ls` | A folder at a commit |
+| `repo.diff` | What changed from `base` to `head` since the commit they share, as a pull request shows it; `files_only` for the list |
+| `repo.log` | The latest commits up to `rev`, optionally only those that changed `path` |
+
+- `rev` is any commit, branch or tag; the default is `HEAD`.
+- The tools run `git` on this machine and only read: they never check out,
+  fetch or change the repository, so the agent can look at another branch
+  while you work in the same folder.
+- The granted folder must be the repository's top folder. A repository
+  inside a larger granted folder can be named with `repo` in each call.
+- With several repositories granted, each call names one with `repo`.
