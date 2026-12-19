@@ -50,6 +50,11 @@ pub struct AgentDefinition {
     pub allow_domains: Option<Vec<String>>,
     /// Reasoning effort for the mind.
     pub reasoning: Option<String>,
+    /// How the provider routes the calls: `provider` merged with what
+    /// `privacy` asks, as an OpenRouter `provider` object.
+    pub provider: Option<serde_json::Value>,
+    /// What `privacy` asked: `zdr` or `no-training`.
+    pub privacy: Option<String>,
     /// The browser it drives: `lightpanda` (inside its VM) or
     /// `cdp:ws(s)://...` (any CDP endpoint).
     pub browser: Option<String>,
@@ -175,6 +180,8 @@ pub const KEYS: &[&str] = &[
     "verify",
     "verify_attempts",
     "output_schema",
+    "provider",
+    "privacy",
 ];
 
 #[derive(Debug, Clone, PartialEq)]
@@ -266,6 +273,43 @@ impl AgentDefinition {
                 }
                 "allow_domains" => def.allow_domains = Some(list()?),
                 "reasoning" => def.reasoning = Some(text()?),
+                "provider" => {
+                    let given: serde_json::Value = serde_json::from_str(&text()?).map_err(|e| {
+                        bad(&format!(
+                            "expected a JSON object such as {{\"order\": [\"deepinfra\"]}}: {e}"
+                        ))
+                    })?;
+                    let serde_json::Value::Object(given) = given else {
+                        return Err(bad(
+                            "expected a JSON object such as {\"order\": [\"deepinfra\"]}",
+                        ));
+                    };
+                    let mut merged = match def.provider.take() {
+                        Some(serde_json::Value::Object(asked)) => asked,
+                        _ => serde_json::Map::new(),
+                    };
+                    for (key, value) in given {
+                        merged.entry(key).or_insert(value);
+                    }
+                    def.provider = Some(merged.into());
+                }
+                "privacy" => {
+                    let privacy = text()?;
+                    let asked = match privacy.as_str() {
+                        "zdr" => serde_json::json!({"zdr": true, "data_collection": "deny"}),
+                        "no-training" => serde_json::json!({"data_collection": "deny"}),
+                        _ => return Err(bad("expected `zdr` or `no-training`")),
+                    };
+                    let mut merged = match def.provider.take() {
+                        Some(serde_json::Value::Object(given)) => given,
+                        _ => serde_json::Map::new(),
+                    };
+                    if let serde_json::Value::Object(asked) = asked {
+                        merged.extend(asked);
+                    }
+                    def.provider = Some(merged.into());
+                    def.privacy = Some(privacy);
+                }
                 "browser" => {
                     let browser = text()?;
                     if browser != "lightpanda" && !browser.starts_with("cdp:ws") {
@@ -640,6 +684,37 @@ mod tests {
         let windows = AgentDefinition::parse("\u{feff}---\r\ngoal: g\r\n---\r\nbody\r\n").unwrap();
         assert_eq!(windows.goal.as_deref(), Some("g"));
         assert_eq!(windows.body, "body");
+    }
+
+    #[test]
+    fn privacy_and_provider_make_one_routing_object() {
+        use serde_json::json;
+        let def = AgentDefinition::parse(
+            "---\nprovider: {\"order\": [\"deepinfra\"], \"zdr\": false}\nprivacy: zdr\n---\n",
+        )
+        .unwrap();
+        assert_eq!(
+            def.provider,
+            Some(json!({"order": ["deepinfra"], "zdr": true, "data_collection": "deny"}))
+        );
+        assert_eq!(def.privacy.as_deref(), Some("zdr"));
+        let first = AgentDefinition::parse(
+            "---\nprivacy: no-training\nprovider: |\n  {\"data_collection\": \"allow\",\n   \"only\": [\"groq\"]}\n---\n",
+        )
+        .unwrap();
+        assert_eq!(
+            first.provider,
+            Some(json!({"data_collection": "deny", "only": ["groq"]})),
+            "privacy wins, whichever comes first"
+        );
+        for (text, expected) in [
+            ("---\nprivacy: secret\n---\n", "`zdr` or `no-training`"),
+            ("---\nprovider: deepinfra\n---\n", "a JSON object"),
+            ("---\nprovider: \"x\"\n---\n", "a JSON object"),
+        ] {
+            let err = AgentDefinition::parse(text).unwrap_err().to_string();
+            assert!(err.contains(expected), "{text}: {err}");
+        }
     }
 
     #[test]

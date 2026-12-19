@@ -338,6 +338,7 @@ pub struct HttpMind {
     api_key: Option<String>,
     pricing: Option<Pricing>,
     reasoning_effort: Option<String>,
+    provider_preferences: Option<Value>,
     timeout: Duration,
 }
 
@@ -416,6 +417,7 @@ impl HttpMind {
             api_key,
             pricing,
             reasoning_effort: None,
+            provider_preferences: None,
             timeout: Duration::from_secs(300),
         })
     }
@@ -432,6 +434,25 @@ impl HttpMind {
     pub fn with_reasoning_effort(mut self, effort: impl Into<String>) -> Self {
         self.reasoning_effort = Some(effort.into());
         self
+    }
+
+    /// Asks the provider to route the call by these preferences: an
+    /// OpenRouter `provider` object (`zdr`, `data_collection`, `order`,
+    /// `only`, `ignore`, ...). Only OpenRouter takes them; check
+    /// [`Self::supports_provider_preferences`].
+    pub fn with_provider_preferences(mut self, preferences: Value) -> Self {
+        self.provider_preferences = Some(preferences);
+        self
+    }
+
+    /// True if this provider takes routing preferences.
+    pub fn supports_provider_preferences(&self) -> bool {
+        self.provider == Provider::OpenRouter
+    }
+
+    /// True if the model runs on this machine, so no provider sees the calls.
+    pub fn is_local(&self) -> bool {
+        self.provider == Provider::Ollama
     }
 
     /// True if this provider accepts a reasoning effort.
@@ -711,6 +732,11 @@ impl HttpMind {
             } else {
                 body["reasoning_effort"] = json!(effort);
             }
+        }
+        if let Some(preferences) = &self.provider_preferences
+            && self.provider == Provider::OpenRouter
+        {
+            body["provider"] = preferences.clone();
         }
         let mut headers: Vec<(&str, String)> = self
             .api_key
@@ -1394,6 +1420,45 @@ mod tests {
         assert_eq!(
             body["messages"][2]["reasoning_details"][0]["text"],
             "Earlier thought."
+        );
+    }
+
+    #[test]
+    fn openrouter_is_asked_to_route_by_the_preferences() {
+        let (url, server) = fake_server(
+            200,
+            json!({
+                "model": "m",
+                "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "cost": 0.0001}
+            }),
+        );
+        let preferences = json!({"zdr": true, "data_collection": "deny", "order": ["deepinfra"]});
+        let mind = HttpMind::from_spec_with("openrouter/a/b", |name| match name {
+            "OPENROUTER_API_KEY" => Some("k".into()),
+            "OPENROUTER_BASE_URL" => Some(url.clone()),
+            _ => None,
+        })
+        .unwrap()
+        .with_provider_preferences(preferences.clone());
+        assert!(mind.supports_provider_preferences());
+        mind.complete(&tool_request()).unwrap();
+        let sent = server.join().unwrap();
+        let body: Value = serde_json::from_str(
+            sent.split_once("\n{")
+                .map(|(_, b)| format!("{{{b}"))
+                .unwrap()
+                .as_str(),
+        )
+        .unwrap();
+        assert_eq!(body["provider"], preferences);
+
+        let direct = HttpMind::from_spec_with("fireworks/m", |_| Some("k".into())).unwrap();
+        assert!(!direct.supports_provider_preferences());
+        assert!(
+            HttpMind::from_spec_with("ollama/qwen3", |_| None)
+                .unwrap()
+                .is_local()
         );
     }
 
