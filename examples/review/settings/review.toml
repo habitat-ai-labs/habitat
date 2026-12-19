@@ -1,0 +1,24 @@
+# Review settings for the example shop. In your own repository this file
+# lives in .habitat/review/ and is read from the base branch.
+
+language = "English"
+budget_usd = 0.30
+privacy = "zdr"
+
+[[reviewers]]
+name = "rules"
+instructions = "rules.md"
+
+[[reviewers]]
+name = "correctness"
+instructions = "builtin:correctness"
+
+[[reviewers]]
+name = "security"
+instructions = "builtin:security"
+
+[verifier]
+enabled = true
+
+[fixer]
+enabled = true

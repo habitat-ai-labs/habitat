@@ -351,15 +351,28 @@ Write report.md in the workspace, then finish.
             "You check what other reviewers found": [
                 ("file__write", {"path": "verdicts.json",
                                  "content": json.dumps({"verdicts": verdicts})}, 0.001), done],
+            "You write the smallest fix": [
+                ("file__write", {"path": "fixes.json", "content": json.dumps({
+                    "fixes": [{"id": "F1", "note": "Devuelve 0 sin unidades.", "edits": [{
+                        "file": "price.py", "old": "    return total / n\n",
+                        "new": "    if n == 0:\n        return 0\n    return total / n\n"}]}],
+                    "skipped": [{"id": "F2", "reason": "Lo corrige F1."}]})}, 0.001), done],
         })
         code, out = run("review", "--repo", str(repo_dir), "--base", "main", "--head", "feature")
         check("a review runs its reviewers and its verifier",
               code == 0 and "2 finding(s) to look at, of 3 found; 1 dropped by the verifier" in out, out)
-        reviews = sorted(p for p in agents.glob("review-*") if p.name.count("-") == 2)
+        reviews = sorted(p for p in agents.glob("review-*") if p.name.count("-") == 3)
         report = (reviews[0] / "workspace" / "REVIEW.md") if reviews else Path("missing")
         text = report.read_text(encoding="utf-8") if report.exists() else ""
         check("its report says what was kept and why the rest was dropped",
               "## F1 · high · `price.py:2`" in text and "no es un bug" in text, text or out)
+        patch = (reviews[0] / "workspace" / "fixes.patch") if reviews else Path("missing")
+        applies = patch.exists() and subprocess.run(
+            ["git", "-C", str(repo_dir), "apply", "--check", str(patch)], capture_output=True).returncode == 0
+        check("the fixer's fix comes as a patch that applies to the branch",
+              applies and "+    if n == 0:" in patch.read_text(encoding="utf-8")
+              and "**Fix:** Devuelve 0 sin unidades." in text and "skipped: Lo corrige F1." in text,
+              (patch.read_text(encoding="utf-8") if patch.exists() else "no fixes.patch") + text)
         check("settings come from the base, not from the change under review",
               "verifier" in text and "Not verified" not in text, text)
         given = sorted(agents.glob("review-*-rules/workspace/diff.patch"))
@@ -372,6 +385,13 @@ Write report.md in the workspace, then finish.
         check("running the same review again makes no new model call",
               code == 0 and len(calls) == before and "2 finding(s) to look at" in again, again)
         routes.clear()
+        example = subprocess.run([sys.executable, str(ROOT / "examples" / "review" / "make_shop.py"),
+                                  str(home / "example-shop")], capture_output=True, text=True)
+        code, out = run("review", "--repo", str(home / "example-shop"), "--base", "add-discounts",
+                        "--head", "add-discounts", "--mind", "openai/fixture")
+        check("the review example builds a repository its settings can review",
+              example.returncode == 0 and code == 0 and "Nothing to review" in out,
+              example.stdout + example.stderr + out)
 
         # 7. The owner was told.
         events = told.read_text(encoding="utf-8").splitlines() if told.exists() else []
