@@ -109,7 +109,7 @@ image; `habitat bodies` shows what your machine can run. Then follow the
 - [Defining agents](docs/guides/defining-agents.md): the Markdown format, and verifying the goal.
 - [Models](docs/guides/models.md): providers, fallbacks, cost and budget.
 - [Lifecycle](docs/guides/lifecycle.md): sleep, new goals, the daemon, halted runs, notifications.
-- [Reviewing code](docs/guides/reviewing-code.md): `habitat review`, reviewers, a verifier and a fixer on a branch of your repository.
+- [Reviewing code](docs/guides/reviewing-code.md): `habitat review`, reviewers, a verifier and a fixer for local branches and GitHub PRs.
 - [Agents that spawn agents](docs/guides/orchestration.md), [Moving agents](docs/guides/moving.md), [Network and secrets](docs/guides/network.md), [Browsers](docs/guides/browsers.md), [MCP servers](docs/guides/mcp.md).
 - [Command reference](docs/reference/cli.md) and the [history format](docs/spec/history-v0.md).
 
@@ -135,10 +135,12 @@ commands and formats may still change. What is built, by part:
 - **Verification:** `verify:` checks (files, commands, JSON held to a schema) that gate `finish`.
 - **Around them:** a daemon that wakes agents and runs them side by side, as a service of your system; notifications; agents that spawn agents and give them files; `habitat review`, a code review built from these pieces.
 
+- **GitHub reviews.** Use `habitat review --pr 42 --incremental` to preview changes since the last review. Add `--post` to publish verified inline comments, or [run the reusable Action](docs/guides/reviewing-code.md#on-github-pull-requests) on authorized pushes.
+
 Next, and open for discussion in the [issues](https://github.com/habitat-ai-labs/habitat/issues):
 
 - Policy in one place, with human approval before chosen actions.
-- Code review on GitHub pull requests, and reviews that run the project's tests and bring the service up.
+- Reviews that run the project's tests and bring the service up.
 - Bring the agent you already have: wrap any process (Claude Code, a Python script, LangGraph) and give it the same five parts.
 - A remote body: any Linux server over SSH.
 - History in any S3-compatible bucket; faster VMs with libkrun; winget and npm.

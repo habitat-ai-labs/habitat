@@ -47,7 +47,47 @@ Habitat skips existing right-side comments with the same path, current
 line and first line of text (ignoring case and spacing). It checks both
 commit IDs and the open state again just before posting. Concurrent
 publishers can still race. A comment review never approves or blocks a PR.
-The GitHub Actions workflow below continues to publish a summary separately.
+## Incremental reviews
+
+Run `habitat review --pr 42 --incremental` on each push. Add `--post` to
+publish the findings. The first run reviews the full PR. After a complete
+review, the next run compares the last successful head with the new head.
+Reviewers can still read the entire repository at the new head. The report
+describes the delta only. Check `incremental` and `diff_base_sha` in
+`review.json`. Older inline threads remain on GitHub.
+
+Habitat falls back to the full PR if the base changes, a force push removes
+the previous head from the ancestry, or the model, budget or CLI version
+changes. A partial or failed run never advances the checkpoint. A local
+retry on the same commits reuses the original range, so a preview can be
+posted later. Omit `--incremental` for a full review.
+
+## Spending limits
+
+The following example matches Habitat's own base branch configuration.
+Put the table in `.habitat/review/review.toml`. All four fields are optional.
+
+```toml
+[limits]
+per_review_usd = 0.50
+per_pr_usd = 2.00
+per_author_daily_usd = 5.00
+per_repo_daily_usd = 20.00
+```
+
+The review cap bounds the requested budget even with `--budget`. Cumulative
+caps apply to `--pr` reviews. Habitat reserves the entire requested amount
+after applying the review cap. If it does not fit, the review stops before
+calling a model. Request less with `--budget`. On completion Habitat replaces
+the reservation with reported spending, rounded to microdollars. A crash can
+leave a reservation charged. Provider billing can exceed a prediction on
+the last call. Keep billing controls at the provider too.
+
+The PR total follows the PR number. The author limit groups PRs by GitHub
+user ID in this repository. Daily totals use the start date in UTC.
+Local runs share a locked ledger in `$HABITAT_HOME/reviews` (normally
+`~/.habitat/reviews`). Actions and local runs have separate totals.
+Independent clones with different Habitat homes also have separate totals.
 
 ## Review a branch
 
@@ -248,45 +288,72 @@ reviewers in `found_by` too.
 
 ## On GitHub pull requests
 
-Habitat reviews its own pull requests with
-[`.github/workflows/review.yml`](https://github.com/habitat-ai-labs/habitat/blob/main/.github/workflows/review.yml):
-copy it into your repository's `.github/workflows/`, add your model key as a
-repository secret (`OPENROUTER_API_KEY`, in Settings › Secrets and variables
-› Actions) and commit your `.habitat/review/`. On each pull request it:
+The reusable Action ships in the Habitat repository. Add an
+`OPENROUTER_API_KEY` repository secret and a base branch review configuration
+with a default `mind`, or pass the `model` input. After the v0.10.0 release,
+save this workflow as `.github/workflows/review.yml`. Pin the Action to a
+reviewed commit for production.
 
-1. checks out the base branch and fetches the pull request's commits without
-   checking them out: the reviewers read them as git objects, and nothing
-   from the pull request runs;
-2. installs the release pinned by `HABITAT_VERSION` and runs `habitat review --base <base sha>
-   --head <head sha>`;
-3. posts `REVIEW.md` as one comment, and updates that comment on every new
-   push instead of adding another;
-4. keeps `REVIEW.md`, `review.json` and `fixes.patch` as the run's files.
+```yaml
+name: Habitat review
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, ready_for_review, labeled]
+permissions:
+  contents: read
+  pull-requests: write
+concurrency:
+  group: habitat-review-spending
+  queue: max
+jobs:
+  review:
+    if: >-
+      !github.event.pull_request.draft && (
+        (github.event.action != 'labeled' &&
+          contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.pull_request.author_association))
+        || (github.event.action == 'labeled' && github.event.label.name == 'habitat-review')
+      )
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: habitat-ai-labs/habitat@v0.10.0
+        with:
+          github-token: ${{ github.token }}
+          openrouter-api-key: ${{ secrets.OPENROUTER_API_KEY }}
+          budget: '0.50'
+          incremental: 'true'
+          inline-comments: 'true'
+```
 
-Someone else's money is spent on every review, so it runs on its own only
-for the repository's owners, members and collaborators. For anyone else, a
-maintainer adds the `habitat-review` label after reading the change; a new
-push needs the label again (remove it and add it back).
+Use a trusted base checkout. Never check out or execute PR code in this
+privileged workflow. Habitat fetches Git objects and verifies the event
+commits before spending. External contributors need the `habitat-review`
+label to be applied for that push. Check repository policies if the
+`pull_request_target` event is disabled.
 
-It uses `pull_request_target`, so the workflow and the review settings come
-from the base branch: a pull request can't change how it is reviewed nor
-reach the secret. The model key is only given to the review step and the
-GitHub token only to the step that comments.
+The Action runs `--actions-state` and keeps the latest report and a hidden
+JSON spending record in a single GitHub Actions bot comment per PR.
+Keep that comment intact. Deleting it resets the stored progress and
+spending for that PR. Keep the same repository-wide concurrency group on
+all workflows using the ledger so reservations cannot race. A new runner
+skips a completed revision in incremental mode. Set `inline-comments` to
+`false` for summary-only mode. The workflow also uploads the local reports
+and applicable patch as an artifact.
 
-Since December 2, 2026, GitHub blocks `pull_request_target` in public
-repositories unless an Actions policy allows it; until then each run ends in
-"Startup failure". Allow it for this workflow only: in the repository (or
-organization) **Settings › Actions › Policies**, create a policy that targets
-`.github/workflows/review.yml` and lists `pull_request_target` among its
-allowed events. Scope it to that file: a policy that restricts events lets
-only those events trigger the workflows it covers.
+[Habitat's own workflow](https://github.com/habitat-ai-labs/habitat/blob/main/.github/workflows/review.yml)
+uses `./` and `version: source` to build the trusted base with Cargo before
+the tagged release exists. Other repositories can use the packaged Action
+and its pinned binary version.
 
 ## Limits for now
 
 - Reviews read code; they don't run it yet. A fix is checked to apply, not
   to work: running the project's tests on it, and bringing the whole service
   up to try a finding, come later.
-- On GitHub, one comment with the report: comments on the changed lines,
-  with suggestions you can commit, come later.
 - The reviewers and the verifier run on this computer, with no shell: they
   can read the repository and write in their own workspace, nothing else.
