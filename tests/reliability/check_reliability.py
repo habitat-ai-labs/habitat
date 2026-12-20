@@ -408,6 +408,8 @@ Write report.md in the workspace, then finish.
         payload = json.loads(posted.read_text(encoding="utf-8")) if posted.exists() else {}
         check("only verified findings on changed lines are posted",
               code == 0 and payload.get("event") == "COMMENT"
+              and "body" not in payload
+              and all("**Regression test**" not in c["body"] for c in payload["comments"])
               and payload.get("commit_id") == refs["head"]["sha"]
               and len(payload.get("comments", [])) == 2
               and all(c["line"] == 2 and c["path"] == "price.py" and c["side"] == "RIGHT"
@@ -489,8 +491,10 @@ Write report.md in the workspace, then finish.
             config.write('\n[verification]\nlevel = "unit"\n[environment]\ntest = ["echo test"]\n'
                          '[regression]\nenabled = true\n[fixer]\nenabled = false\n')
         shop("commit", "-q", "-am", "enable guest verification")
+        unit_base = tip()
         shop("switch", "-q", "-c", "unit-head")
         settings.write_text("", encoding="utf-8")
+        (repo_dir / "price.py").write_text("def unit(total, n):\n    return total * n\n", encoding="utf-8")
         shop("commit", "-q", "-am", "remove settings in proposed change")
         source = ("import unittest\nfrom price import unit\nclass Price(unittest.TestCase):\n"
                   "    def test_unit(self): self.assertEqual(unit(10, 2), 5)")
@@ -502,11 +506,14 @@ Write report.md in the workspace, then finish.
                                  "content": json.dumps({"verdicts": verdicts[:1]})}, 0.001), done],
             "You design regression tests": [
                 ("file__write", {"path": "regressions.json", "content": json.dumps({"cases": [
-                    {"id": "F1", "source": source, "reason": "unit price"}]})}, 0.001), done],
+                    {"id": "F1", "source": source, "reason": "private-reason @team"}]})}, 0.001), done],
         })
         unit_dir = home / "unit-report"
-        code, output = run("review", "--repo", str(repo_dir), "--base", "unit-base",
-                           "--head", "unit-head", "--out", str(unit_dir))
+        unit_pr = dict(number=42, user={"id": 101}, head={"sha": tip()}, base={"sha": unit_base}, state="open")
+        (git_dir / "pr.json").write_text(json.dumps(unit_pr), encoding="utf-8")
+        (git_dir / "pages.json").write_text("[[]]", encoding="utf-8")
+        prior_post = posted.read_bytes()
+        code, output = run("review", "--repo", str(repo_dir), "--pr", "42", "--post", "--out", str(unit_dir))
         unit_path = unit_dir / "review.json"
         unit_data = json.loads(unit_path.read_text(encoding="utf-8")) if unit_path.exists() else {}
         check("missing unit VM leaves a partial report even if the PR removes the settings",
@@ -517,8 +524,15 @@ Write report.md in the workspace, then finish.
         check("generated case is retained without execution or reviewer credit",
               case.get("source") == source and case.get("outcome") == "not_run"
               and unit_data["coverage"] == {"completed": 2, "total": 2}
-              and "Regression test:** not_run" in (unit_dir / "REVIEW.md").read_text(encoding="utf-8"),
+              and "Regression test:** not_run" in (unit_dir / "REVIEW.md").read_text(encoding="utf-8")
+              and "private-reason" not in (unit_dir / "REVIEW.md").read_text(encoding="utf-8"),
               output)
+        draft = json.loads((unit_dir / "github-review.json").read_text(encoding="utf-8"))
+        check("incomplete evidence stays in the preview without disclosing guest or model details",
+              "suite could not complete" in draft["body"] and len(draft["comments"]) == 1
+              and "generated test did not run" in draft["comments"][0]["body"]
+              and all(s not in json.dumps(draft) for s in ("private-reason", "@team", "import unittest"))
+              and "Skipping publication" in output and posted.read_bytes() == prior_post, output)
         shop("switch", "-q", "feature")
 
         def review_case(budget, first, second, status, completed, extra=None):
