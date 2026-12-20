@@ -30,6 +30,15 @@ use std::collections::BTreeMap;
 /// Upper bound for virtual CPUs requested in agent and review definitions.
 pub const MAX_VM_CPUS: u32 = 64;
 
+/// How many steps an agent may take in one run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MaxSteps {
+    /// Stop after this step number.
+    Limit(u64),
+    /// No step limit: the budget is the limit.
+    Unlimited,
+}
+
 /// Settings and prompt read from a definition file.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct AgentDefinition {
@@ -71,8 +80,8 @@ pub struct AgentDefinition {
     pub compact_at: Option<u64>,
     /// The mind's context window in tokens, for providers that do not publish it.
     pub context_window: Option<u64>,
-    /// Step limit per run.
-    pub max_steps: Option<u64>,
+    /// Step limit per run: `max_steps: none` for no limit but the budget.
+    pub max_steps: Option<MaxSteps>,
     /// The most tokens one answer may have.
     pub max_tokens: Option<u32>,
     /// The mind's price in US dollars per million input tokens, for models
@@ -355,7 +364,16 @@ impl AgentDefinition {
                     def.context_window = Some(text()?.parse().map_err(|_| bad("expected tokens"))?)
                 }
                 "max_steps" => {
-                    def.max_steps = Some(text()?.parse().map_err(|_| bad("expected steps"))?)
+                    let value = text()?;
+                    def.max_steps = Some(if value == "none" {
+                        MaxSteps::Unlimited
+                    } else {
+                        MaxSteps::Limit(
+                            value
+                                .parse()
+                                .map_err(|_| bad("expected a number of steps, or none"))?,
+                        )
+                    })
                 }
                 "inputs" => {
                     let names = list()?;
@@ -693,6 +711,16 @@ mod tests {
         );
         assert_eq!(def.reasoning.as_deref(), Some("medium"));
         assert_eq!(def.body, "# Role\nYou are a tech news analyst.");
+    }
+
+    #[test]
+    fn max_steps_is_a_number_or_none() {
+        let steps = |value: &str| {
+            AgentDefinition::parse(&format!("---\nmax_steps: {value}\n---\n")).map(|d| d.max_steps)
+        };
+        assert_eq!(steps("80").unwrap(), Some(MaxSteps::Limit(80)));
+        assert_eq!(steps("none").unwrap(), Some(MaxSteps::Unlimited));
+        assert!(steps("many").is_err());
     }
 
     #[test]

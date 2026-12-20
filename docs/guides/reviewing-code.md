@@ -223,6 +223,11 @@ privacy = "zdr"             # zdr (default), no-training or none
 context = "context.md"      # about the repository; default context.md if it exists
 max_diff_kib = 400          # larger changes are refused
 
+[split]                     # a large change is read in parts (see below)
+part_kib = 50               # default 50
+part_files = 20             # default 20
+max_parts = 8               # default 8; 1 never splits
+
 [[reviewers]]
 name = "rules"
 instructions = "rules.md"   # a file in .habitat/review/
@@ -235,7 +240,7 @@ instructions = "builtin:correctness"
 name = "security"
 instructions = "builtin:security"
 mind = "openrouter/<vendor>/<other-model>"   # its own mind
-max_steps = 80
+max_steps = 80              # default: no step limit, the budget is the limit
 
 [verifier]
 enabled = true
@@ -255,9 +260,34 @@ mind = "openrouter/<vendor>/<model>"
   its folders hold, what not to report.
 - Unknown keys are an error, so a typo does not pass silently.
 
+### Large changes
+
+A change with more than `part_kib` of diff or `part_files` files is split
+into parts of whole files, in path order, so files of one folder stay
+together. A file larger than a part is a part alone. If that makes more than
+`max_parts` parts, the parts grow until it does not. Each reviewer runs once
+per part, side by side (`correctness 1/3`, `correctness 2/3`, ...), with
+only its part as `diff-N.patch` and the names of the files in the others. It
+can still read any file at the head. The findings of all parts are merged as
+that reviewer's, and the verifier and the fixer see the whole change.
+
+The reviewers' half of the budget is shared among all the parts, so a split
+change gets the same budget as a small one, spread thinner. Raise
+`budget_usd` for large pull requests.
+
+### Steps, budget and loops
+
+Review agents have no step limit unless you set `max_steps`: the budget is
+the limit. Each agent is told once when a fifth of its budget is left, so it
+writes what it has and finishes. An agent that makes the same call five
+times with the same result is going in circles and is stopped, after a
+warning at the third. With a mind that costs nothing (a local model), the
+budget can't stop it, so it stops at step 300.
+
 ## Budget and privacy
 
-The reviewers share half of the budget equally. The verifier, optional
+The reviewers share half of the budget equally, and a reviewer of a large
+change shares its share among its parts. The verifier, optional
 regression agent and fixer run in that order. Each gets the remaining
 budget divided by the number of enabled roles still to run, including
 itself. Unspent funds carry forward within the same `budget_usd`.
