@@ -226,10 +226,10 @@ mind = "openrouter/<vendor>/<model>"
 
 ## Budget and privacy
 
-The reviewers share half of the budget equally. The verifier gets half of
-what is left, including what the reviewers did not spend (all of it when the
-fixer is off), and the fixer gets what is left after the verifier. The whole review never
-spends more than `budget_usd`.
+The reviewers share half of the budget equally. The verifier, optional
+regression agent and fixer run in that order. Each gets the remaining
+budget divided by the number of enabled roles still to run, including
+itself. Unspent funds carry forward within the same `budget_usd`.
 
 `privacy = "zdr"` is the default: with an `openrouter/` mind, only providers
 that keep nothing and train on nothing get your code. A direct provider
@@ -286,7 +286,49 @@ up to 8 KiB per stream. See `unit.error` if a VM or command could not start.
 A failed final suite or an execution error makes the report partial
 and prevents automatic inline publication. The suite result applies to
 the combined patch. It does not prove which individual finding caused a
-failure. Habitat does not generate new regression tests in this mode.
+failure.
+
+### Generate regression tests per finding (experimental)
+
+To opt in, keep unit verification and the verifier enabled and add this
+section to the same base configuration.
+
+```toml
+[regression]
+enabled = true
+max_steps = 80
+```
+
+The agent inherits the review mind unless you set `mind` in this section.
+Before the fixer starts, it receives up to three confirmed findings in
+descending severity order. For each it writes one Python 3 `unittest`
+case (16 KiB maximum) or explains why it skipped the finding. Give project
+import and setup instructions in the review context. The runner uses
+`python3 -I` with the repository root added to the import path.
+
+Each test runs in a fresh VM on the head and, if available, in another
+with **only that finding's patch**. This adds up to six VM boots per review.
+The same setup and per-VM timeout apply. Generated code arrives on stdin
+after network teardown and cache export. It runs separately from the
+configured suite. Review generated source as untrusted code.
+
+Read the result in `REVIEW.md` or inspect `findings[].regression` in
+`review.json` for source, reason and execution evidence.
+
+| Outcome | Meaning |
+| --- | --- |
+| `reproduced_fixed` | An assertion failed on the head and passed with the individual patch. |
+| `reproduced` | An assertion failed on the head and there was no individual patch. |
+| `not_reproduced` | The test passed on the head and on the patch if present. |
+| `skipped` | The agent supplied a reason instead of a test. |
+| `still_failing` / `regression` | The patch failed a test that previously failed / passed. |
+| `error` / `not_run` | The run was inconclusive or a prerequisite prevented execution. |
+
+A failing patched test, invalid export, execution error or unrun generated
+test makes the review partial and blocks automatic posting. Missing imports,
+uncaught exceptions, skipped tests at runtime and empty suites count as
+errors. A passing baseline or a deliberate skip leaves the finding visible.
+Results are observations from untrusted code, not proof of correctness.
 
 ### Install dependencies and reuse downloads
 

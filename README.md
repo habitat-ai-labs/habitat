@@ -137,10 +137,12 @@ commands and formats may still change. What is built, by part:
 
 - **GitHub reviews.** Use `habitat review --pr 42 --incremental` to preview changes since the last review. Add `--post` to publish verified inline comments, or [run the reusable Action](docs/guides/reviewing-code.md#on-github-pull-requests) on authorized pushes.
 
+- **Review verification (experimental).** Run existing suites in [isolated VMs](docs/guides/reviewing-code.md#run-existing-tests-in-isolated-vms-experimental) and [generate Python regression tests](docs/guides/reviewing-code.md#generate-regression-tests-per-finding-experimental) to check individual fixes.
+
 Next, and open for discussion in the [issues](https://github.com/habitat-ai-labs/habitat/issues):
 
 - Policy in one place, with human approval before chosen actions.
-- Generated regression tests and full service verification. Existing suites can already run in [isolated review VMs](docs/guides/reviewing-code.md#run-existing-tests-in-isolated-vms-experimental).
+- Full service verification.
 - Bring the agent you already have: wrap any process (Claude Code, a Python script, LangGraph) and give it the same five parts.
 - A remote body: any Linux server over SSH.
 - History in any S3-compatible bucket; faster VMs with libkrun; winget and npm.
