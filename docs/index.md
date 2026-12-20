@@ -1,6 +1,11 @@
+---
+description: Habitat is a free, open-source runtime for AI agents on any model, in isolated VMs on your own machines, and a self-hosted AI code reviewer for branches and GitHub pull requests.
+---
+
 # Habitat
 
 **Run AI agents on any model, on your own machines, and trust them to finish.**
+**Review your pull requests with them, on your own key.**
 
 Habitat is a free, open-source runtime for AI agents. You write an agent in
 Markdown and pick any model; Habitat runs it in a VM of its own on your
@@ -13,6 +18,13 @@ habitat create --from fix-issue.md   # an agent with a goal, a budget and checks
 habitat run fix-issue                # in its own VM; Ctrl+C and run again: it resumes
 habitat service install --with-keys  # the daemon keeps your agents going
 ```
+
+Built on the same parts, `habitat review` is a self-hosted AI code reviewer:
+reviewers read the change side by side, a verifier drops what is not real, a
+fixer proposes a patch checked to apply, and your tests can run in isolated
+VMs before and after the fix. On the example shop it found seven of seven
+planted problems, none made up, for under two cents.
+[Review your first pull request](getting-started/review-quickstart.md).
 
 ## Five parts of an agent
 
@@ -31,6 +43,7 @@ these five parts and keeps the rules.
 <div class="grid cards" markdown>
 
 - **[Get started](getting-started/installation.md)**: install Habitat and run your first agent in a few minutes.
+- **[Review code](getting-started/review-quickstart.md)**: review a branch on your computer, then every GitHub pull request.
 - **[Concepts](concepts.md)**: the five parts, and what happens when things go wrong.
 - **[Guides](guides/defining-agents.md)**: define agents, choose models, keep them running, verify their work.
 - **[Reference](reference/cli.md)**: every command, the definition format and the history format.

@@ -1,5 +1,5 @@
 site_name: Habitat
-site_description: An open-source runtime for agents that outlive their machines.
+site_description: Free, open-source runtime for AI agents on any model, in isolated VMs on your own machines, and a self-hosted AI code reviewer for GitHub pull requests.
 site_url: https://habitat-ai-labs.github.io/habitat/
 repo_url: https://github.com/habitat-ai-labs/habitat
 repo_name: habitat-ai-labs/habitat
@@ -53,6 +53,7 @@ nav:
   - Get started:
       - Installation: getting-started/installation.md
       - Quickstart: getting-started/quickstart.md
+      - Review your first pull request: getting-started/review-quickstart.md
       - Concepts: concepts.md
   - Guides:
       - Defining agents: guides/defining-agents.md

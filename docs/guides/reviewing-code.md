@@ -1,3 +1,7 @@
+---
+description: habitat review, a self-hosted open-source AI code reviewer. Reviewers, a verifier and a fixer on your own model key, for local branches and GitHub pull requests, with tests run in isolated VMs.
+---
+
 # Reviewing code
 
 `habitat review` reviews a change to a git repository with agents, on your

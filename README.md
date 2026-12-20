@@ -1,6 +1,7 @@
 # Habitat
 
 **Run AI agents on any model, on your own machines, and trust them to finish.**
+**Review your pull requests with them, on your own key.**
 
 Habitat is a free, open-source runtime for AI agents. You write an agent in
 Markdown and pick any model; Habitat runs it in a VM of its own on your
@@ -10,6 +11,51 @@ when your checks pass.
 
 It is infrastructure, not an agent framework: it does not decide how your
 agent thinks. It gives every agent the same five parts, and keeps the rules.
+Built on those parts, `habitat review` is a self-hosted AI code reviewer for
+your branches and GitHub pull requests.
+
+## AI code review you run yourself
+
+Several reviewers read the change side by side, each with its own focus
+(your project's rules, correctness, security). A verifier checks every
+finding against the code and drops what is not real. A fixer writes the
+smallest fix, checked to apply. If you opt in, your tests run in isolated VMs
+on the branch and with the fixes, and each finding gets a regression test of
+its own.
+
+```bash
+habitat review --base main --head my-branch --mind openrouter/deepseek/deepseek-v4.1-flash-1214
+```
+
+```text
+Unit checks: passed_both
+Regression F2: reproduced_fixed
+Regression F4: reproduced_fixed
+Regression F6: reproduced_fixed
+Review status: complete
+7 finding(s) to look at, of 9 found; 2 dropped by the verifier. Spent $0.0165.
+  F2 high   shop/api.py:20 Card number written to the log in charge()
+  F4 high   shop/api.py:21 charge() converts the Decimal total to float and multiplies by a float literal
+  F6 high   shop/cart.py:25 price_per_item divides by zero on an empty cart
+  ...
+```
+
+That is the [example shop](examples/review): seven problems planted, seven
+found, none made up, for under two cents, with the shop's tests run in VMs
+on Windows.
+
+- **Your key, your models, your machine.** No account, no service in the
+  middle: any provider Habitat supports, with zero data retention asked of
+  OpenRouter by default.
+- **On every pull request** with a [GitHub Action](docs/guides/reviewing-code.md#on-github-pull-requests):
+  one summary comment kept up to date, inline comments with suggestions,
+  reviews of new pushes only, and spending limits per pull request, author
+  and day. Strangers' pull requests wait for a maintainer's label.
+- **Your rules.** Commit `.habitat/review/` with your reviewers and rules;
+  it is read from the base branch, so a change can't loosen its own review.
+  Habitat [reviews itself](.habitat/review) this way.
+
+Start with [Review your first pull request](https://habitat-ai-labs.github.io/habitat/getting-started/review-quickstart/).
 
 ## Five parts of an agent
 
@@ -109,7 +155,7 @@ image; `habitat bodies` shows what your machine can run. Then follow the
 - [Defining agents](docs/guides/defining-agents.md): the Markdown format, and verifying the goal.
 - [Models](docs/guides/models.md): providers, fallbacks, cost and budget.
 - [Lifecycle](docs/guides/lifecycle.md): sleep, new goals, the daemon, halted runs, notifications.
-- [Reviewing code](docs/guides/reviewing-code.md): `habitat review`, reviewers, a verifier and a fixer for local branches and GitHub PRs.
+- [Review your first pull request](docs/getting-started/review-quickstart.md) and [Reviewing code](docs/guides/reviewing-code.md): `habitat review` on branches and GitHub pull requests, with tests in VMs.
 - [Agents that spawn agents](docs/guides/orchestration.md), [Moving agents](docs/guides/moving.md), [Network and secrets](docs/guides/network.md), [Browsers](docs/guides/browsers.md), [MCP servers](docs/guides/mcp.md).
 - [Command reference](docs/reference/cli.md) and the [history format](docs/spec/history-v0.md).
 
@@ -133,16 +179,14 @@ commands and formats may still change. What is built, by part:
 - **History:** resume after a crash, memory, legacy, sleep and wake, new goals, encrypted moves (passphrase or post-quantum keys), over SSH in one command.
 - **Policy:** strict budget, lifetime, tools, domains, grants, secrets, limits for spawned agents, retries with backoff, stuck runs stopped, a clear `blocked` state with what to do.
 - **Verification:** `verify:` checks (files, commands, JSON held to a schema) that gate `finish`.
-- **Around them:** a daemon that wakes agents and runs them side by side, as a service of your system; notifications; agents that spawn agents and give them files; `habitat review`, a code review built from these pieces.
-
-- **GitHub reviews.** Use `habitat review --pr 42 --incremental` to preview changes since the last review. Add `--post` to publish verified inline comments, or [run the reusable Action](docs/guides/reviewing-code.md#on-github-pull-requests) on authorized pushes.
-
-- **Review verification (experimental).** Run existing suites in [isolated VMs](docs/guides/reviewing-code.md#run-existing-tests-in-isolated-vms-experimental) and [generate Python regression tests](docs/guides/reviewing-code.md#generate-regression-tests-per-finding-experimental) to check individual fixes.
+- **Around them:** a daemon that wakes agents and runs them side by side, as a service of your system; notifications; agents that spawn agents and give them files.
+- **Code review:** `habitat review` on local branches and GitHub pull requests (`--pr 42`, `--incremental`, `--post`, and a [reusable Action](docs/guides/reviewing-code.md#on-github-pull-requests)), with spending limits. Experimental: run the project's tests in [isolated VMs](docs/guides/reviewing-code.md#run-existing-tests-in-isolated-vms-experimental) and [generate a Python regression test per finding](docs/guides/reviewing-code.md#generate-regression-tests-per-finding-experimental).
 
 Next, and open for discussion in the [issues](https://github.com/habitat-ai-labs/habitat/issues):
 
+- Reviews that bring the whole service up (Docker Compose in the VM) and try the change as a user would; VMs on the packaged GitHub Action.
+- An open benchmark of models for code review.
 - Policy in one place, with human approval before chosen actions.
-- Full service verification.
 - Bring the agent you already have: wrap any process (Claude Code, a Python script, LangGraph) and give it the same five parts.
 - A remote body: any Linux server over SSH.
 - History in any S3-compatible bucket; faster VMs with libkrun; winget and npm.
