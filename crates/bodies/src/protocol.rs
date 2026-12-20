@@ -244,7 +244,7 @@ fn write_if_changed(
         std::fs::write(path, bytes)?;
     }
     // The time is a courtesy: a file open elsewhere or read-only keeps its own.
-    if let Some(secs) = mtime.filter(|s| *s > 0) {
+    if !same && let Some(secs) = mtime.filter(|s| *s > 0) {
         let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs);
         if std::fs::metadata(path)?.modified().ok() != Some(time)
             && let Ok(file) = std::fs::File::options().write(true).open(path)
@@ -364,6 +364,13 @@ mod tests {
         std::fs::File::options()
             .write(true)
             .open(a.path().join("new.md"))
+            .unwrap()
+            .set_modified(later)
+            .unwrap();
+        // A guest may repack identical bytes with a newer timestamp.
+        std::fs::File::options()
+            .write(true)
+            .open(a.path().join("old.md"))
             .unwrap()
             .set_modified(later)
             .unwrap();
