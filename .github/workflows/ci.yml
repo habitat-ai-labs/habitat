@@ -45,6 +45,39 @@ jobs:
         shell: bash
         run: $(command -v python3 || command -v python) tests/reliability/check_reliability.py target/debug/habitat
 
+  vm:
+    # The VM tests are ignored by `cargo test`: they boot the released image
+    # that Habitat downloads (IMAGE_VERSION) with QEMU and KVM.
+    name: VM checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: QEMU and KVM
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86
+          sudo chmod 666 /dev/kvm || true
+      - name: The VM image Habitat downloads
+        run: |
+          version=$(sed -n 's/^pub const IMAGE_VERSION: &str = "\(.*\)";/\1/p' crates/bodies/src/image.rs)
+          test -n "$version"
+          mkdir -p "$RUNNER_TEMP/image"
+          cd "$RUNNER_TEMP/image"
+          for f in SHA256SUMS x86_64-vmlinuz x86_64-boot.cpio.gz x86_64-rootfs.img; do
+            curl -fsSL --retry 3 -o "$f" "https://github.com/habitat-ai-labs/habitat/releases/download/$version/$f"
+          done
+          grep ' x86_64-' SHA256SUMS | sha256sum -c -
+          for f in vmlinuz boot.cpio.gz rootfs.img; do mv "x86_64-$f" "$f"; done
+          echo "$version" > VERSION
+      - name: Boot a VM, and verify a review's tests in VMs
+        env:
+          HABITAT_TEST_VM_IMAGES: ${{ runner.temp }}/image
+        run: |
+          cargo test -p habitat-bodies -- --ignored --skip browser
+          cargo test -p habitat-ai -- --ignored review::unit --skip cache_real_wheel_with_pypi
+
   dco:
     name: DCO sign-off
     if: github.event_name == 'pull_request'
