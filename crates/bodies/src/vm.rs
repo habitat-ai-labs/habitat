@@ -639,6 +639,67 @@ impl VmBody {
     }
 }
 
+impl VmBody {
+    /// Run in guest-only storage. Commands share guest state until shutdown.
+    /// No host workspace files are sent or mirrored back.
+    pub fn exec_private(&self, exec: &Exec) -> Result<ExecOutput, BodyError> {
+        self.execute(exec, false)
+    }
+
+    fn execute(&self, exec: &Exec, mirror: bool) -> Result<ExecOutput, BodyError> {
+        let mut guard = self.running.lock().unwrap_or_else(|e| e.into_inner());
+        let running = guard.as_mut().ok_or(BodyError::NotRunning)?;
+        if let Some(dir) = &exec.dir
+            && !dir
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)))
+        {
+            return Err(BodyError::OutsideWorkspace(dir.display().to_string()));
+        }
+        if mirror {
+            let tar = protocol::pack(&self.workspace)?;
+            self.call(
+                running,
+                Op::Put {
+                    tar: protocol::encode(&tar),
+                },
+                SYNC_TIMEOUT,
+            )?;
+        }
+        let response = self.call(
+            running,
+            Op::Exec {
+                program: exec.program.clone(),
+                args: exec.args.clone(),
+                dir: exec
+                    .dir
+                    .as_ref()
+                    .map(|d| d.display().to_string().replace('\\', "/")),
+                env: self.env(&exec.env),
+                stdin: exec.stdin.as_deref().map(protocol::encode),
+                timeout_ms: exec.timeout.as_millis() as u64,
+            },
+            exec.timeout + Duration::from_secs(30),
+        )?;
+        if mirror {
+            let back = self.call(running, Op::Get, SYNC_TIMEOUT)?;
+            let tar = protocol::decode(back.tar.as_deref().unwrap_or(""))
+                .map_err(BodyError::Unavailable)?;
+            protocol::mirror(&tar, &self.workspace)?;
+        }
+        let bytes = |b: Option<String>| -> Result<Vec<u8>, BodyError> {
+            protocol::decode(b.as_deref().unwrap_or("")).map_err(BodyError::Unavailable)
+        };
+        Ok(ExecOutput {
+            code: response.code,
+            stdout: bytes(response.stdout)?,
+            stderr: bytes(response.stderr)?,
+            timed_out: response.timed_out,
+            truncated: response.truncated,
+        })
+    }
+}
+
 const SYNC_TIMEOUT: Duration = Duration::from_secs(120);
 
 impl Body for VmBody {
@@ -678,52 +739,7 @@ impl Body for VmBody {
     }
 
     fn exec(&self, exec: &Exec) -> Result<ExecOutput, BodyError> {
-        let mut guard = self.running.lock().unwrap_or_else(|e| e.into_inner());
-        let running = guard.as_mut().ok_or(BodyError::NotRunning)?;
-        if let Some(dir) = &exec.dir
-            && !dir
-                .components()
-                .all(|c| matches!(c, std::path::Component::Normal(_)))
-        {
-            return Err(BodyError::OutsideWorkspace(dir.display().to_string()));
-        }
-        let tar = protocol::pack(&self.workspace)?;
-        self.call(
-            running,
-            Op::Put {
-                tar: protocol::encode(&tar),
-            },
-            SYNC_TIMEOUT,
-        )?;
-        let response = self.call(
-            running,
-            Op::Exec {
-                program: exec.program.clone(),
-                args: exec.args.clone(),
-                dir: exec
-                    .dir
-                    .as_ref()
-                    .map(|d| d.display().to_string().replace('\\', "/")),
-                env: self.env(&exec.env),
-                stdin: exec.stdin.as_deref().map(protocol::encode),
-                timeout_ms: exec.timeout.as_millis() as u64,
-            },
-            exec.timeout + Duration::from_secs(30),
-        )?;
-        let back = self.call(running, Op::Get, SYNC_TIMEOUT)?;
-        let tar =
-            protocol::decode(back.tar.as_deref().unwrap_or("")).map_err(BodyError::Unavailable)?;
-        protocol::mirror(&tar, &self.workspace)?;
-        let bytes = |b: Option<String>| -> Result<Vec<u8>, BodyError> {
-            protocol::decode(b.as_deref().unwrap_or("")).map_err(BodyError::Unavailable)
-        };
-        Ok(ExecOutput {
-            code: response.code,
-            stdout: bytes(response.stdout)?,
-            stderr: bytes(response.stderr)?,
-            timed_out: response.timed_out,
-            truncated: response.truncated,
-        })
+        self.execute(exec, true)
     }
 
     fn shell(&self, line: &str) -> Exec {
@@ -892,6 +908,18 @@ mod tests {
         config.memory_mib = MIN_MEMORY_MIB;
         let mut body = VmBody::new(config, &workspace);
         body.start().unwrap();
+        let out = body
+            .exec_private(&Exec::sh(
+                "test ! -f from-host.txt && echo ok > private.txt",
+            ))
+            .unwrap();
+        assert!(out.success());
+        assert!(!workspace.join("private.txt").exists());
+        assert!(
+            body.exec_private(&Exec::sh("test -s private.txt"))
+                .unwrap()
+                .success()
+        );
         let out = body
             .exec(
                 &body.shell(
