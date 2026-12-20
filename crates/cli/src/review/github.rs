@@ -166,6 +166,12 @@ impl Pull {
     ) -> Result<()> {
         let mut comments = inline(repo, since, summary)?;
         let mut payload = json!({"event":"COMMENT","commit_id":self.head,"comments":comments});
+        if let Some(unit) = &summary.unit {
+            payload["body"] = json!(format!(
+                "**Habitat - Repository tests**\n\n{}",
+                unit.description()
+            ));
+        }
         let preview = out.join("github-review.json");
         std::fs::write(&preview, serde_json::to_vec_pretty(&payload)?)?;
         println!(
@@ -311,6 +317,23 @@ fn replacement<'a>(patch: &'a str, path: &str, line: u64) -> Option<&'a str> {
     change
 }
 
+fn append_verification(
+    body: &mut String,
+    case: Option<&super::regression::Case>,
+    suggestion: Option<&str>,
+) {
+    if let Some(case) = case {
+        body.push_str("\n\n**Regression test** - ");
+        body.push_str(case.description());
+        if case.incomplete() {
+            return;
+        }
+    }
+    if let Some(new) = suggestion {
+        body.push_str(&format!("\n\n```suggestion\n{new}\n```"));
+    }
+}
+
 fn inline(repo: &Path, since: &str, summary: &Summary) -> Result<Vec<Value>> {
     let mut changed = HashMap::new();
     let mut comments = Vec::new();
@@ -364,15 +387,17 @@ fn inline(repo: &Path, since: &str, summary: &Summary) -> Result<Vec<Value>> {
         if !seen.insert((&f.file, line, identity(&body))) {
             continue;
         }
-        if let Some(new) = summary
+        let case = summary
+            .regressions
+            .iter()
+            .find(|case| case.id == j.candidate.id);
+        let suggestion = summary
             .fixes
             .iter()
             .find(|fix| fix.id == j.candidate.id && fix.problem.is_none())
             .and_then(|fix| fix.patch.as_deref())
-            .and_then(|patch| replacement(patch, &f.file, line))
-        {
-            body.push_str(&format!("\n\n```suggestion\n{new}\n```"));
-        }
+            .and_then(|patch| replacement(patch, &f.file, line));
+        append_verification(&mut body, case, suggestion);
         if body.len() <= 60000 {
             comments.push(json!({"path":f.file,"line":line,"side":"RIGHT","body":body}));
         }
@@ -419,6 +444,45 @@ mod tests {
         assert_eq!(replacement(&patch.repeat(2), "x", 5), None);
         assert_eq!(replacement(&patch.replace("+   b", "+b\n+c"), "x", 5), None);
         assert_eq!(replacement(&patch.replace("+   b", "+```"), "x", 5), None);
+    }
+
+    #[test]
+    fn evidence_is_scoped_to_the_individual_fix_and_keeps_comment_identity() {
+        use super::super::{regression::Case, unit::Evidence};
+        let title = "**Habitat - R1** Price";
+        for (outcome, expected, suggest) in [
+            (
+                "failed_then_passed",
+                "same test passed with this fix alone",
+                true,
+            ),
+            ("failed", "No individual fix was tested", false),
+            ("passed_both", "did not reproduce the bug", true),
+            ("passed", "No individual fix was tested", false),
+            ("failed_both", "failed both", false),
+            ("regression", "failed with this fix alone", false),
+            ("error", "inconclusive", false),
+        ] {
+            let case = Case {
+                id: "F1".into(),
+                source: "private source".into(),
+                reason: "private reason @team".into(),
+                evidence: Some(Evidence::fixture(outcome)),
+            };
+            let mut body = title.to_owned();
+            let replacement = (!matches!(outcome, "failed" | "passed")).then_some("return 1");
+            append_verification(&mut body, Some(&case), replacement);
+            assert_eq!(identity(&body), identity(title));
+            assert!(body.contains(expected), "{body}");
+            assert_eq!(body.contains("```suggestion"), suggest, "{body}");
+            assert!(!body.contains("combined") && !body.contains("private"));
+        }
+        let suite = Evidence::fixture("failed_then_passed");
+        assert!(suite.description().contains("combined patch"));
+        let mut body = title.to_owned();
+        append_verification(&mut body, None, Some("return 1"));
+        assert!(!body.contains("Regression test"));
+        assert!(body.contains("```suggestion"));
     }
 
     #[test]
