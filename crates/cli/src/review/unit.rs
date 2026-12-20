@@ -553,6 +553,35 @@ PY"#
     }
 
     #[test]
+    fn generated_evidence_distinguishes_reproduction_from_a_failed_fix() {
+        use super::super::regression::Case;
+        for (outcome, expected, partial) in [
+            ("failed_then_passed", "reproduced_fixed", false),
+            ("failed", "reproduced", false),
+            ("passed", "not_reproduced", false),
+            ("passed_both", "not_reproduced", false),
+            ("failed_both", "still_failing", true),
+            ("regression", "regression", true),
+            ("error", "error", true),
+        ] {
+            let case = Case {
+                id: "F1".into(),
+                source: "import unittest".into(),
+                reason: "price".into(),
+                evidence: Some(Evidence {
+                    outcome,
+                    setup_network: Preset::Offline,
+                    before: vec![],
+                    after: vec![],
+                    error: None,
+                }),
+            };
+            assert_eq!(case.outcome(), expected);
+            assert_eq!(case.incomplete(), partial);
+        }
+    }
+
+    #[test]
     fn missing_vm_never_executes_a_host_command() {
         let temp = tempfile::tempdir().unwrap();
         let env = Environment {

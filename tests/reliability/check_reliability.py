@@ -486,12 +486,24 @@ Write report.md in the workspace, then finish.
         # has no image: the report must be partial, with no host fallback.
         shop("switch", "-q", "-c", "unit-base", "main")
         with settings.open("a", encoding="utf-8") as config:
-            config.write('\n[verification]\nlevel = "unit"\n[environment]\ntest = ["echo test"]\n')
+            config.write('\n[verification]\nlevel = "unit"\n[environment]\ntest = ["echo test"]\n'
+                         '[regression]\nenabled = true\n[fixer]\nenabled = false\n')
         shop("commit", "-q", "-am", "enable guest verification")
         shop("switch", "-q", "-c", "unit-head")
         settings.write_text("", encoding="utf-8")
         shop("commit", "-q", "-am", "remove settings in proposed change")
-        routes.update({"shop-rule": [found(), done], "code that does the wrong thing": [found(), done]})
+        source = ("import unittest\nfrom price import unit\nclass Price(unittest.TestCase):\n"
+                  "    def test_unit(self): self.assertEqual(unit(10, 2), 5)")
+        routes.update({
+            "shop-rule": [found(("R1", "price.py", 2, 2, "medium")), done],
+            "code that does the wrong thing": [found(), done],
+            "You check what other reviewers found": [
+                ("file__write", {"path": "verdicts.json",
+                                 "content": json.dumps({"verdicts": verdicts[:1]})}, 0.001), done],
+            "You design regression tests": [
+                ("file__write", {"path": "regressions.json", "content": json.dumps({"cases": [
+                    {"id": "F1", "source": source, "reason": "unit price"}]})}, 0.001), done],
+        })
         unit_dir = home / "unit-report"
         code, output = run("review", "--repo", str(repo_dir), "--base", "unit-base",
                            "--head", "unit-head", "--out", str(unit_dir))
@@ -501,6 +513,12 @@ Write report.md in the workspace, then finish.
               code == 3 and unit_data.get("status") == "partial"
               and (unit_data.get("unit") or {}).get("outcome") == "error"
               and unit_data["unit"]["before"] == [], output)
+        case = (unit_data.get("findings") or [{}])[0].get("regression", {})
+        check("generated case is retained without execution or reviewer credit",
+              case.get("source") == source and case.get("outcome") == "not_run"
+              and unit_data["coverage"] == {"completed": 2, "total": 2}
+              and "Regression test:** not_run" in (unit_dir / "REVIEW.md").read_text(encoding="utf-8"),
+              output)
         shop("switch", "-q", "feature")
 
         def review_case(budget, first, second, status, completed, extra=None):
