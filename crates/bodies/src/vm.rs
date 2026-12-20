@@ -250,6 +250,11 @@ pub struct VmConfig {
     /// The broker's proxy port. With it, programs in the VM reach the
     /// network through a tunnel to that proxy; without it, not at all.
     pub network: Option<u16>,
+    /// An empty disk of this many MiB, the VM's `/dev/vdb`, for what does
+    /// not fit in memory (Docker's images and containers). The file grows
+    /// as it is written, lives next to the logs and is deleted when the VM
+    /// stops.
+    pub scratch_mib: Option<u64>,
 }
 
 impl VmConfig {
@@ -295,6 +300,7 @@ impl VmConfig {
             boot_timeout: Duration::from_secs(120),
             log_dir: log_dir.to_owned(),
             network: None,
+            scratch_mib: None,
         })
     }
 }
@@ -335,6 +341,11 @@ impl VmBody {
             running: Mutex::new(None),
             next_id: AtomicU64::new(1),
         }
+    }
+
+    /// The scratch disk's file, when [`VmConfig::scratch_mib`] asks for one.
+    fn scratch(&self) -> PathBuf {
+        self.config.log_dir.join("vm-scratch.img")
     }
 
     /// The initramfs QEMU boots: the image's, or one with the guest added,
@@ -394,9 +405,17 @@ impl VmBody {
                     "file={},if=virtio,format=raw,readonly=on",
                     c.rootfs.display().to_string().replace(',', ",,")
                 ),
-                "-device".into(),
-                "virtio-serial-pci,id=vs".into(),
             ])
+            .chain(self.config.scratch_mib.into_iter().flat_map(|_| {
+                [
+                    "-drive".into(),
+                    format!(
+                        "file={},if=virtio,format=raw,discard=unmap",
+                        self.scratch().display().to_string().replace(',', ",,")
+                    ),
+                ]
+            }))
+            .chain(["-device".into(), "virtio-serial-pci,id=vs".into()])
             .chain(port_for("control", port))
             .chain(net.into_iter().flat_map(|net| port_for("net", net)))
             .collect()
@@ -424,6 +443,10 @@ impl VmBody {
             Some(l) => Some(l.local_addr()?.port()),
             None => None,
         };
+        if let Some(mib) = self.config.scratch_mib {
+            // Empty each boot: nothing is kept from an earlier run.
+            std::fs::File::create(self.scratch())?.set_len(mib * 1024 * 1024)?;
+        }
         let qemu_log = self.config.log_dir.join("vm-qemu.log");
         let log_file = std::fs::File::create(&qemu_log)?;
         let mut child = Command::new(&self.config.qemu)
@@ -770,14 +793,16 @@ impl Body for VmBody {
         if let Some(mut running) = guard.take() {
             let _ = self.call(&mut running, Op::Shutdown, Duration::from_secs(5));
             let deadline = Instant::now() + Duration::from_secs(10);
-            while Instant::now() < deadline {
-                if running.child.try_wait()?.is_some() {
-                    return Ok(());
-                }
+            while Instant::now() < deadline && running.child.try_wait()?.is_none() {
                 std::thread::sleep(Duration::from_millis(50));
             }
-            let _ = running.child.kill();
-            let _ = running.child.wait();
+            if running.child.try_wait()?.is_none() {
+                let _ = running.child.kill();
+                let _ = running.child.wait();
+            }
+            if self.config.scratch_mib.is_some() {
+                let _ = std::fs::remove_file(self.scratch());
+            }
         }
         Ok(())
     }
@@ -807,7 +832,36 @@ mod tests {
             boot_timeout: Duration::from_secs(5),
             log_dir: dir.to_owned(),
             network: None,
+            scratch_mib: None,
         }
+    }
+
+    #[test]
+    fn a_scratch_disk_is_a_second_writable_drive_only_when_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let plain = VmBody::new(config(dir.path()), dir.path().join("ws"));
+        assert!(
+            !plain
+                .qemu_args(4242, None)
+                .join(" ")
+                .contains("vm-scratch.img")
+        );
+        let mut with = config(dir.path());
+        with.scratch_mib = Some(2048);
+        let body = VmBody::new(with, dir.path().join("ws"));
+        let args = body.qemu_args(4242, None);
+        let drives: Vec<&String> = args
+            .iter()
+            .zip(args.iter().skip(1))
+            .filter(|(flag, _)| *flag == "-drive")
+            .map(|(_, value)| value)
+            .collect();
+        assert_eq!(drives.len(), 2, "{args:?}");
+        assert!(
+            drives[0].contains("readonly=on"),
+            "the system disk comes first"
+        );
+        assert!(drives[1].contains("vm-scratch.img") && !drives[1].contains("readonly"));
     }
 
     #[test]
@@ -1009,6 +1063,65 @@ mod tests {
     }
 
     /// Boots a VM with network through a broker. Needs QEMU and an image.
+    /// Docker and Compose in a real VM, offline: an image made in the VM
+    /// from its own busybox, and a Compose file written for a bridge network.
+    #[test]
+    #[ignore = "boots a VM; run with HABITAT_TEST_VM_IMAGES=<dir> cargo test -- --ignored"]
+    fn a_real_vm_runs_compose_services_on_its_scratch_disk() {
+        let images = PathBuf::from(std::env::var("HABITAT_TEST_VM_IMAGES").unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = VmConfig::find(&images, dir.path()).unwrap();
+        config.boot_timeout = Duration::from_secs(300);
+        config.memory_mib = 1024;
+        config.scratch_mib = Some(4096);
+        let mut body = VmBody::new(config, dir.path().join("ws"));
+        body.start().unwrap();
+        let scratch = dir.path().join("vm-scratch.img");
+        assert_eq!(std::fs::metadata(&scratch).unwrap().len(), 4096 << 20);
+        let compose = "services:\n  web:\n    image: local/busybox\n    command: [\"busybox\", \"sh\", \"-c\", \"mkdir -p /www && echo served > /www/index.html && busybox httpd -f -p 8080 -h /www\"]\n    ports: [\"8080:8080\"]\n    networks: [back]\n  client:\n    image: local/busybox\n    depends_on: [web]\n    command: [\"busybox\", \"sh\", \"-c\", \"sleep 2; busybox wget -qO- http://web:8080/\"]\n    networks:\n      back:\n        aliases: [frontdoor]\nnetworks:\n  back: {}\n";
+        let script = format!(
+            "set -e\n\
+             habitat-docker start\n\
+             mkdir -p /tmp/bb/bin && cp /bin/busybox /tmp/bb/bin/ && ln -s busybox /tmp/bb/bin/sh\n\
+             tar -C /tmp/bb -c . | docker import - local/busybox >/dev/null\n\
+             mkdir -p /tmp/app && cd /tmp/app\n\
+             printf '%s' '{compose}' > compose.yaml\n\
+             override=$(habitat-docker host-network)\n\
+             docker compose -f compose.yaml -f \"$override\" up -d web\n\
+             docker compose -f compose.yaml -f \"$override\" run --rm client\n\
+             grep -q frontdoor /etc/hosts && echo alias-ok\n\
+             docker compose -f compose.yaml -f \"$override\" down\n"
+        );
+        let out = body
+            .exec_private(&Exec::sh(&script).timeout(Duration::from_secs(900)))
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.success(), "{stdout}\n{stderr}");
+        assert!(stdout.contains("is running"), "{stdout}");
+        assert!(stdout.contains("served"), "{stdout}\n{stderr}");
+        assert!(stdout.contains("alias-ok"), "{stdout}");
+        body.stop().unwrap();
+        assert!(!scratch.exists(), "the scratch disk is deleted with the VM");
+    }
+
+    /// Without a scratch disk, Docker says what is missing.
+    #[test]
+    #[ignore = "boots a VM; run with HABITAT_TEST_VM_IMAGES=<dir> cargo test -- --ignored"]
+    fn a_real_vm_without_a_scratch_disk_explains_why_docker_does_not_start() {
+        let images = PathBuf::from(std::env::var("HABITAT_TEST_VM_IMAGES").unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = VmConfig::find(&images, dir.path()).unwrap();
+        config.boot_timeout = Duration::from_secs(300);
+        let mut body = VmBody::new(config, dir.path().join("ws"));
+        body.start().unwrap();
+        let out = body
+            .exec_private(&Exec::sh("habitat-docker start"))
+            .unwrap();
+        assert!(!out.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("no scratch disk"));
+    }
+
     #[test]
     #[ignore = "boots a VM; run with HABITAT_TEST_VM_IMAGES=<dir> cargo test -- --ignored"]
     fn a_real_vm_reaches_only_what_the_broker_allows() {
