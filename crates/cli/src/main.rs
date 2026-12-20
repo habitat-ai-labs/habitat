@@ -299,6 +299,9 @@ enum Command {
         /// else 384, or 1024 with `browser: lightpanda`.
         #[arg(long, value_name = "MIB")]
         memory: Option<u32>,
+        /// Virtual CPUs for this VM (1-64, default: definition's cpu or 2).
+        #[arg(long)]
+        cpu: Option<u32>,
         /// Model to think with, for this run: `anthropic/<model>`, `openai/<model>`,
         /// `openrouter/<vendor>/<model>`, `fireworks/<model>` or `ollama/<model>`.
         /// Defaults to the agent's own mind. With --demo, it writes the summary in step 5.
@@ -1163,6 +1166,7 @@ fn execute(command: Command, root: &std::path::Path) -> Result<ExitCode, Box<dyn
             body,
             browser,
             memory,
+            cpu,
             ..
         } => {
             if !demo {
@@ -1179,6 +1183,7 @@ fn execute(command: Command, root: &std::path::Path) -> Result<ExitCode, Box<dyn
                         body,
                         browser,
                         memory,
+                        cpu,
                     },
                     allow_domains,
                 );
@@ -2502,6 +2507,7 @@ struct RunLimits {
     body: Option<String>,
     browser: Option<String>,
     memory: Option<u32>,
+    cpu: Option<u32>,
 }
 
 /// Runs the agent loop with a real mind and the built-in tools.
@@ -2733,6 +2739,13 @@ fn run_agent(
     if wants_lightpanda && kind != "vm" {
         return Err("`browser: lightpanda` runs inside the agent's VM; use --body vm, or a `cdp:` browser on the host".into());
     }
+    let cpu = limits.cpu.or(definition.cpu);
+    if cpu.is_some() && kind != "vm" {
+        return Err("cpu only applies to VM agents".into());
+    }
+    if cpu.is_some_and(|n| !(1..=habitat_core::definition::MAX_VM_CPUS).contains(&n)) {
+        return Err("cpu must be from 1 to 64".into());
+    }
     let memory = limits.memory.or(definition.memory_mib);
     if memory.is_some() && kind != "vm" {
         return Err("memory is set for the agent's VM; on the host it uses this computer's memory. Use --body vm, or leave memory unset".into());
@@ -2840,9 +2853,11 @@ fn run_agent(
         let mut config = config;
         config.network = _proxy.as_ref().map(habitat_broker::Proxy::port);
         config.memory_mib = memory_mib;
+        config.cpus = cpu.unwrap_or(config.cpus);
         println!(
-            "Starting a VM ({}, {} MiB, {})...",
+            "Starting a VM ({}, {} vCPU, {} MiB, {})...",
             config.accel.name(),
+            config.cpus,
             config.memory_mib,
             if config.network.is_some() {
                 "network through the broker"

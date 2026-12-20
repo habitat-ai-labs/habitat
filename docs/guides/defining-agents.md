@@ -43,6 +43,7 @@ Flags given to `create` win over the file.
 | `allow_domains` | Domains it may reach; `*` or omitted means any. Also set with `--allow-domain` on `create` and `set`; they travel with the agent |
 | `body` | `vm` (default) or `host` |
 | `browser` | `lightpanda` (in its VM) or `cdp:wss://...`; see [Browsers](browsers.md) |
+| `cpu` | Virtual CPUs for VM agents (1-64, default 2). Override with --cpu. |
 | `memory` | Memory for its VM in MiB (default 384, or 1024 with `lightpanda`) |
 | `reasoning` | Reasoning effort: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` |
 | `privacy` | `zdr` or `no-training`: asked of OpenRouter on every call ([models](models.md#privacy-and-routing)) |

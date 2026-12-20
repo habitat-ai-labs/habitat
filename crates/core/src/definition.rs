@@ -27,6 +27,9 @@
 use crate::CoreError;
 use std::collections::BTreeMap;
 
+/// Upper bound for virtual CPUs requested in agent and review definitions.
+pub const MAX_VM_CPUS: u32 = 64;
+
 /// Settings and prompt read from a definition file.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct AgentDefinition {
@@ -60,6 +63,8 @@ pub struct AgentDefinition {
     pub browser: Option<String>,
     /// Memory for its VM in MiB (frontmatter key `memory`).
     pub memory_mib: Option<u32>,
+    /// Virtual CPUs assigned to the VM.
+    pub cpu: Option<u32>,
     /// Where it runs: `host` or `vm` (frontmatter key `body`).
     pub runs_in: Option<String>,
     /// Summarize older steps past this many tokens.
@@ -169,6 +174,7 @@ pub const KEYS: &[&str] = &[
     "body",
     "browser",
     "memory",
+    "cpu",
     "compact_at",
     "context_window",
     "max_steps",
@@ -316,6 +322,15 @@ impl AgentDefinition {
                         return Err(bad("expected `lightpanda` or `cdp:wss://...`"));
                     }
                     def.browser = Some(browser);
+                }
+                "cpu" => {
+                    def.cpu = Some(
+                        text()?
+                            .parse::<u32>()
+                            .ok()
+                            .filter(|n| (1..=MAX_VM_CPUS).contains(n))
+                            .ok_or_else(|| bad("expected cpu between 1 and 64"))?,
+                    );
                 }
                 "memory" => {
                     def.memory_mib = Some(
@@ -644,6 +659,7 @@ mod tests {
         tools: [web.fetch, \"file.write\"]\n\
         allow_domains:\n  - news.ycombinator.com\n  - '*'\n\
         reasoning: medium\n\
+        cpu: 3\n\
         memory: 1536\n\
         ---\n\
         # Role\nYou are a tech news analyst.\n";
@@ -663,6 +679,10 @@ mod tests {
         assert_eq!(def.budget_usd, Some(1.5));
         assert_eq!(def.ttl_days, Some(7));
         assert_eq!(def.memory_mib, Some(1536));
+        assert_eq!(def.cpu, Some(3));
+        for invalid in ["0", "65", "-1", "1.5"] {
+            assert!(AgentDefinition::parse(&format!("---\ncpu: {invalid}\n---\n")).is_err());
+        }
         assert_eq!(
             def.tools,
             Some(vec!["web.fetch".into(), "file.write".into()])
