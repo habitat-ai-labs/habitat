@@ -1,6 +1,7 @@
 //! Opt-in verification. Only the trusted base supplies commands. Each side
 //! of a comparison runs in a fresh guest, with no host file mirror.
 mod cache;
+mod recovery;
 pub(super) use cache::Options as CacheOptions;
 use habitat_bodies::{Body, Exec, VmBody, VmConfig, vm};
 use habitat_broker::{EgressPolicy, Proxy, ProxyConfig};
@@ -27,6 +28,7 @@ enum Level {
 #[serde(deny_unknown_fields)]
 pub(super) struct Verification {
     level: Level,
+    retries: Option<u8>,
 }
 
 #[derive(Debug, Default, Deserialize, Serialize, Clone, Copy, PartialEq, Eq)]
@@ -52,6 +54,8 @@ pub(super) struct Environment {
     cache: CacheOptions,
     #[serde(skip)]
     cache_dir: std::path::PathBuf,
+    #[serde(skip)]
+    retries: u8,
     cpu: u32,
     memory_mib: u32,
     timeout_seconds: u64,
@@ -65,6 +69,7 @@ impl Default for Environment {
             preset: Preset::Offline,
             cache: CacheOptions::default(),
             cache_dir: Default::default(),
+            retries: 1,
             cpu: 2,
             memory_mib: 1024,
             timeout_seconds: 300,
@@ -77,6 +82,9 @@ impl Default for Environment {
 impl Verification {
     pub fn plan(&self, env: Option<Environment>, network: Network) -> Result<Option<Environment>> {
         if self.level == Level::Static {
+            if self.retries.is_some() {
+                return Err("verification.retries requires unit verification".into());
+            }
             if env.is_some() || network.preset != Preset::Offline {
                 return Err("[environment] requires [verification] level = \"unit\"".into());
             }
@@ -99,6 +107,10 @@ impl Verification {
                 .any(|c| c.trim().is_empty() || c.contains('\0'))
         {
             return Err("unit verification needs non-empty commands and at least one test".into());
+        }
+        e.retries = self.retries.unwrap_or(1);
+        if e.retries > 2 {
+            return Err("verification.retries must be 0-2".into());
         }
         e.preset = network.preset;
         Ok(Some(e))
@@ -134,6 +146,7 @@ impl Step {
 pub(super) struct Evidence {
     pub outcome: &'static str,
     setup_network: Preset,
+    attempts: Vec<recovery::Attempt>,
     before: Vec<Step>,
     after: Vec<Step>,
     error: Option<String>,
@@ -158,6 +171,7 @@ impl Evidence {
         Self {
             outcome,
             setup_network: Preset::Offline,
+            attempts: vec![],
             before: vec![],
             after: vec![],
             error: None,
@@ -367,31 +381,33 @@ impl Environment {
         let mut report = Evidence {
             outcome: "error",
             setup_network: self.preset,
+            attempts: vec![],
             before: vec![],
             after: vec![],
             error: None,
         };
         let result = (|| -> Result<&'static str> {
             let tar = archive(repo, head)?;
-            let before = self.run(
-                images,
-                &logs.join("before"),
-                &tar,
-                None,
-                &mut report.before,
-                regression,
-            )?;
+            let mut check = |side: &'static str, diff: Option<&str>, steps: &mut Vec<Step>| {
+                recovery::execute(
+                    side,
+                    self.retries,
+                    &mut report.attempts,
+                    steps,
+                    |number, steps| {
+                        let mut dir = logs.join(side);
+                        if number > 1 {
+                            dir = dir.join(format!("attempt-{number}"));
+                        }
+                        self.run(images, &dir, &tar, diff, steps, regression)
+                    },
+                )
+            };
+            let before = check("before", None, &mut report.before)?;
             if patch.is_none() {
                 return Ok(if before { "passed" } else { "failed" });
             }
-            let after = self.run(
-                images,
-                &logs.join("after"),
-                &tar,
-                patch,
-                &mut report.after,
-                regression,
-            )?;
+            let after = check("after", patch, &mut report.after)?;
             Ok(match (before, after) {
                 (true, true) => "passed_both",
                 (false, true) => "failed_then_passed",
@@ -421,7 +437,10 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        let v = Verification { level: Level::Unit };
+        let v = Verification {
+            level: Level::Unit,
+            ..Default::default()
+        };
         assert!(v.plan(None, Network::default()).is_err());
         for bad in [
             "cpu=0",
@@ -435,6 +454,20 @@ mod tests {
                 env.test.push("true".into());
             }
             assert!(v.plan(Some(env), Network::default()).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn retry_limits_require_unit_verification() {
+        let config: Config = toml::from_str("[verification]\nlevel='static'\nretries=1").unwrap();
+        assert!(config.verification.plan(None, config.network).is_err());
+        for n in 0..=3 {
+            let config: Config = toml::from_str(&format!(
+                "[verification]\nlevel='unit'\nretries={n}\n[environment]\ntest=['true']"
+            ))
+            .unwrap();
+            let plan = config.verification.plan(config.environment, config.network);
+            assert_eq!(plan.is_ok(), n <= 2);
         }
     }
 
