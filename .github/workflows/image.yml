@@ -1,7 +1,7 @@
 name: VM image
 
 # Builds the Linux image VM bodies boot (a kernel, a small boot initramfs,
-# and minimal Ubuntu with Python, curl, git, habitat-guest and the Lightpanda
+# and minimal Ubuntu with Python, curl, git, Docker with Compose, habitat-guest and the Lightpanda
 # browser as a read-only disk) for x86-64 and ARM64, boots each one to test
 # it, and publishes them as release assets (`x86_64-vmlinuz`,
 # `aarch64-rootfs.img`...). Push a tag such as `image-v0.4.0` to publish;
@@ -83,7 +83,7 @@ jobs:
           body: |
             Linux images for Habitat VM bodies, for x86-64 and ARM64 (`x86_64-*`, `aarch64-*`):
             Ubuntu's generic kernel, a small boot initramfs (busybox and the overlayfs module), and
-            a minimal Ubuntu 24.04 with Python, curl, git, habitat-guest and the Lightpanda browser
+            a minimal Ubuntu 24.04 with Python, curl, git, Docker with Compose, habitat-guest and the Lightpanda browser
             as a read-only squashfs disk. Habitat downloads the one for its processor on
             `habitat setup` or the first VM run, and checks it against SHA256SUMS.
             The kernel and packages come from Ubuntu (their licenses apply; sources are available

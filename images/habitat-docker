@@ -1,0 +1,124 @@
+#!/bin/sh
+# Runs Docker inside a Habitat VM. Installed in the image as
+# /usr/local/bin/habitat-docker.
+#
+#   habitat-docker start               start the Docker daemon on the scratch disk
+#   habitat-docker host-network ARGS   write a Compose override that puts every
+#                                      service on the VM's network; ARGS are the
+#                                      `docker compose` options that pick the
+#                                      project (-f FILE, -p NAME...). Prints the
+#                                      override's path, one per project
+#   habitat-docker stop                stop the daemon
+#   habitat-docker log                 the daemon's log
+#
+# The VM has no bridge or firewall: services share its network, as with
+# `network_mode: host`, and reach each other by service name through
+# /etc/hosts. With network, the daemon pulls through Habitat's proxy.
+set -eu
+
+state=/run/habitat-docker
+disk=${HABITAT_DOCKER_DISK:-/dev/vdb}
+timeout=${HABITAT_DOCKER_TIMEOUT:-180}
+
+fail() {
+    echo "habitat-docker: $1" >&2
+    exit 1
+}
+
+running() {
+    docker info >/dev/null 2>&1
+}
+
+start() {
+    running && return 0
+    [ -b "$disk" ] || fail "no scratch disk ($disk): Docker keeps its images there, and this VM was started without one. Start it with a scratch disk (scratch_mib)."
+    mkdir -p "$state" /var/lib/docker /var/lib/containerd
+    if ! dumpe2fs -h "$disk" >/dev/null 2>&1; then
+        mkfs.ext4 -q -F -E lazy_itable_init=1,lazy_journal_init=1 "$disk" ||
+            fail "cannot format the scratch disk $disk: is it in use, or too small? Start the VM again with a new scratch disk."
+    fi
+    if ! grep -qs " /var/lib/docker " /proc/mounts; then
+        mkdir -p /mnt/scratch
+        mount "$disk" /mnt/scratch ||
+            fail "cannot mount the scratch disk $disk: its file system is damaged. Start the VM again with a new scratch disk."
+        mkdir -p /mnt/scratch/docker /mnt/scratch/containerd
+        mount --bind /mnt/scratch/docker /var/lib/docker
+        mount --bind /mnt/scratch/containerd /var/lib/containerd
+    fi
+    export NO_PROXY="localhost,127.0.0.1,::1${NO_PROXY:+,$NO_PROXY}"
+    export no_proxy="$NO_PROXY"
+    containerd >"$state/containerd.log" 2>&1 &
+    echo $! >"$state/containerd.pid"
+    dockerd --iptables=false --ip6tables=false --bridge=none \
+        --containerd=/run/containerd/containerd.sock >"$state/dockerd.log" 2>&1 &
+    echo $! >"$state/dockerd.pid"
+    i=0
+    until running; do
+        i=$((i + 1))
+        if ! kill -0 "$(cat "$state/dockerd.pid")" 2>/dev/null; then
+            fail "the Docker daemon stopped while starting: \`habitat-docker log\` shows why."
+        fi
+        if [ "$i" -gt "$timeout" ]; then
+            fail "the Docker daemon did not answer within ${timeout}s: \`habitat-docker log\` shows what it was doing. A slow VM without KVM needs longer: set HABITAT_DOCKER_TIMEOUT."
+        fi
+        sleep 1
+    done
+    echo "Docker $(docker version -f '{{.Server.Version}}') is running."
+}
+
+host_network() {
+    running || fail "Docker is not running: habitat-docker start"
+    mkdir -p "$state"
+    config=$(docker compose "$@" config --format json) ||
+        fail "Compose could not read the project: fix the error above, then run this again"
+    printf '%s' "$config" | python3 -c '
+import json, re, sys
+project = json.load(sys.stdin)
+# One file per project: two projects in one VM keep their own override.
+out = "%s/host-network-%s.yaml" % (sys.argv[1], re.sub(r"[^a-z0-9_-]", "-", project.get("name", "default")))
+names, lines = set(), ["services:"]
+for name, service in sorted(project.get("services", {}).items()):
+    names.add(name)
+    if service.get("hostname"):
+        names.add(service["hostname"])
+    if service.get("container_name"):
+        names.add(service["container_name"])
+    for network in (service.get("networks") or {}).values():
+        names.update((network or {}).get("aliases") or [])
+    lines += [
+        f"  {json.dumps(name)}:",
+        "    network_mode: host",
+        "    networks: !reset null",
+        "    ports: !reset []",
+        "    links: !reset []",
+    ]
+with open(out, "w") as file:
+    file.write("\n".join(lines) + "\n")
+with open("/etc/hosts") as file:
+    known = file.read().split()
+new = sorted(n for n in names if n not in known)
+if new:
+    with open("/etc/hosts", "a") as file:
+        file.write("127.0.0.1 " + " ".join(new) + "\n")
+print(out)
+' "$state"
+}
+
+stop() {
+    for name in dockerd containerd; do
+        if [ -f "$state/$name.pid" ]; then
+            kill "$(cat "$state/$name.pid")" 2>/dev/null || true
+            rm -f "$state/$name.pid"
+        fi
+    done
+}
+
+command=${1:-}
+[ $# -gt 0 ] && shift
+case "$command" in
+start) start ;;
+host-network) host_network "$@" ;;
+stop) stop ;;
+log) cat "$state/dockerd.log" "$state/containerd.log" 2>/dev/null || fail "no log yet: Docker was not started in this VM" ;;
+*) fail "usage: habitat-docker start | host-network [COMPOSE OPTIONS] | stop | log" ;;
+esac

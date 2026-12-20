@@ -24,7 +24,7 @@ pub const RELEASES: &str = "https://github.com/habitat-ai-labs/habitat/releases/
 const FILES: [&str; 3] = ["vmlinuz", "boot.cpio.gz", "rootfs.img"];
 /// The whole system as one initramfs, in images before 0.3.0.
 const OLD_INITRD: &str = "initramfs.cpio.gz";
-const MAX_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_BYTES: u64 = 512 * 1024 * 1024;
 
 /// What [`ensure`] found or did.
 #[derive(Debug, Clone, PartialEq, Eq)]

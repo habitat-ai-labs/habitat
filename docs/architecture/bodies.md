@@ -97,7 +97,7 @@ in its own VM, started with QEMU:
 - **Image:** for the computer's processor, x86-64 or ARM64, in
   `images/x86_64` or `images/aarch64` in the Habitat home, three files:
   `vmlinuz` (Ubuntu's kernel); `rootfs.img`, the system as a read-only
-  squashfs disk (a minimal Ubuntu with Python, curl, git, busybox, the
+  squashfs disk (a minimal Ubuntu with Python, curl, git, Docker with Compose, busybox, the
   Lightpanda browser ([Browser](browser.md)) and
   `habitat-guest` ([`crates/guest`](https://github.com/habitat-ai-labs/habitat/tree/main/crates/guest)));
   and `boot.cpio.gz`, a tiny initramfs that mounts the disk under a
@@ -121,6 +121,17 @@ in its own VM, started with QEMU:
   one that speaks another.
 - **Memory:** 384 MiB by default, 1024 MiB with Lightpanda, set with
   `memory:` or `--memory` (256 to 65536).
+- **Scratch disk (Docker):** a VM can get an empty disk as `/dev/vdb`
+  (`scratch_mib` in its configuration). The file lives next to the VM's
+  logs, grows as it is written and is deleted when the VM stops. Docker
+  keeps its images and containers there, because overlay2 can't use the
+  in-memory layer. Inside the VM, `habitat-docker start` formats the disk,
+  starts the daemon (through the broker's proxy when the VM has network)
+  and `habitat-docker host-network -f compose.yaml` writes a Compose
+  override that puts every service on the VM's own network: there is no
+  bridge or firewall in the VM, so services reach each other through names
+  added to `/etc/hosts`, and two services can't listen on the same port.
+  Images from `image-v0.6.0` on.
 - **No network card** (`-nic none`). With allowed domains or secrets, a
   virtio-serial port (`habitat.net`) carries a tunnel to the broker, the
   VM's only way out ([Broker](broker.md)).

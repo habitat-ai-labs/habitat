@@ -64,7 +64,8 @@ jobs:
         env:
           HABITAT_TEST_VM_IMAGES: ${{ runner.temp }}/habitat/images/x86_64
         run: |
-          cargo test -p habitat-bodies -- --ignored --skip browser
+          # The Docker tests need image-v0.6.0; this skip goes when IMAGE_VERSION moves to it.
+          cargo test -p habitat-bodies -- --ignored --skip browser --skip compose_services --skip scratch_disk
           cargo test -p habitat-ai -- --ignored review::unit --skip cache_real_wheel_with_pypi
       - name: Review the example shop with its tests in VMs, against a fake provider
         env:

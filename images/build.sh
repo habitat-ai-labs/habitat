@@ -6,8 +6,9 @@
 #                 step that mounts the system disk with a writable layer in
 #                 memory over it, then switches to it
 #   rootfs.img    the system as a read-only squashfs disk: a minimal Ubuntu
-#                 (Python with its standard library, curl, git, CA certificates), habitat-guest and,
-#                 when given, the Lightpanda browser
+#                 (Python with its standard library, curl, git, CA certificates),
+#                 Docker with Compose, habitat-guest and, when given, the
+#                 Lightpanda browser
 #
 # The system is read from the disk as needed instead of being unpacked into
 # memory, so VMs need little memory. Habitat adds its own habitat-guest to
@@ -52,11 +53,12 @@ fi
 # the tools agents use most. No network card, no init system: our
 # /sbin/habitat-init starts habitat-guest and nothing else.
 root="$work/root"
-packages=python3,curl,git,ca-certificates,busybox-static
-components=main
+# Docker and Compose run services for reviews (`habitat-docker`); e2fsprogs
+# formats the scratch disk they keep images on.
+packages=python3,curl,git,ca-certificates,busybox-static,docker.io,docker-compose-v2,e2fsprogs
+components=main,universe
 if [ "${HABITAT_PACKAGE_TOOLS:-0}" = 1 ]; then
     packages="$packages,python3-pip,python3-venv,nodejs,npm,cargo,rustc,build-essential"
-    components=main,universe
 fi
 debootstrap --variant=minbase --arch="$deb_arch" --components="$components" \
     --include="$packages" \
@@ -68,6 +70,7 @@ done
 mkdir -p "$root/workspace"
 
 cp "$guest" "$root/usr/local/bin/habitat-guest"
+install -m 755 "$here/images/habitat-docker" "$root/usr/local/bin/habitat-docker"
 # A dynamic build needs libraries the image may lack.
 for lib in $(ldd "$guest" 2>/dev/null | grep -o '/[^ ]*' || true); do
     [ -e "$root$lib" ] && continue
@@ -89,6 +92,8 @@ mount -t proc proc /proc
 mount -t sysfs sys /sys
 mount -t devtmpfs dev /dev
 mount -t tmpfs tmp /tmp
+mount -t tmpfs -o mode=0755 run /run
+mount -t cgroup2 cgroup2 /sys/fs/cgroup
 busybox ip link set lo up 2>/dev/null
 # The host's channels are virtio-serial ports; without udev, name them here.
 mkdir -p /dev/virtio-ports
