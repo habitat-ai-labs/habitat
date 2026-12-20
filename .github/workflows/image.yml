@@ -32,7 +32,7 @@ jobs:
             arch: aarch64
             qemu: qemu-system-arm
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Tools
         run: |
           sudo apt-get update
