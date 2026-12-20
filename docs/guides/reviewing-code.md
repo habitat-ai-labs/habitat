@@ -237,7 +237,7 @@ that keep nothing and train on nothing get your code. A direct provider
 agent's log (in `logs/`) warns about it, and that provider's own policy
 applies.
 
-## Run existing tests in offline VMs (experimental)
+## Run existing tests in isolated VMs (experimental)
 
 Reviews use static checks by default. To run a repository's existing test
 commands, first run `habitat setup` on the machine doing the review. Commit
@@ -256,8 +256,8 @@ setup = ["python3 -V"]
 test = ["python3 -m unittest discover -s tests"]
 ```
 
-The example uses Python's standard library. The guest must already have
-every required tool and dependency. It has no network access. The standard
+The example uses Python's standard library. By default the guest has no
+network access. Registry access and caching are opt-in below. The standard
 GitHub Action does not provision QEMU or the image. Keep the default static
 mode there unless a runner has been prepared with both.
 
@@ -287,6 +287,75 @@ A failed final suite or an execution error makes the report partial
 and prevents automatic inline publication. The suite result applies to
 the combined patch. It does not prove which individual finding caused a
 failure. Habitat does not generate new regression tests in this mode.
+
+### Install dependencies and reuse downloads
+
+In the base branch settings, enable the registry preset only when necessary.
+The stock image has Python, Git and curl. For pip, venv, npm, Node, Cargo and
+a Rust compiler, build a separate image on Linux as root with
+`HABITAT_PACKAGE_TOOLS=1 images/build.sh OUT_DIR`. Use a fresh output folder
+and install the image under `$HABITAT_HOME/images/<arch>`. Check that the
+toolchain in the Ubuntu image meets the project's version requirements.
+
+Here is a Python example with a pinned dependency. The prefetch commands
+run in an empty guest before Habitat sends any PR files. They write only
+to `$HABITAT_CACHE_DIR`. Habitat saves the resulting archive and disconnects
+the tunnel before unpacking the source. A cache hit skips prefetch entirely.
+The installation and tests still run in each fresh VM.
+
+```toml
+[verification]
+level = "unit"
+
+[network]
+preset = "package-registries"
+
+[cache]
+enabled = true
+max_mib = 32
+prepare = ['python3 -m pip download --only-binary=:all: --no-deps -d "$HABITAT_CACHE_DIR/wheels" six==1.17.0']
+
+[environment]
+memory_mib = 1024
+timeout_seconds = 300
+setup = [
+  "python3 -m venv /tmp/venv",
+  '/tmp/venv/bin/pip install --no-index --find-links="$HABITAT_CACHE_DIR/wheels" six==1.17.0',
+]
+test = ["/tmp/venv/bin/python -m unittest discover -s tests"]
+```
+
+Without `cache.prepare`, `environment.setup` may access registries while
+the PR files are present. The cache then covers only the exact source
+archive and patch. A different commit or patch may require new downloads.
+Habitat snapshots the cache after successful setup, before tests. Prefer
+prefetch for external PRs. Use pinned versions, package integrity checks
+and package-manager options that disable install scripts where feasible.
+
+The preset allows CONNECT on port 443 for `pypi.org`, `files.pythonhosted.org`,
+`registry.npmjs.org`, `index.crates.io`, `static.crates.io` and `crates.io`.
+The proxy restricts destinations. It cannot inspect encrypted requests or
+limit them to downloads. It receives no registry credentials. Git dependencies
+and private mirrors are outside this preset. Tests always run after the
+tunnel is closed. The per-VM log directory holds `egress.jsonl` when used.
+
+- **pip** uses `PIP_CACHE_DIR`. Prefer virtual environments.
+- **npm** uses `npm_config_cache`. An example setup is
+  `npm ci --ignore-scripts --no-audit --no-fund --prefer-offline`.
+- **Cargo** uses `CARGO_HOME`. Use `cargo fetch --locked` during setup and
+  `cargo test --locked --offline` for tests with a compatible toolchain.
+
+Habitat retains up to eight compressed archives per clone under
+`$HABITAT_HOME/cache/unit`. Each has a 32 MiB default limit (1–128 MiB).
+The host checks the archive digest and restores bytes only inside a VM.
+Archive keys include architecture, image size and modification time,
+network preset and preparation commands. Never store secrets in these
+directories. Only runners sharing the same Habitat home and repository path
+can reuse archives. A fresh GitHub-hosted runner starts cold.
+
+See the `cache` steps of `unit.before` and `unit.after` in `review.json` for
+`hit`, `miss`, `saved`, `oversize` or `write_failed`. A failed save still
+allows tests to run. The VM timeout includes cache transfers.
 
 ## Review status and exit codes
 

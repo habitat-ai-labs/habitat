@@ -140,7 +140,7 @@ commands and formats may still change. What is built, by part:
 Next, and open for discussion in the [issues](https://github.com/habitat-ai-labs/habitat/issues):
 
 - Policy in one place, with human approval before chosen actions.
-- Generated regression tests and full service verification. Existing suites can already run in [offline review VMs](docs/guides/reviewing-code.md#run-existing-tests-in-offline-vms-experimental).
+- Generated regression tests and full service verification. Existing suites can already run in [isolated review VMs](docs/guides/reviewing-code.md#run-existing-tests-in-isolated-vms-experimental).
 - Bring the agent you already have: wrap any process (Claude Code, a Python script, LangGraph) and give it the same five parts.
 - A remote body: any Linux server over SSH.
 - History in any S3-compatible bucket; faster VMs with libkrun; winget and npm.
