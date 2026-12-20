@@ -19,7 +19,10 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 use std::thread;
 
 /// Where programs in the VM find the proxy.
@@ -89,16 +92,23 @@ fn deliver(
     writer: Writer,
     streams: Streams,
     dial: Dial,
+    closed: Arc<AtomicBool>,
 ) -> std::io::Result<()> {
     while let Some((id, kind, payload)) = receive(&mut serial)? {
         match kind {
+            OPEN if closed.load(Ordering::Acquire) => send(&writer, id, CLOSE, &[])?,
             OPEN => match dial(&payload) {
                 Ok(socket) => {
                     let reader = socket.try_clone()?;
-                    streams
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .insert(id, socket);
+                    {
+                        let mut active = streams.lock().unwrap_or_else(|e| e.into_inner());
+                        if closed.load(Ordering::Acquire) {
+                            drop(active);
+                            send(&writer, id, CLOSE, &[])?;
+                            continue;
+                        }
+                        active.insert(id, socket);
+                    }
                     let (w, s) = (Arc::clone(&writer), Arc::clone(&streams));
                     thread::spawn(move || pump(w, s, id, reader));
                 }
@@ -132,6 +142,7 @@ pub struct HostMux {
     writer: Writer,
     streams: Streams,
     next: Mutex<u32>,
+    closed: Arc<AtomicBool>,
 }
 
 impl HostMux {
@@ -141,16 +152,28 @@ impl HostMux {
         serial.set_nodelay(true)?;
         let writer: Writer = Arc::new(Mutex::new(Box::new(serial.try_clone()?)));
         let streams: Streams = Arc::default();
+        let closed = Arc::new(AtomicBool::new(false));
         let dial: Dial = Box::new(move |_: &[u8]| TcpStream::connect(("127.0.0.1", target)));
         {
             let (w, s) = (Arc::clone(&writer), Arc::clone(&streams));
-            thread::spawn(move || deliver(serial, w, s, dial));
+            let gate = Arc::clone(&closed);
+            thread::spawn(move || deliver(serial, w, s, dial, gate));
         }
         Ok(Self {
             writer,
             streams,
             next: Mutex::new(HOST_IDS),
+            closed,
         })
+    }
+
+    /// Revoke guest egress, including already established streams.
+    pub fn disconnect(&self) {
+        let mut streams = self.streams.lock().unwrap_or_else(|e| e.into_inner());
+        self.closed.store(true, Ordering::Release);
+        for (_, socket) in streams.drain() {
+            let _ = socket.shutdown(Shutdown::Both);
+        }
     }
 
     /// Opens a stream to `addr` on the VM's loopback, such as
@@ -196,7 +219,7 @@ pub fn serve_guest(
                 Err(std::io::Error::other("only loopback addresses"))
             }
         });
-        thread::spawn(move || deliver(serial_in, w, s, dial));
+        thread::spawn(move || deliver(serial_in, w, s, dial, Arc::default()));
     }
     let mut next: u32 = 1;
     for socket in listener.incoming() {
@@ -276,5 +299,12 @@ mod tests {
         let mut buf = [0u8; 64];
         let n = c.read(&mut buf).unwrap();
         assert_eq!(&buf[..n], b"inside: ping");
+        mux.disconnect();
+        let mut blocked = TcpStream::connect(listen).unwrap();
+        blocked
+            .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+            .unwrap();
+        let _ = blocked.write_all(b"after");
+        assert_eq!(blocked.read(&mut buf).unwrap(), 0);
     }
 }

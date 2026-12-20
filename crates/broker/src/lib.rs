@@ -15,6 +15,7 @@ pub use proxy::{Proxy, ProxyConfig, Secret};
 pub struct EgressPolicy {
     allowed_hosts: Vec<String>,
     any: bool,
+    registries_only: bool,
 }
 
 impl EgressPolicy {
@@ -22,7 +23,25 @@ impl EgressPolicy {
     pub fn allow(hosts: impl IntoIterator<Item = impl Into<String>>) -> Self {
         let allowed_hosts: Vec<String> = hosts.into_iter().map(Into::into).collect();
         let any = allowed_hosts.iter().any(|h| h == "*");
-        Self { allowed_hosts, any }
+        Self {
+            allowed_hosts,
+            any,
+            registries_only: false,
+        }
+    }
+
+    /// Exact package registry endpoints. The proxy accepts only CONNECT on port 443.
+    pub fn package_registries() -> Self {
+        let mut policy = Self::allow([
+            "pypi.org",
+            "files.pythonhosted.org",
+            "registry.npmjs.org",
+            "index.crates.io",
+            "static.crates.io",
+            "crates.io",
+        ]);
+        policy.registries_only = true;
+        policy
     }
 
     /// Creates a policy that allows every host. Requests are still logged.
@@ -43,6 +62,9 @@ impl EgressPolicy {
     /// Returns true if the host is allowed, exactly or as a subdomain.
     pub fn permits(&self, host: &str) -> bool {
         let host = host.trim_end_matches('.').to_ascii_lowercase();
+        if self.registries_only {
+            return self.allowed_hosts.contains(&host);
+        }
         self.any
             || self
                 .allowed_hosts

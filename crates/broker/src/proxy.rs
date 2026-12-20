@@ -187,7 +187,8 @@ fn handle(stream: TcpStream, config: &ProxyConfig, lock: &Mutex<()>) -> std::io:
 
     if method.eq_ignore_ascii_case("CONNECT") {
         let (host, port) = split_host_port(target, 443);
-        let allowed = config.policy.permits(&host);
+        let allowed =
+            config.policy.permits(&host) && (!config.policy.registries_only || port == 443);
         record(
             config,
             lock,
@@ -276,6 +277,9 @@ fn handle(stream: TcpStream, config: &ProxyConfig, lock: &Mutex<()>) -> std::io:
             }
         }
         forwarded.push((name.clone(), value));
+    }
+    if config.policy.registries_only {
+        problem = Some("package registries require CONNECT on port 443".into());
     }
     let allowed = problem.is_none() && config.policy.permits(&host);
     let reason = problem
@@ -532,6 +536,30 @@ mod tests {
             }],
             log: Some(log.to_owned()),
             secret_scheme: "http",
+        }
+    }
+
+    #[test]
+    fn registry_preset_is_exact_and_connect_only() {
+        let policy = EgressPolicy::package_registries();
+        for host in [
+            "PYPI.ORG",
+            "files.pythonhosted.org",
+            "registry.npmjs.org",
+            "static.crates.io",
+            "index.crates.io",
+        ] {
+            assert!(policy.permits(host));
+        }
+        assert!(!policy.permits("unknown.pypi.org"));
+        let proxy = Proxy::start(ProxyConfig::new(policy)).unwrap();
+        for request in [
+            "CONNECT example.com:443",
+            "CONNECT pypi.org:8080",
+            "GET http://pypi.org/simple/",
+        ] {
+            let reply = ask(&proxy, &format!("{request} HTTP/1.1\r\n\r\n"));
+            assert!(reply.starts_with("HTTP/1.1 403"), "{reply}");
         }
     }
 

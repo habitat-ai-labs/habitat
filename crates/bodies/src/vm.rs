@@ -640,6 +640,20 @@ impl VmBody {
 }
 
 impl VmBody {
+    /// Close the broker tunnel for the remainder of this boot.
+    pub fn disconnect_network(&mut self) {
+        if let Some(running) = self
+            .running
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+            && let Some(mux) = running.mux.take()
+        {
+            mux.disconnect();
+        }
+        self.config.network = None;
+    }
+
     /// Run in guest-only storage. Commands share guest state until shutdown.
     /// No host workspace files are sent or mirrored back.
     pub fn exec_private(&self, exec: &Exec) -> Result<ExecOutput, BodyError> {
