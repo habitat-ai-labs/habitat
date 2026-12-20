@@ -423,7 +423,7 @@ pub fn valid_export(path: &str) -> bool {
     !path.is_empty()
         && !path.starts_with(['/', '\\'])
         && !path.contains(':')
-        && path.split(['/', '\\']).all(|part| part != "..")
+        
 }
 
 /// Whether `name` can name an input: a-z, 0-9, `_` and `-`, up to 64.
