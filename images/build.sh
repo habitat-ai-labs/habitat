@@ -20,6 +20,7 @@
 #   OUT_DIR  where the files are written, usually ~/.habitat/images/x86_64
 #
 # Environment:
+#   HABITAT_PACKAGE_TOOLS=1 adds pip, venv, Node/npm and a Rust toolchain.
 #   LIGHTPANDA  path to a Lightpanda binary to include as the VM's browser
 #
 # Needs: cargo, debootstrap, busybox-static, squashfs-tools, zstd, gzip, apt.
@@ -51,8 +52,14 @@ fi
 # the tools agents use most. No network card, no init system: our
 # /sbin/habitat-init starts habitat-guest and nothing else.
 root="$work/root"
-debootstrap --variant=minbase --arch="$deb_arch" \
-    --include=python3,curl,git,ca-certificates,busybox-static \
+packages=python3,curl,git,ca-certificates,busybox-static
+components=main
+if [ "${HABITAT_PACKAGE_TOOLS:-0}" = 1 ]; then
+    packages="$packages,python3-pip,python3-venv,nodejs,npm,cargo,rustc,build-essential"
+    components=main,universe
+fi
+debootstrap --variant=minbase --arch="$deb_arch" --components="$components" \
+    --include="$packages" \
     noble "$root" "$mirror" >/dev/null
 for dir in var/cache/apt/archives var/lib/apt/lists usr/share/doc usr/share/man \
     usr/share/info usr/share/locale usr/share/i18n; do

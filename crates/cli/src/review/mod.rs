@@ -81,6 +81,8 @@ pub struct Config {
     #[serde(default)]
     verification: unit::Verification,
     environment: Option<unit::Environment>,
+    #[serde(default)]
+    network: unit::Network,
     /// `zdr` (default), `no-training` or `none`.
     pub privacy: Option<String>,
     /// A file of [`CONFIG_DIR`] about the repository, given to every agent.
@@ -766,7 +768,9 @@ pub fn review(root: &Path, mut request: Request) -> Result<ExitCode, Box<dyn Err
             .map_err(|e| format!("{CONFIG_DIR}/{CONFIG_FILE} at {}: {e}", short(&base)))?,
         None => Config::default(),
     };
-    let unit_plan = config.verification.plan(config.environment.as_ref())?;
+    let unit_plan = config
+        .verification
+        .plan(config.environment, config.network)?;
     if config_text.is_none() {
         println!(
             "note: no {CONFIG_DIR}/{CONFIG_FILE} at {} ({}); using the built-in reviewers. \
@@ -1195,7 +1199,7 @@ pub fn review(root: &Path, mut request: Request) -> Result<ExitCode, Box<dyn Err
     if let Some(plan) = unit_plan
         && summary.status() == reliability::Status::Complete
     {
-        println!("Running unit checks in offline VMs...");
+        println!("Running unit checks in isolated VMs...");
         let evidence = plan.verify(
             &crate::images_dir(root),
             &workspace.join("unit"),
@@ -1582,7 +1586,7 @@ impl Summary {
         ));
         if let Some(unit) = &self.unit {
             md.push_str(&format!(
-                "**Unit checks (offline VM):** {}. See review.json for step outputs.\n\n",
+                "**Unit checks (isolated VM):** {}. See review.json for step outputs.\n\n",
                 unit.outcome
             ));
         }
