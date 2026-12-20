@@ -93,7 +93,7 @@ runs:
         "$HABITAT_REVIEW_DIR/habitat" "${args[@]}"
     - name: Keep the reports
       if: always() && env.HABITAT_REVIEW_DIR != ''
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v7
       with:
         name: habitat-review-${{ github.event.pull_request.number }}-${{ github.run_attempt }}
         path: ${{ env.HABITAT_REVIEW_DIR }}/report/
