@@ -190,6 +190,7 @@ impl Environment {
         tar: &[u8],
         patch: Option<&str>,
         steps: &mut Vec<Step>,
+        regression: Option<&str>,
     ) -> Result<bool> {
         std::fs::create_dir_all(logs)?;
         let mut config = VmConfig::find(images, logs)?;
@@ -230,7 +231,15 @@ impl Environment {
             let remaining = Duration::from_secs(self.timeout_seconds)
                 .checked_sub(start.elapsed())
                 .ok_or("unit timeout")?;
-            let mut exec = Exec::sh(line).timeout(remaining);
+            let mut exec = if stage == "regression" {
+                Exec::new(
+                    "python3",
+                    &["-I", "-c", include_str!("regression_runner.py")],
+                )
+            } else {
+                Exec::sh(line)
+            }
+            .timeout(remaining);
             if self.cache.enabled {
                 cache::configure(&mut exec);
             }
@@ -250,6 +259,13 @@ impl Environment {
             });
             if out.timed_out || out.code.is_none() {
                 return Err(format!("{stage} timed out or was interrupted").into());
+            }
+            if stage == "regression" {
+                return match out.code {
+                    Some(10) => Ok(true),
+                    Some(11) => Ok(false),
+                    _ => Err("regression did not complete exactly one unittest".into()),
+                };
             }
             if !out.success() && (stage != "test" || matches!(out.code, Some(126 | 127))) {
                 return Err(format!("{stage} command {index} could not complete").into());
@@ -291,6 +307,11 @@ impl Environment {
         {
             steps.push(Step::cache(entry.save(&vm).unwrap_or("write_failed")));
         }
+        // Generated code enters a separate guest only after setup, cache export
+        // and network teardown. It cannot alter the configured suite's results.
+        if let Some(source) = regression {
+            return execute(&vm, steps, "regression", 1, "", Some(source.as_bytes()));
+        }
         for (i, line) in self.test.iter().enumerate() {
             if !execute(&vm, steps, "test", i + 1, line, None)? {
                 return Ok(false);
@@ -307,6 +328,18 @@ impl Environment {
         head: &str,
         patch: Option<&str>,
     ) -> Evidence {
+        self.compare(images, logs, repo, head, patch, None)
+    }
+
+    pub(super) fn compare(
+        &self,
+        images: &Path,
+        logs: &Path,
+        repo: &Path,
+        head: &str,
+        patch: Option<&str>,
+        regression: Option<&str>,
+    ) -> Evidence {
         let mut report = Evidence {
             outcome: "error",
             setup_network: self.preset,
@@ -316,11 +349,25 @@ impl Environment {
         };
         let result = (|| -> Result<&'static str> {
             let tar = archive(repo, head)?;
-            let before = self.run(images, &logs.join("before"), &tar, None, &mut report.before)?;
+            let before = self.run(
+                images,
+                &logs.join("before"),
+                &tar,
+                None,
+                &mut report.before,
+                regression,
+            )?;
             if patch.is_none() {
                 return Ok(if before { "passed" } else { "failed" });
             }
-            let after = self.run(images, &logs.join("after"), &tar, patch, &mut report.after)?;
+            let after = self.run(
+                images,
+                &logs.join("after"),
+                &tar,
+                patch,
+                &mut report.after,
+                regression,
+            )?;
             Ok(match (before, after) {
                 (true, true) => "passed_both",
                 (false, true) => "failed_then_passed",
@@ -392,7 +439,7 @@ mod tests {
             ..Environment::default()
         };
         let mut steps = vec![];
-        let result = env.run(&images, temp.path(), &[0; 1024], None, &mut steps);
+        let result = env.run(&images, temp.path(), &[0; 1024], None, &mut steps, None);
         assert!(matches!(result, Ok(true)), "{result:?} {steps:?}");
         let log = std::fs::read_to_string(temp.path().join("egress.jsonl")).unwrap();
         assert_eq!(log.lines().count(), 1);
@@ -422,6 +469,7 @@ mod tests {
                 &[0; 1024],
                 None,
                 &mut steps,
+                None,
             );
             assert!(matches!(result, Ok(true)), "{result:?} {steps:?}");
             assert_eq!(steps[0].stdout, *status);
@@ -461,6 +509,7 @@ enabled=true
                 &tar,
                 None,
                 &mut steps,
+                None,
             );
             assert!(matches!(result, Ok(true)), "{result:?} {steps:?}");
             assert_eq!(steps[0].stdout, status);
@@ -496,7 +545,7 @@ PY"#
         for (i, status) in ["miss", "hit"].iter().enumerate() {
             let mut steps = vec![];
             let logs = temp.path().join(i.to_string());
-            let result = env.run(&images, &logs, &[0; 1024], None, &mut steps);
+            let result = env.run(&images, &logs, &[0; 1024], None, &mut steps, None);
             assert!(matches!(result, Ok(true)), "{result:?} {steps:?}");
             assert_eq!(steps[0].stdout, *status);
             assert_eq!(logs.join("egress.jsonl").exists(), i == 0);
@@ -512,7 +561,7 @@ PY"#
         };
         let mut steps = vec![];
         assert!(
-            env.run(temp.path(), temp.path(), &[], None, &mut steps)
+            env.run(temp.path(), temp.path(), &[], None, &mut steps, None)
                 .is_err()
         );
         assert!(steps.is_empty());
@@ -568,6 +617,27 @@ test = ["test -f ran && test $(ls /sys/class/net) = lo && test $(nproc) = 1", "p
         let evidence = env.verify(&images, &repo.join("logs"), repo, "HEAD", Some(patch));
         assert_eq!(evidence.outcome, "failed_then_passed", "{evidence:?}");
         assert_eq!(evidence.before.last().unwrap().index, 2);
+        let source = "import unittest\nfrom price import price\nclass Price(unittest.TestCase):\n    def test_price(self): self.assertEqual(price, 1)";
+        let result = env.compare(
+            &images,
+            &repo.join("case"),
+            repo,
+            "HEAD",
+            Some(patch),
+            Some(source),
+        );
+        assert_eq!(result.outcome, "failed_then_passed", "{result:?}");
+        assert_eq!(result.before.last().unwrap().exit, Some(11));
+        assert_eq!(result.after.last().unwrap().exit, Some(10));
+        let bad = env.compare(
+            &images,
+            &repo.join("bad"),
+            repo,
+            "HEAD",
+            None,
+            Some("import missing_dependency"),
+        );
+        assert_eq!(bad.outcome, "error", "{bad:?}");
         assert_eq!(
             std::fs::read_to_string(repo.join("price.py")).unwrap(),
             "price = 99\n"
