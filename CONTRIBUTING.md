@@ -97,10 +97,26 @@ there.
 
 ## Pull requests
 
+`main` only changes through pull requests, maintainers' included. Work on a
+branch, push it and open a pull request against `main`:
+
+```bash
+git switch -c fix/short-name
+git commit -s -m "Say what the change does"
+git push -u origin fix/short-name
+```
+
 - Keep pull requests small and focused on one change.
 - Explain the *why* in the description; link the related issue.
 - Add or update tests for behavior changes.
-- Changes to the history format must update `spec/` in the same pull request.
+- Changes to the history format must update `docs/spec/` in the same pull request.
+- A pull request merges once these checks pass: `Format and lint`, `Test` on
+  Linux, macOS and Windows, `VM checks` and `DCO sign-off`.
+- Habitat reviews every pull request with its own settings in
+  [`.habitat/review/`](.habitat/review) and posts what it finds as a comment.
+  It runs on its own for maintainers and collaborators; for anyone else, a
+  maintainer adds the `habitat-review` label after reading the change. Its
+  findings are advice: answer them in the pull request, and fix what is real.
 
 ## Developer Certificate of Origin (DCO)
 
