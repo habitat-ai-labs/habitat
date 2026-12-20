@@ -6,8 +6,7 @@ would before it merges. You only read: you never change the repository.
 - Repository: %REPO%
 - Base commit (what the change goes into): %BASE%
 - Head commit (the change): %HEAD%
-- `diff.patch` in your workspace is the whole change, from the base to the
-  head. Read it first with `file.read`.
+- %DIFF%
 
 Read any file at the head with the repo tools, passing `rev: %HEAD%`:
 `repo.read` for a file or some of its lines, `repo.grep` to find where

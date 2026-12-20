@@ -543,6 +543,44 @@ Write report.md in the workspace, then finish.
               and "Skipping publication" in output and posted.read_bytes() == prior_post, output)
         shop("switch", "-q", "feature")
 
+        # A large change is split: each part gets its own copy of the reviewer.
+        shop("switch", "-q", "-c", "split-base", "main")
+        settings.write_text('mind = "openai/fixture"\nprivacy = "none"\n[split]\npart_files = 1\n'
+                            '[[reviewers]]\nname = "rules"\ninstructions = "rules.md"\n'
+                            '[verifier]\nenabled = false\n[fixer]\nenabled = false\n',
+                            encoding="utf-8")
+        shop("commit", "-q", "-am", "split every file")
+        shop("switch", "-q", "-c", "split-head")
+        (repo_dir / "price.py").write_text("def unit(total, n):\n    return total / n\n", encoding="utf-8")
+        (repo_dir / "tax.py").write_text("def tax(x):\n    return x * 16\n", encoding="utf-8")
+        shop("add", "tax.py")
+        shop("commit", "-q", "-am", "two files")
+        routes.clear()
+        replies.clear()
+        routes.update({
+            "part 1 of 2": [found(("R1", "price.py", 2, 2, "medium")), done],
+            "part 2 of 2": [found(("R1", "tax.py", 2, 2, "high")), done],
+        })
+        split_dir = home / "split-report"
+        code, output = run("review", "--repo", str(repo_dir), "--base", "split-base",
+                           "--head", "split-head", "--out", str(split_dir))
+        split_data = (json.loads((split_dir / "review.json").read_text(encoding="utf-8"))
+                      if (split_dir / "review.json").exists() else {})
+        parts = sorted(agents.glob("review-*-rules-[12]/workspace/diff-[12].patch"))
+        check("a large change is split in parts, each with its own reviewer and diff",
+              "each reviewer reads it in 2 parts" in output and len(parts) == 2
+              and "price.py" in parts[0].read_text(encoding="utf-8")
+              and "tax.py" not in parts[0].read_text(encoding="utf-8")
+              and "tax.py" in parts[1].read_text(encoding="utf-8"),
+              output + str(parts))
+        check("the parts' findings are merged as the reviewer's, and the review is complete",
+              split_data.get("status") == "complete"
+              and sorted(f["file"] for f in split_data.get("findings", [])) == ["price.py", "tax.py"]
+              and all(f.get("found_by") == ["rules"] for f in split_data.get("findings", []))
+              and all(not q for q in routes.values()),
+              output + json.dumps(split_data.get("findings", []))[:2000])
+        shop("switch", "-q", "feature")
+
         def review_case(budget, first, second, status, completed, extra=None):
             routes.clear()
             replies.clear()

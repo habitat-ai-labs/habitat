@@ -51,6 +51,12 @@ pub const DEFAULT_BUDGET_USD: f64 = 1.0;
 const REVIEWERS_SHARE: f64 = 0.5;
 /// The largest diff reviewed when the settings don't say, in KiB.
 const DEFAULT_MAX_DIFF_KIB: u64 = 400;
+/// A larger change is split into parts of about this size ...
+const DEFAULT_PART_KIB: u64 = 50;
+/// ... or this many files, each part read by its own copy of every reviewer.
+const DEFAULT_PART_FILES: usize = 20;
+/// At most this many parts: past it, the parts grow.
+const DEFAULT_MAX_PARTS: usize = 8;
 
 /// What `habitat review` was asked.
 #[derive(Debug)]
@@ -92,10 +98,24 @@ pub struct Config {
     pub context: Option<String>,
     pub max_diff_kib: Option<u64>,
     #[serde(default)]
+    pub split: SplitConfig,
+    #[serde(default)]
     pub reviewers: Vec<ReviewerConfig>,
     pub verifier: Option<VerifierConfig>,
     pub fixer: Option<VerifierConfig>,
     regression: Option<VerifierConfig>,
+}
+
+/// `[split]`: how a large change is split among copies of each reviewer.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SplitConfig {
+    /// Most KiB of diff in one part. Default 50.
+    pub part_kib: Option<u64>,
+    /// Most files in one part. Default 20.
+    pub part_files: Option<usize>,
+    /// Most parts; past it, parts grow. Default 8; 1 never splits.
+    pub max_parts: Option<usize>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -597,6 +617,101 @@ pub fn read_verdicts(text: &str) -> Result<Vec<Verdict>, String> {
 }
 
 /// Whether `name` can name a reviewer: a-z, 0-9, `-`, up to 32.
+/// Part of a change: some of its files, with their diff.
+#[derive(Debug, Clone, PartialEq)]
+struct Part {
+    files: Vec<String>,
+    text: String,
+}
+
+/// Splits `diff` into parts of whole files, in their order, so that related
+/// files stay together. Parts hold at most `part_kib` of diff and `part_files`
+/// files (a larger file is a part alone); if that makes more than
+/// `max_parts`, both grow until it does not. A small change is one part.
+fn split_diff(diff: &str, settings: &SplitConfig) -> Vec<Part> {
+    let mut files: Vec<Part> = Vec::new();
+    for chunk in diff.split_inclusive('\n') {
+        if chunk.starts_with("diff --git ") || files.is_empty() {
+            files.push(Part {
+                files: vec![diff_path(chunk)],
+                text: String::new(),
+            });
+        }
+        if let Some(last) = files.last_mut() {
+            last.text.push_str(chunk);
+        }
+    }
+    let max_parts = settings.max_parts.unwrap_or(DEFAULT_MAX_PARTS).max(1);
+    let mut bytes = (settings.part_kib.unwrap_or(DEFAULT_PART_KIB).max(1) * 1024) as usize;
+    let mut count = settings.part_files.unwrap_or(DEFAULT_PART_FILES).max(1);
+    loop {
+        let mut parts: Vec<Part> = Vec::new();
+        for file in &files {
+            match parts.last_mut() {
+                Some(part)
+                    if part.text.len() + file.text.len() <= bytes && part.files.len() < count =>
+                {
+                    part.files.extend(file.files.iter().cloned());
+                    part.text.push_str(&file.text);
+                }
+                _ => parts.push(file.clone()),
+            }
+        }
+        if parts.len() <= max_parts {
+            return parts;
+        }
+        bytes += bytes / 4 + 1;
+        count += count / 4 + 1;
+    }
+}
+
+/// The path a `diff --git a/X b/Y` line is about: `Y`, the file at the head.
+fn diff_path(line: &str) -> String {
+    let line = line.trim_end();
+    match line.rfind(" b/") {
+        Some(at) if line.starts_with("diff --git ") => line[at + 3..].to_owned(),
+        _ => line.to_owned(),
+    }
+}
+
+/// What a reviewer is told about the diff it has: the whole change, or one
+/// part of it and what the other parts hold.
+fn part_note(file: &str, index: usize, parts: &[Part]) -> String {
+    if parts.len() == 1 {
+        return format!(
+            "`{file}` in your workspace is the whole change, from the base to the\n  head. Read it first with `file.read`."
+        );
+    }
+    const SHOWN: usize = 60;
+    let others: Vec<&String> = parts
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != index)
+        .flat_map(|(_, p)| &p.files)
+        .collect();
+    let mut listed: String = others
+        .iter()
+        .take(SHOWN)
+        .map(|f| format!("`{f}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if others.len() > SHOWN {
+        listed.push_str(&format!(" and {} more", others.len() - SHOWN));
+    }
+    format!(
+        "The change is large, so it is split in {} parts, each with its own\n  reviewers. `{file}` in your workspace is part {} of {}: the diff of\n  {}. Read it first with `file.read`. Review these files; read others\n  only to understand them.\n- The other parts change: {listed}.",
+        parts.len(),
+        index + 1,
+        parts.len(),
+        parts[index]
+            .files
+            .iter()
+            .map(|f| format!("`{f}`"))
+            .collect::<Vec<_>>()
+            .join(", "),
+    )
+}
+
 fn valid_role(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 32
@@ -684,6 +799,8 @@ fn config_file(repo: &Path, base: &str, name: &str) -> Result<Option<String>, St
 /// One agent to make: its role, name and definition.
 struct Role {
     role: String,
+    /// Whom its findings are from: the reviewer's name, for every part.
+    reviewer: String,
     name: String,
     mind: String,
     definition: String,
@@ -716,7 +833,7 @@ impl Change<'_> {
         goal: &str,
         done: &str,
         mind: &str,
-        max_steps: u64,
+        max_steps: Option<u64>,
         output: &str,
         schema: &Value,
         body: &str,
@@ -727,6 +844,7 @@ impl Change<'_> {
             .privacy
             .map(|p| format!("privacy: {p}\n"))
             .unwrap_or_default();
+        let max_steps = max_steps.map_or_else(|| "none".to_owned(), |m| m.to_string());
         let mut text = format!(
             "---\nname: {name}\ngoal: {goal}\ndone_when: {done}\nmind: {mind}\nbody: host\n\
              tools: [repo, file.read, file.write]\nmax_steps: {max_steps}\n{privacy}\
@@ -964,7 +1082,16 @@ pub fn review(root: &Path, mut request: Request) -> Result<ExitCode, Box<dyn Err
         short(&base),
         stat.trim_end()
     );
-    let children = reviewers.len() as u32 + 2 + u32::from(generating);
+    let parts = split_diff(&diff, &config.split);
+    if parts.len() > 1 {
+        println!(
+            "A large change ({} files, {} KiB): each reviewer reads it in {} parts, side by side.",
+            parts.iter().map(|p| p.files.len()).sum::<usize>(),
+            diff.len() / 1024,
+            parts.len()
+        );
+    }
+    let children = (reviewers.len() * parts.len()) as u32 + 2 + u32::from(generating);
     let existing = History::open(root, &name);
     let reservation = match (&mut store, &pull) {
         (Some(store), Some(pr)) if config.limits.cumulative() => {
@@ -1025,6 +1152,14 @@ pub fn review(root: &Path, mut request: Request) -> Result<ExitCode, Box<dyn Err
     let workspace = parent.dir().join("workspace");
     std::fs::create_dir_all(workspace.join("rules"))?;
     std::fs::write(workspace.join("diff.patch"), &diff)?;
+    if parts.len() > 1 {
+        for (index, part) in parts.iter().enumerate() {
+            std::fs::write(
+                workspace.join(format!("diff-{}.patch", index + 1)),
+                &part.text,
+            )?;
+        }
+    }
     for (reviewer, text) in reviewers.iter().zip(&instructions) {
         std::fs::write(
             workspace
@@ -1037,29 +1172,49 @@ pub fn review(root: &Path, mut request: Request) -> Result<ExitCode, Box<dyn Err
         std::fs::write(workspace.join("rules").join("context.md"), context)?;
     }
 
-    // Reviewers, side by side.
-    let share = total * REVIEWERS_SHARE / reviewers.len() as f64;
+    // Reviewers, side by side: one per part of the change for each.
+    let share = total * REVIEWERS_SHARE / (reviewers.len() * parts.len()) as f64;
     let mut roles = Vec::new();
     for (reviewer, text) in reviewers.iter().zip(&instructions) {
         let mind = reviewer.mind.clone().unwrap_or_else(|| mind.clone());
-        let body = change.fill(REVIEWER).replace("%FOCUS%", &plain(text));
-        roles.push(Role {
-            role: reviewer.name.clone(),
-            name: format!("{name}-{}", reviewer.name),
-            definition: change.definition(
-                &reviewer.name,
-                &format!("Review {} for: {}", short(&head), reviewer.name),
-                "findings.json lists the problems found, or none",
-                &mind,
-                reviewer.max_steps.unwrap_or(60),
-                "findings.json",
-                &findings_schema(),
-                &body,
-            ),
-            mind,
-            budget_usd: share,
-            files: vec!["diff.patch".into()],
-        });
+        for index in 0..parts.len() {
+            let (role, agent, file) = if parts.len() == 1 {
+                (
+                    reviewer.name.clone(),
+                    format!("{name}-{}", reviewer.name),
+                    "diff.patch".to_owned(),
+                )
+            } else {
+                let n = index + 1;
+                (
+                    format!("{} {n}/{}", reviewer.name, parts.len()),
+                    format!("{name}-{}-{n}", reviewer.name),
+                    format!("diff-{n}.patch"),
+                )
+            };
+            let body = change
+                .fill(REVIEWER)
+                .replace("%DIFF%", &part_note(&file, index, &parts))
+                .replace("%FOCUS%", &plain(text));
+            roles.push(Role {
+                role,
+                reviewer: reviewer.name.clone(),
+                name: agent,
+                definition: change.definition(
+                    &reviewer.name,
+                    &format!("Review {} for: {}", short(&head), reviewer.name),
+                    "findings.json lists the problems found, or none",
+                    &mind,
+                    reviewer.max_steps,
+                    "findings.json",
+                    &findings_schema(),
+                    &body,
+                ),
+                mind: mind.clone(),
+                budget_usd: share,
+                files: vec![file],
+            });
+        }
     }
     let mut agents = Vec::new();
     let mut found = Vec::new();
@@ -1070,7 +1225,7 @@ pub fn review(root: &Path, mut request: Request) -> Result<ExitCode, Box<dyn Err
         match file.map(|text| checked_findings(&text, &repo, &head, &mut lengths)) {
             Some(Ok(findings)) => {
                 println!("  {}: {} finding(s)", role.role, findings.len());
-                found.extend(findings.into_iter().map(|f| (role.role.clone(), f)));
+                found.extend(findings.into_iter().map(|f| (role.reviewer.clone(), f)));
             }
             Some(Err(why)) => report.outcome = format!("invalid findings.json: {why}"),
             None => println!("  {}: {}", role.role, report.outcome),
@@ -1090,13 +1245,14 @@ pub fn review(root: &Path, mut request: Request) -> Result<ExitCode, Box<dyn Err
         let mind = verifier.mind.clone().unwrap_or_else(|| mind.clone());
         let role = Role {
             role: "verifier".into(),
+            reviewer: "verifier".into(),
             name: format!("{name}-verifier"),
             definition: change.definition(
                 "verifier",
                 &format!("Keep or drop each finding about {}", short(&head)),
                 "verdicts.json has a verdict for every finding in candidates.json",
                 &mind,
-                verifier.max_steps.unwrap_or(80),
+                verifier.max_steps,
                 "verdicts.json",
                 &verdicts_schema(),
                 &change.fill(VERIFIER),
@@ -1159,13 +1315,14 @@ pub fn review(root: &Path, mut request: Request) -> Result<ExitCode, Box<dyn Err
         let mind = regression.mind.unwrap_or_else(|| mind.clone());
         let role = Role {
             role: "regression".into(),
+            reviewer: "regression".into(),
             name: format!("{name}-regression"),
             definition: change.definition(
                 "regression",
                 &format!("Design regression tests for {}", short(&head)),
                 "regressions.json has a test or skip reason for every finding in targets.json",
                 &mind,
-                regression.max_steps.unwrap_or(80),
+                regression.max_steps,
                 "regressions.json",
                 &regression::schema(),
                 &change.fill(include_str!("regression.md")),
@@ -1199,6 +1356,7 @@ pub fn review(root: &Path, mut request: Request) -> Result<ExitCode, Box<dyn Err
         let mind = fixer.mind.clone().unwrap_or_else(|| mind.clone());
         let role = Role {
             role: "fixer".into(),
+            reviewer: "fixer".into(),
             name: format!("{name}-fixer"),
             definition: change.definition(
                 "fixer",
@@ -1208,7 +1366,7 @@ pub fn review(root: &Path, mut request: Request) -> Result<ExitCode, Box<dyn Err
                 ),
                 "fixes.json has a fix or a reason to skip for every finding in kept.json",
                 &mind,
-                fixer.max_steps.unwrap_or(80),
+                fixer.max_steps,
                 "fixes.json",
                 &fixes_schema(),
                 &change.fill(FIXER),
@@ -1881,6 +2039,80 @@ impl Summary {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A diff of `n` files, each with `lines` added lines.
+    fn diff_of(n: usize, lines: usize) -> String {
+        (0..n)
+            .map(|i| {
+                let body: String = (0..lines).map(|l| format!("+line {l}\n")).collect();
+                format!(
+                    "diff --git a/src/f{i}.rs b/src/f{i}.rs\n--- a/src/f{i}.rs\n+++ b/src/f{i}.rs\n@@ -0,0 +1,{lines} @@\n{body}"
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_small_change_is_one_part_and_the_whole_diff() {
+        let diff = diff_of(3, 10);
+        let parts = split_diff(&diff, &SplitConfig::default());
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0].text, diff);
+        assert_eq!(parts[0].files, ["src/f0.rs", "src/f1.rs", "src/f2.rs"]);
+        assert!(part_note("diff.patch", 0, &parts).contains("is the whole change"));
+    }
+
+    #[test]
+    fn a_change_with_many_files_is_split_in_order_without_losing_a_line() {
+        let diff = diff_of(45, 5);
+        let parts = split_diff(&diff, &SplitConfig::default());
+        assert_eq!(
+            parts.iter().map(|p| p.files.len()).collect::<Vec<_>>(),
+            [20, 20, 5]
+        );
+        assert_eq!(
+            parts.iter().map(|p| p.text.as_str()).collect::<String>(),
+            diff
+        );
+        assert_eq!(parts[1].files[0], "src/f20.rs");
+        let note = part_note("diff-2.patch", 1, &parts);
+        assert!(note.contains("part 2 of 3"), "{note}");
+        assert!(
+            note.contains("`src/f20.rs`") && note.contains("`src/f0.rs`"),
+            "{note}"
+        );
+    }
+
+    #[test]
+    fn a_large_file_is_a_part_alone_and_parts_grow_past_the_most() {
+        // 3 files of about 20 KiB and one of about 120 KiB.
+        let mut diff = diff_of(3, 2000);
+        diff.push_str(&diff_of(1, 12_000).replace("f0.rs", "big.rs"));
+        let parts = split_diff(&diff, &SplitConfig::default());
+        assert_eq!(
+            parts.len(),
+            3,
+            "{:?}",
+            parts.iter().map(|p| &p.files).collect::<Vec<_>>()
+        );
+        assert_eq!(parts[2].files, ["src/big.rs"]);
+
+        let many = diff_of(400, 1);
+        let capped = split_diff(
+            &many,
+            &SplitConfig {
+                max_parts: Some(4),
+                ..SplitConfig::default()
+            },
+        );
+        assert!(capped.len() <= 4, "{}", capped.len());
+        assert_eq!(capped.iter().map(|p| p.files.len()).sum::<usize>(), 400);
+        let never = SplitConfig {
+            max_parts: Some(1),
+            ..SplitConfig::default()
+        };
+        assert_eq!(split_diff(&many, &never).len(), 1);
+    }
 
     fn finding(file: &str, start: u64, end: u64, rule: &str, severity: &str) -> Finding {
         Finding {
