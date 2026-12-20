@@ -30,8 +30,8 @@ impl Case {
         }
     }
 
-    pub fn description(&self) -> &'static str {
-        match self.outcome() {
+    pub fn description(&self) -> String {
+        let text = match self.outcome() {
             "reproduced_fixed" => {
                 "Reproduced on the PR head. The same test passed with this fix alone."
             }
@@ -50,7 +50,12 @@ impl Case {
             "skipped" => "The agent skipped this finding. No test was generated.",
             "not_run" => "The generated test did not run.",
             _ => "The test could not complete. Evidence is inconclusive.",
-        }
+        };
+        let note = self
+            .evidence
+            .as_ref()
+            .map_or("", unit::Evidence::recovery_note);
+        format!("{text}{note}")
     }
 
     pub fn incomplete(&self) -> bool {

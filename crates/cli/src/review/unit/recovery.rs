@@ -20,6 +20,17 @@ pub(super) struct Attempt {
     error: Option<String>,
 }
 
+pub(super) fn note(attempts: &[Attempt]) -> &'static str {
+    let resumed = attempts.iter().any(|a| a.number == 0);
+    let retried = attempts.iter().any(|a| a.number > 1);
+    match (resumed, retried) {
+        (true, true) => " Reused a completed check and retried an interrupted VM connection.",
+        (true, false) => " Reused a completed check from this review.",
+        (false, true) => " Retried an interrupted VM connection.",
+        (false, false) => "",
+    }
+}
+
 fn transient(err: &(dyn Error + 'static)) -> bool {
     match err.downcast_ref::<BodyError>() {
         Some(BodyError::Io(e)) => matches!(
@@ -248,6 +259,7 @@ mod tests {
                 passed
             );
             assert_eq!(attempts.last().unwrap().number, 0);
+            assert!(note(&attempts).contains("Reused"));
             assert_eq!(steps[0].stdout, "hit");
             cp.clear();
             assert!(cp.read("before").is_none());
@@ -298,6 +310,7 @@ mod tests {
         assert_eq!(attempts.len(), 2);
         assert_eq!(attempts[0].outcome, "retrying");
         assert_eq!(attempts[1].outcome, "failed");
+        assert!(note(&attempts).contains("Retried"));
         assert!(steps.is_empty());
         for err in [
             BodyError::Guest("the VM closed the connection".into()),

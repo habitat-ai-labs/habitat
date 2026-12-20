@@ -324,7 +324,7 @@ fn append_verification(
 ) {
     if let Some(case) = case {
         body.push_str("\n\n**Regression test** - ");
-        body.push_str(case.description());
+        body.push_str(&case.description());
         if case.incomplete() {
             return;
         }

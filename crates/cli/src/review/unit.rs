@@ -166,8 +166,12 @@ impl Evidence {
 
     // Only publish fixed descriptions. Guest output, errors and generated source
     // can contain private data or markup, and stay in the local report.
-    pub fn description(&self) -> &'static str {
-        match self.outcome {
+    pub fn recovery_note(&self) -> &'static str {
+        recovery::note(&self.attempts)
+    }
+
+    pub fn description(&self) -> String {
+        let text = match self.outcome {
             "passed" => "Passed on the PR head. No combined patch was tested.",
             "failed" => "Failed on the PR head. No combined patch was tested.",
             "passed_both" => "Passed on both the PR head and the combined patch.",
@@ -175,8 +179,10 @@ impl Evidence {
             "regression" => "Passed on the PR head and failed with the combined patch.",
             "failed_both" => "Failed on both the PR head and the combined patch.",
             _ => "The suite could not complete.",
-        }
+        };
+        format!("{text}{}", self.recovery_note())
     }
+
     #[cfg(test)]
     pub(super) fn fixture(outcome: &'static str) -> Self {
         Self {
