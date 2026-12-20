@@ -1,5 +1,8 @@
 # Rust
 /target/
+
+# Reports from habitat review --out review
+/review/
 **/*.rs.bk
 
 # Python
