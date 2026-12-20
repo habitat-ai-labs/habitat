@@ -14,7 +14,7 @@ const MIB: usize = 1024 * 1024;
 const CHUNK: usize = 192 * 1024;
 const ROOT: &str = "/tmp/habitat-deps";
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, serde::Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct Options {
     pub(crate) enabled: bool,

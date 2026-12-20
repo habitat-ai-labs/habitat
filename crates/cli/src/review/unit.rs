@@ -56,6 +56,8 @@ pub(super) struct Environment {
     cache_dir: std::path::PathBuf,
     #[serde(skip)]
     retries: u8,
+    #[serde(skip)]
+    resume_dir: Option<std::path::PathBuf>,
     cpu: u32,
     memory_mib: u32,
     timeout_seconds: u64,
@@ -70,6 +72,7 @@ impl Default for Environment {
             cache: CacheOptions::default(),
             cache_dir: Default::default(),
             retries: 1,
+            resume_dir: None,
             cpu: 2,
             memory_mib: 1024,
             timeout_seconds: 300,
@@ -117,9 +120,9 @@ impl Verification {
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 struct Step {
-    stage: &'static str,
+    stage: String,
     index: usize,
     exit: Option<i32>,
     timed_out: bool,
@@ -131,7 +134,7 @@ struct Step {
 impl Step {
     fn cache(status: &str) -> Self {
         Self {
-            stage: "cache",
+            stage: "cache".into(),
             index: 0,
             exit: None,
             timed_out: false,
@@ -146,6 +149,8 @@ impl Step {
 pub(super) struct Evidence {
     pub outcome: &'static str,
     setup_network: Preset,
+    #[serde(skip)]
+    checkpoint: Option<recovery::Checkpoint>,
     attempts: Vec<recovery::Attempt>,
     before: Vec<Step>,
     after: Vec<Step>,
@@ -153,6 +158,12 @@ pub(super) struct Evidence {
 }
 
 impl Evidence {
+    pub fn clear_checkpoint(&self) {
+        if let Some(cp) = &self.checkpoint {
+            cp.clear();
+        }
+    }
+
     // Only publish fixed descriptions. Guest output, errors and generated source
     // can contain private data or markup, and stay in the local report.
     pub fn description(&self) -> &'static str {
@@ -171,6 +182,7 @@ impl Evidence {
         Self {
             outcome,
             setup_network: Preset::Offline,
+            checkpoint: None,
             attempts: vec![],
             before: vec![],
             after: vec![],
@@ -216,6 +228,10 @@ fn archive(repo: &Path, head: &str) -> Result<Vec<u8>> {
 }
 
 impl Environment {
+    pub fn enable_resume(&mut self, folder: std::path::PathBuf) {
+        self.resume_dir = Some(folder);
+    }
+
     pub fn enable_cache(&mut self, cache: CacheOptions, folder: std::path::PathBuf) {
         self.cache = cache;
         self.cache_dir = folder;
@@ -287,7 +303,7 @@ impl Environment {
                 String::from_utf8_lossy(&bytes[..bytes.len().min(8192)]).into_owned()
             };
             steps.push(Step {
-                stage,
+                stage: stage.into(),
                 index,
                 exit: out.code,
                 timed_out: out.timed_out,
@@ -381,6 +397,7 @@ impl Environment {
         let mut report = Evidence {
             outcome: "error",
             setup_network: self.preset,
+            checkpoint: None,
             attempts: vec![],
             before: vec![],
             after: vec![],
@@ -388,10 +405,13 @@ impl Environment {
         };
         let result = (|| -> Result<&'static str> {
             let tar = archive(repo, head)?;
+            report.checkpoint =
+                recovery::Checkpoint::new(self, images, logs, head, &tar, patch, regression);
             let mut check = |side: &'static str, diff: Option<&str>, steps: &mut Vec<Step>| {
                 recovery::execute(
                     side,
                     self.retries,
+                    report.checkpoint.as_ref(),
                     &mut report.attempts,
                     steps,
                     |number, steps| {
@@ -687,14 +707,34 @@ timeout_seconds = 30
 setup = ["test ! -e .git && test ! -e ran && touch ran"]
 test = ["test -f ran && test $(ls /sys/class/net) = lo && test $(nproc) = 1", "python3 -c 'from price import price; assert price == 1'"]
 "#).unwrap();
-        let env = config
+        let mut env = config
             .verification
             .plan(config.environment, config.network)
             .unwrap()
             .unwrap();
         let images = std::path::PathBuf::from(std::env::var_os("HABITAT_TEST_VM_IMAGES").unwrap());
         let patch = "--- a/price.py\n+++ b/price.py\n@@ -1 +1 @@\n-price = 0\n+price = 1\n";
-        let evidence = env.verify(&images, &repo.join("logs"), repo, "HEAD", Some(patch));
+        env.enable_resume(repo.join("progress"));
+        let logs = repo.join("logs");
+        // Interrupt the patched side before it can boot, then repair its log directory.
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::write(logs.join("after"), "blocked").unwrap();
+        let interrupted = env.verify(&images, &logs, repo, "HEAD", Some(patch));
+        assert_eq!(interrupted.outcome, "error", "{interrupted:?}");
+        assert!(interrupted.after.is_empty());
+        assert!(
+            repo.join("progress/logs/before.json").exists(),
+            "{interrupted:?}"
+        );
+        std::fs::rename(logs.join("after"), logs.join("blocker")).unwrap();
+        let evidence = env.verify(&images, &logs, repo, "HEAD", Some(patch));
+        assert_eq!(
+            serde_json::to_value(&evidence).unwrap()["attempts"][0]["outcome"],
+            "resumed_failed"
+        );
+        evidence.clear_checkpoint();
+        assert!(!repo.join("progress/logs/before.json").exists());
+        assert!(!repo.join("progress/logs/after.json").exists());
         assert_eq!(evidence.outcome, "failed_then_passed", "{evidence:?}");
         assert_eq!(evidence.before.last().unwrap().index, 2);
         let source = "import unittest\nfrom price import price\nclass Price(unittest.TestCase):\n    def test_price(self): self.assertEqual(price, 1)";

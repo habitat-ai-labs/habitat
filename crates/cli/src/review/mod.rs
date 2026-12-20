@@ -1271,9 +1271,10 @@ pub fn review(root: &Path, mut request: Request) -> Result<ExitCode, Box<dyn Err
     let run_suite = agents.iter().all(|a| a.completed());
     agents.extend(generation_report);
     summary.agents = agents;
-    if let Some(plan) = unit_plan
+    if let Some(mut plan) = unit_plan
         && run_suite
     {
+        plan.enable_resume(parent.dir().join("verification"));
         println!("Running unit checks in isolated VMs...");
         let evidence = plan.verify(
             &crate::images_dir(root),
@@ -1333,6 +1334,19 @@ pub fn review(root: &Path, mut request: Request) -> Result<ExitCode, Box<dyn Err
         out.join("review.json"),
         serde_json::to_string_pretty(&report)?,
     )?;
+    // Keep completed sides through interruptions, but never reuse evidence
+    // from a finished verification on a subsequent manual run.
+    let checks = summary.unit.iter().chain(
+        summary
+            .regressions
+            .iter()
+            .filter_map(|case| case.evidence.as_ref()),
+    );
+    if checks.clone().all(|e| e.outcome != "error") {
+        for check in checks {
+            check.clear_checkpoint();
+        }
+    }
     println!("Review status: {}", summary.status().label());
     println!("{}", summary.headline());
     for line in summary.kept_lines() {
