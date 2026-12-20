@@ -137,5 +137,6 @@ Regression F6: reproduced_fixed
 ```
 
 `reproduced_fixed` means a test written for that finding failed on the
-branch and passed with its fix. The packaged GitHub Action does not set up
-VMs yet, so this runs on your computer or a runner you prepare.
+branch and passed with its fix. On GitHub, add `vm: 'true'` to the Action's
+inputs so the runner gets QEMU and the VM image
+([VMs on GitHub](../guides/reviewing-code.md#vms-on-github)).

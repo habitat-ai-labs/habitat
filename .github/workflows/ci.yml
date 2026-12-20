@@ -54,29 +54,22 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: QEMU and KVM
+      - name: Prepare the runner as the review Action does
+        env:
+          HABITAT_HOME: ${{ runner.temp }}/habitat
         run: |
-          sudo apt-get update
-          sudo apt-get install -y qemu-system-x86
-          sudo chmod 666 /dev/kvm || true
-      - name: The VM image Habitat downloads
-        run: |
-          version=$(sed -n 's/^pub const IMAGE_VERSION: &str = "\(.*\)";/\1/p' crates/bodies/src/image.rs)
-          test -n "$version"
-          mkdir -p "$RUNNER_TEMP/image"
-          cd "$RUNNER_TEMP/image"
-          for f in SHA256SUMS x86_64-vmlinuz x86_64-boot.cpio.gz x86_64-rootfs.img; do
-            curl -fsSL --retry 3 -o "$f" "https://github.com/habitat-ai-labs/habitat/releases/download/$version/$f"
-          done
-          grep ' x86_64-' SHA256SUMS | sha256sum -c -
-          for f in vmlinuz boot.cpio.gz rootfs.img; do mv "x86_64-$f" "$f"; done
-          echo "$version" > VERSION
+          cargo build -p habitat-ai
+          bash images/prepare-runner.sh target/debug/habitat
       - name: Boot a VM, and verify a review's tests in VMs
         env:
-          HABITAT_TEST_VM_IMAGES: ${{ runner.temp }}/image
+          HABITAT_TEST_VM_IMAGES: ${{ runner.temp }}/habitat/images/x86_64
         run: |
           cargo test -p habitat-bodies -- --ignored --skip browser
           cargo test -p habitat-ai -- --ignored review::unit --skip cache_real_wheel_with_pypi
+      - name: Review the example shop with its tests in VMs, against a fake provider
+        env:
+          HABITAT_RELIABILITY_VM_IMAGES: ${{ runner.temp }}/habitat/images/x86_64
+        run: python3 tests/reliability/check_reliability.py target/debug/habitat
 
   dco:
     name: DCO sign-off

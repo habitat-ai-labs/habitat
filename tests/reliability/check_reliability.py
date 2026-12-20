@@ -17,6 +17,10 @@ agent did and what Habitat reports:
   agent waits to try again (not "working" forever), the daemon leaves it until
   its time, and a later run resumes without repeating finished work.
 
+With HABITAT_RELIABILITY_VM_IMAGES set to a folder with the VM image
+(vmlinuz, boot.cpio.gz, rootfs.img), it also reviews the example shop with
+its tests run in VMs, which needs QEMU.
+
 Usage: python tests/reliability/check_reliability.py [path/to/habitat]
 (default: target/debug/habitat). Exits 1 if any check fails.
 """
@@ -591,6 +595,55 @@ Write report.md in the workspace, then finish.
         check("the review example builds a repository its settings can review",
               example.returncode == 0 and code == 0 and "Nothing to review" in out,
               example.stdout + example.stderr + out)
+
+        # 8b. A review that runs the shop's tests in VMs, before and after the
+        # fixes, and one generated regression test (QEMU and an image only).
+        images = os.environ.get("HABITAT_RELIABILITY_VM_IMAGES")
+        if images:
+            import shutil
+            shutil.copytree(images, home / "lab" / "images" / os.uname().machine,
+                            dirs_exist_ok=True)
+            vm_shop = home / "vm-shop"
+            subprocess.run([sys.executable, str(ROOT / "examples" / "review" / "make_shop.py"),
+                            str(vm_shop), "--unit"], check=True, capture_output=True)
+
+            def wrote(path, obj):
+                return ("file__write", {"path": path, "content": json.dumps(obj)}, 0.001)
+
+            bug = dict(rule="S7", title="price_per_item divides by zero", severity="high",
+                       file="shop/cart.py", line_start=25, line_end=25, what="w", why="y")
+            test = ("import unittest\nfrom decimal import Decimal\nfrom shop import cart\n"
+                    "class T(unittest.TestCase):\n    def test_empty(self):\n        try:\n"
+                    "            v = cart.price_per_item([])\n"
+                    "        except ArithmeticError as e:\n            self.fail(repr(e))\n"
+                    "        self.assertEqual(v, Decimal('0'))\n")
+            guard = {"file": "shop/cart.py",
+                     "old": '    return subtotal(items) / sum(i["qty"] for i in items)\n',
+                     "new": '    units = sum(i["qty"] for i in items)\n    if units == 0:\n'
+                            '        return Decimal("0")\n    return subtotal(items) / units\n'}
+            calls.clear()
+            routes.clear()
+            routes.update({
+                "The shop's rules": [wrote("findings.json", {"findings": [bug]}), done],
+                "code that does the wrong thing": [wrote("findings.json", {"findings": []}), done],
+                "Vulnerabilities the change": [wrote("findings.json", {"findings": []}), done],
+                "You check what other reviewers found": [wrote("verdicts.json", {"verdicts": [
+                    {"id": "F1", "keep": True, "severity": "high", "reason": "real"}]}), done],
+                "You design regression tests": [wrote("regressions.json", {"cases": [
+                    {"id": "F1", "source": test, "reason": "empty cart"}]}), done],
+                "You write the smallest fix": [wrote("fixes.json", {"fixes": [
+                    {"id": "F1", "note": "guard", "edits": [guard]}], "skipped": []}), done],
+            })
+            proc = subprocess.run([str(CLI), "review", "--repo", str(vm_shop), "--base", "main",
+                                   "--head", "add-discounts", "--mind", "openai/fixture"],
+                                  env=env, cwd=home, capture_output=True, text=True,
+                                  encoding="utf-8", timeout=1800)
+            out = proc.stdout + proc.stderr
+            check("the shop's tests run in VMs on the branch and with the fix",
+                  proc.returncode == 0 and "Unit checks: passed_both" in out, out)
+            check("a generated test fails on the branch and passes with its fix",
+                  "Regression F1: reproduced_fixed" in out and "Review status: complete" in out, out)
+            routes.clear()
 
         # 7. The owner was told.
         events = told.read_text(encoding="utf-8").splitlines() if told.exists() else []
