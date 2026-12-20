@@ -4286,6 +4286,7 @@ mod tests {
                 body: None,
                 browser: None,
                 memory: None,
+                cpu: None,
             },
             Vec::new(),
         )
@@ -4704,6 +4705,7 @@ mod tests {
             body: None,
             browser: None,
             memory: None,
+            cpu: None,
         };
         let err = run_agent(&root, "solo", None, None, None, limits, Vec::new()).unwrap_err();
         assert!(err.to_string().contains("already running"), "{err}");
@@ -5618,6 +5620,7 @@ mod tests {
             body: Some("host".into()),
             browser: None,
             memory: None,
+            cpu: None,
         };
         let code = run_agent(&root, "w1", None, None, None, limits, Vec::new()).unwrap();
         assert_eq!(code, ExitCode::SUCCESS);
@@ -5820,6 +5823,7 @@ mod tests {
             body: Some("host".into()),
             browser: None,
             memory: None,
+            cpu: None,
         };
         assert_eq!(
             run_agent(&root, "lead", None, None, None, limits(), Vec::new()).unwrap(),
