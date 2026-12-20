@@ -348,6 +348,13 @@ impl VmBody {
         self.config.log_dir.join("vm-scratch.img")
     }
 
+    /// Deletes the scratch disk, if there is one.
+    fn remove_scratch(&self) {
+        if self.config.scratch_mib.is_some() {
+            let _ = std::fs::remove_file(self.scratch());
+        }
+    }
+
     /// The initramfs QEMU boots: the image's, or one with the guest added,
     /// written next to the logs by [`VmBody::boot`].
     fn initrd(&self) -> PathBuf {
@@ -770,7 +777,13 @@ impl Body for VmBody {
         std::fs::create_dir_all(&self.workspace)?;
         let mut running = self.running.lock().unwrap_or_else(|e| e.into_inner());
         if running.is_none() {
-            *running = Some(self.boot()?);
+            match self.boot() {
+                Ok(booted) => *running = Some(booted),
+                Err(error) => {
+                    self.remove_scratch();
+                    return Err(error);
+                }
+            }
         }
         Ok(())
     }
@@ -800,10 +813,8 @@ impl Body for VmBody {
                 let _ = running.child.kill();
                 let _ = running.child.wait();
             }
-            if self.config.scratch_mib.is_some() {
-                let _ = std::fs::remove_file(self.scratch());
-            }
         }
+        self.remove_scratch();
         Ok(())
     }
 }
@@ -862,6 +873,17 @@ mod tests {
             "the system disk comes first"
         );
         assert!(drives[1].contains("vm-scratch.img") && !drives[1].contains("readonly"));
+    }
+
+    #[test]
+    fn a_vm_that_fails_to_boot_leaves_no_scratch_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = config(dir.path());
+        config.qemu = dir.path().join("no-such-qemu");
+        config.scratch_mib = Some(64);
+        let mut body = VmBody::new(config, dir.path().join("ws"));
+        assert!(body.start().is_err());
+        assert!(!dir.path().join("vm-scratch.img").exists());
     }
 
     #[test]
@@ -1090,6 +1112,8 @@ mod tests {
              docker compose -f compose.yaml -f \"$override\" up -d web\n\
              docker compose -f compose.yaml -f \"$override\" run --rm client\n\
              grep -q frontdoor /etc/hosts && echo alias-ok\n\
+             other=$(habitat-docker host-network -f compose.yaml -p other)\n\
+             [ \"$other\" != \"$override\" ] && [ -f \"$override\" ] && echo one-file-per-project\n\
              docker compose -f compose.yaml -f \"$override\" down\n"
         );
         let out = body
@@ -1101,6 +1125,7 @@ mod tests {
         assert!(stdout.contains("is running"), "{stdout}");
         assert!(stdout.contains("served"), "{stdout}\n{stderr}");
         assert!(stdout.contains("alias-ok"), "{stdout}");
+        assert!(stdout.contains("one-file-per-project"), "{stdout}");
         body.stop().unwrap();
         assert!(!scratch.exists(), "the scratch disk is deleted with the VM");
     }
