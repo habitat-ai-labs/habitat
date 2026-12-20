@@ -50,7 +50,7 @@ Flags given to `create` win over the file.
 | `provider` | OpenRouter routing preferences, a JSON object (`order`, `only`, `ignore`, ...) |
 | `compact_at` | Summarize older steps past this many tokens |
 | `context_window` | The model's context window, for providers that do not publish it |
-| `max_steps` | Stop after this many steps per run |
+| `max_steps` | Stop after this many steps per run (default 60); `none` for no step limit, only the budget (300 with a mind that costs nothing) |
 | `max_tokens` | The most tokens one answer may have (default: what the model allows, up to 16384) |
 | `price_in`, `price_out` | The model's price in US dollars per million input and output tokens, for providers that do not report each call's cost (0 for a free local model). Without them, such calls are counted at $15 and $75 |
 | `inputs` | Names of the values it is created with, written `{{name}}` in its goal, done condition or prompt (see below) |

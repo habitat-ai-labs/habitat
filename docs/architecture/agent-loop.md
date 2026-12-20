@@ -51,6 +51,15 @@ flowchart TD
 
 - Every answer and every tool call is a step, numbered in order. Step 1 is the
   first answer, step 2 its first tool call, and so on.
+- **Limits.** A run stops at its step limit or when its budget is spent.
+  The agent is told once, before it gets there, to write what it has and
+  call `finish`: when 10 steps are left (for limits of 20 or more), or when
+  a fifth of its budget is left. With `max_steps: none` only the budget
+  limits it.
+- **Loops.** The same tool call with the same result, three times, gets a
+  note that it will not change. At five, the run stops (`Looping`), and the
+  agent is blocked until it runs again. A call whose result changes, such as
+  tests after an edit, is not a loop.
 - **Replay.** On a new run, recorded answers and results are replayed and the
   conversation is rebuilt from them, exactly as it was. The first step with no
   result is where real work resumes. An answer interrupted mid-call is asked

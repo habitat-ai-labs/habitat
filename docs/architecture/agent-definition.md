@@ -57,7 +57,7 @@ done condition, from the file or from flags. Flags win over the file.
 | `memory` | Memory for its VM, in MiB (256 to 65536) | 384, or 1024 with `lightpanda` | yes |
 | `compact_at` | Tokens before older steps are summarized | from the model, see [memory.md](memory.md) | yes |
 | `context_window` | The mind's context window, for providers that do not publish it | from the provider | yes |
-| `max_steps` | Step limit per run | 60 | yes |
+| `max_steps` | Step limit per run, or `none`: only the budget, and 300 for a mind that costs nothing | 60 | yes |
 | `max_tokens` | The most tokens one answer may have (256 or more) | what the model allows, up to 16384; 8192 when unknown | yes |
 | `inputs` | Names of the values it is created with (`--input name=value`), used as `{{name}}` | none | no: fixed at creation |
 | `exports` | Files or folders in its workspace its parent receives when it ends, under `children/<name>/` ([agents that spawn agents](../guides/orchestration.md)) | none (only its legacy) | yes |
