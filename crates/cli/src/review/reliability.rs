@@ -65,7 +65,9 @@ impl Summary {
     pub(super) fn status(&self) -> Status {
         if self.coverage().0 == 0 {
             Status::Failed
-        } else if self.agents.iter().any(|a| !a.completed()) {
+        } else if self.agents.iter().any(|a| !a.completed())
+            || self.unit.as_ref().is_some_and(|e| e.incomplete())
+        {
             Status::Partial
         } else {
             Status::Complete

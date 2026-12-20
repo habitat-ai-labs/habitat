@@ -482,6 +482,27 @@ Write report.md in the workspace, then finish.
         env.update(saved_env)
         shop("switch", "-q", "feature")
 
+        # Only base settings may enable guest execution. This fake Habitat home
+        # has no image: the report must be partial, with no host fallback.
+        shop("switch", "-q", "-c", "unit-base", "main")
+        with settings.open("a", encoding="utf-8") as config:
+            config.write('\n[verification]\nlevel = "unit"\n[environment]\ntest = ["echo test"]\n')
+        shop("commit", "-q", "-am", "enable guest verification")
+        shop("switch", "-q", "-c", "unit-head")
+        settings.write_text("", encoding="utf-8")
+        shop("commit", "-q", "-am", "remove settings in proposed change")
+        routes.update({"shop-rule": [found(), done], "code that does the wrong thing": [found(), done]})
+        unit_dir = home / "unit-report"
+        code, output = run("review", "--repo", str(repo_dir), "--base", "unit-base",
+                           "--head", "unit-head", "--out", str(unit_dir))
+        unit_path = unit_dir / "review.json"
+        unit_data = json.loads(unit_path.read_text(encoding="utf-8")) if unit_path.exists() else {}
+        check("missing unit VM leaves a partial report even if the PR removes the settings",
+              code == 3 and unit_data.get("status") == "partial"
+              and (unit_data.get("unit") or {}).get("outcome") == "error"
+              and unit_data["unit"]["before"] == [], output)
+        shop("switch", "-q", "feature")
+
         def review_case(budget, first, second, status, completed, extra=None):
             routes.clear()
             replies.clear()

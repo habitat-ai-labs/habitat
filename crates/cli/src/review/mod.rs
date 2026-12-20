@@ -31,6 +31,7 @@ mod actions;
 mod github;
 mod reliability;
 mod state;
+mod unit;
 use reliability::{checked_findings, checked_verdicts, exact_ids};
 
 const REVIEWER: &str = include_str!("reviewer.md");
@@ -77,6 +78,9 @@ pub struct Config {
     pub budget_usd: Option<f64>,
     #[serde(default)]
     limits: state::Limits,
+    #[serde(default)]
+    verification: unit::Verification,
+    environment: Option<unit::Environment>,
     /// `zdr` (default), `no-training` or `none`.
     pub privacy: Option<String>,
     /// A file of [`CONFIG_DIR`] about the repository, given to every agent.
@@ -762,6 +766,7 @@ pub fn review(root: &Path, mut request: Request) -> Result<ExitCode, Box<dyn Err
             .map_err(|e| format!("{CONFIG_DIR}/{CONFIG_FILE} at {}: {e}", short(&base)))?,
         None => Config::default(),
     };
+    let unit_plan = config.verification.plan(config.environment.as_ref())?;
     if config_text.is_none() {
         println!(
             "note: no {CONFIG_DIR}/{CONFIG_FILE} at {} ({}); using the built-in reviewers. \
@@ -1096,6 +1101,7 @@ pub fn review(root: &Path, mut request: Request) -> Result<ExitCode, Box<dyn Err
         verdicts,
         agents: Vec::new(),
         fixes: Vec::new(),
+        unit: None,
     };
     let kept: Vec<Value> = summary
         .shown()
@@ -1186,6 +1192,20 @@ pub fn review(root: &Path, mut request: Request) -> Result<ExitCode, Box<dyn Err
         }
     }
     summary.agents = agents;
+    if let Some(plan) = unit_plan
+        && summary.status() == reliability::Status::Complete
+    {
+        println!("Running unit checks in offline VMs...");
+        let evidence = plan.verify(
+            &crate::images_dir(root),
+            &workspace.join("unit"),
+            &repo,
+            &head,
+            combined.as_deref(),
+        );
+        println!("Unit checks: {}", evidence.outcome);
+        summary.unit = Some(evidence);
+    }
     if let (Some(store), Some(ticket)) = (&mut store, reservation) {
         store.settle(
             ticket,
@@ -1452,6 +1472,7 @@ pub struct Summary {
     pub agents: Vec<AgentReport>,
     /// What the fixer proposed for the findings shown.
     pub fixes: Vec<FixResult>,
+    unit: Option<unit::Evidence>,
 }
 
 /// A candidate with what became of it.
@@ -1559,6 +1580,12 @@ impl Summary {
             "**Status: {}** - Reviewers completed: {finished}/{total}\n\n",
             self.status().label()
         ));
+        if let Some(unit) = &self.unit {
+            md.push_str(&format!(
+                "**Unit checks (offline VM):** {}. See review.json for step outputs.\n\n",
+                unit.outcome
+            ));
+        }
         for agent in self.agents.iter().filter(|a| !a.completed()) {
             md.push_str(&format!("- {}: {}\n", agent.role, agent.outcome));
         }
@@ -1720,6 +1747,7 @@ impl Summary {
             "dropped": self.judged().iter().filter(|j| j.verdict.is_some_and(|v| !v.keep)).map(entry).collect::<Vec<_>>(),
             "verified": self.verdicts.as_ref().is_some_and(|v| v.len() == self.candidates.len()),
             "agents": self.agents,
+            "unit": self.unit,
             "spent_usd": self.spent_usd(),
         })
     }
@@ -1811,6 +1839,7 @@ mod tests {
                 seconds: 42,
             }],
             fixes: Vec::new(),
+            unit: None,
         };
         assert_eq!(
             summary.headline(),
@@ -1888,6 +1917,7 @@ mod tests {
             ]),
             agents: Vec::new(),
             fixes: Vec::new(),
+            unit: None,
         };
         let md = summary.markdown();
         assert!(md.contains("found by rules, security</sub>"), "{md}");
