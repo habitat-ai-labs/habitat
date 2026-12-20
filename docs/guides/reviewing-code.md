@@ -47,6 +47,33 @@ Habitat skips existing right-side comments with the same path, current
 line and first line of text (ignoring case and spacing). It checks both
 commit IDs and the open state again just before posting. Concurrent
 publishers can still race. A comment review never approves or blocks a PR.
+
+### Test evidence on GitHub
+
+With [unit verification](#run-existing-tests-in-isolated-vms-experimental),
+the review body reports how the repository suite ran on the PR head and,
+when available, with the combined patch. A review with no new eligible
+inline comments stays local. The Actions bot also shows the result in its
+summary, including when inline comments are disabled.
+
+With [generated tests](#generate-regression-tests-per-finding-experimental),
+each selected finding gets its own result above any suggestion. For example,
+when an assertion fails on the head and passes with that individual fix,
+the comment includes this line.
+
+> **Regression test** - Reproduced on the PR head. The same test passed with this fix alone.
+
+If the test passed on the head, Habitat says it could not reproduce the
+bug. A skipped test or an untested fix is identified explicitly. Findings
+outside the generation limit have no regression line. Static reviews keep
+their existing format. Evidence changes alone do not reopen a thread.
+
+Inspect `github-review.json` before posting. Incomplete reviews stay in
+the preview and omit suggestions for inconclusive or failing regression
+checks. The evidence text uses fixed English descriptions. Generated test
+source, agent rationale for the test, raw VM output and execution errors
+remain in `review.json`, which the Action includes in its artifacts.
+
 ## Incremental reviews
 
 Run `habitat review --pr 42 --incremental` on each push. Add `--post` to
