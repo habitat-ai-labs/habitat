@@ -19,8 +19,9 @@ use serde_json::{Value, json};
 /// Settings for one run of the loop.
 #[derive(Debug, Clone)]
 pub struct AgentConfig {
-    /// Highest step number the loop may reach. Steps already in the log count.
-    pub max_steps: u64,
+    /// Highest step number the loop may reach. Steps already in the log
+    /// count. `None`: no step limit, the budget is the limit.
+    pub max_steps: Option<u64>,
     /// Upper bound on each model answer.
     pub max_tokens: u32,
     /// Summarize older steps once the conversation is larger than this many
@@ -58,7 +59,7 @@ impl AgentConfig {
 impl Default for AgentConfig {
     fn default() -> Self {
         Self {
-            max_steps: 60,
+            max_steps: Some(60),
             max_tokens: 8192,
             compact_at_tokens: 24_000,
             keep_recent: 2,
@@ -87,6 +88,14 @@ pub enum AgentEnd {
     StepLimit {
         /// The last step taken.
         step: u64,
+    },
+    /// It made the same tool call, with the same result, [`REPEATS_TO_STOP`]
+    /// times: it is going in circles. Running it again continues.
+    Looping {
+        /// The last step taken.
+        step: u64,
+        /// The call it kept making, in one line.
+        call: String,
     },
     /// It was asked to stop (see [`lifecycle::request_stop`]), for example
     /// because the agent that spawned it stopped. Retiring it is up to the
@@ -251,6 +260,59 @@ fn tell(messages: &mut Vec<Message>, text: &str) {
     }
 }
 
+/// Steps left, or the share of the budget left, at which the agent is told
+/// once to wrap up.
+const WRAP_UP_STEPS: u64 = 10;
+const WRAP_UP_BUDGET: f64 = 0.2;
+/// Step limits below this are too small for a warning to leave room to work.
+const WARN_FROM_LIMIT: u64 = 20;
+/// The same call with the same result, this many times: the agent is told
+/// it is repeating itself.
+pub const REPEATS_TO_WARN: u32 = 3;
+/// ... and at this many, the run stops.
+pub const REPEATS_TO_STOP: u32 = 5;
+
+/// What the agent is told when its step limit or its budget is near, if it is.
+fn wrap_up_note(step: u64, max_steps: Option<u64>, budget: f64, left_usd: f64) -> Option<String> {
+    const WRAP: &str = "Each model answer and each tool call is one step, and the run stops \
+                        at the limit without your result. Wrap up now: write what you have and \
+                        call finish.";
+    if let Some(limit) = max_steps.filter(|m| *m >= WARN_FROM_LIMIT) {
+        let left = (limit + 1).saturating_sub(step);
+        if left <= WRAP_UP_STEPS {
+            return Some(format!("Step limit: {left} steps left of {limit}. {WRAP}"));
+        }
+    }
+    if budget > 0.0 && left_usd <= budget * WRAP_UP_BUDGET {
+        return Some(format!(
+            "Budget: ${left_usd:.4} left of ${budget:.4}. Each model answer costs money, and the \
+             run stops when the budget is spent, without your result. Wrap up now: write what \
+             you have and call finish."
+        ));
+    }
+    None
+}
+
+/// What the agent is told when it repeats a call that keeps giving the same result.
+fn repeat_note(description: &str, times: u32) -> String {
+    format!(
+        "You made the same call {times} times and got the same result each time: {description}. \
+         It will not change. Use what you have, try something else, or finish. At \
+         {REPEATS_TO_STOP} the run stops."
+    )
+}
+
+/// A call and its result, as one key: the same key twice is the same call
+/// giving the same answer.
+fn repeat_key(call: &ToolCall, result: &Value) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    call.name.hash(&mut hasher);
+    call.input.to_string().hash(&mut hasher);
+    result.to_string().hash(&mut hasher);
+    hasher.finish()
+}
+
 /// What to tell the model after an answer without tools. An answer cut at
 /// the output limit loses its tool call, and the model cannot see why.
 fn nudge(answer: &ModelResponse, max_tokens: u32) -> String {
@@ -303,9 +365,11 @@ pub fn run(
     let mut replayed_any = false;
     let mut noted = false;
     let mut told_news = config.news.as_deref();
+    let mut warned = false;
+    let mut repeats: std::collections::HashMap<u64, u32> = std::collections::HashMap::new();
 
     loop {
-        if step > config.max_steps {
+        if config.max_steps.is_some_and(|limit| step > limit) {
             return Ok(AgentEnd::StepLimit { step: step - 1 });
         }
         if let Some(reason) = lifecycle::stop_request(runner.history().dir()) {
@@ -389,6 +453,17 @@ pub fn run(
                 if let Some(news) = told_news.take() {
                     tell(&mut messages, news);
                 }
+                if !warned
+                    && let Some(note) = wrap_up_note(
+                        step,
+                        config.max_steps,
+                        runner.budget_usd() - runner.set_aside_usd(),
+                        runner.budget_left_usd(),
+                    )
+                {
+                    warned = true;
+                    tell(&mut messages, &note);
+                }
                 let request = ModelRequest {
                     system: Some(system),
                     messages: messages.clone(),
@@ -425,6 +500,8 @@ pub fn run(
         let mut finished = None;
         let mut asleep = None;
         let mut waiting = None;
+        let mut notes = Vec::new();
+        let mut looping = None;
         for call in &answer.tool_calls {
             let description = describe(call);
             let outcome = if call.name == FINISH {
@@ -570,6 +647,17 @@ pub fn run(
                 call,
                 outcome: &outcome,
             });
+            if ![FINISH, SLEEP, WAIT].contains(&call.name.as_str()) {
+                let times = repeats
+                    .entry(repeat_key(call, outcome.value()))
+                    .and_modify(|n| *n += 1)
+                    .or_insert(1);
+                if *times >= REPEATS_TO_STOP && !outcome.was_replayed() {
+                    looping.get_or_insert((step, description.clone()));
+                } else if *times >= REPEATS_TO_WARN {
+                    notes.push(repeat_note(&description, *times));
+                }
+            }
             results.push(Part::ToolResult {
                 tool_use_id: call.id.clone(),
                 content: outcome.value().to_string(),
@@ -581,6 +669,9 @@ pub fn run(
             role: "user".into(),
             content: results,
         });
+        for note in &notes {
+            tell(&mut messages, note);
+        }
 
         if let Some(summary) = finished {
             let manifest = runner.history().manifest()?;
@@ -603,6 +694,9 @@ pub fn run(
         if let Some((until, reason)) = asleep {
             runner.sleep(&until, reason.as_deref())?;
             return Ok(AgentEnd::Sleeping { until });
+        }
+        if let Some((step, call)) = looping {
+            return Ok(AgentEnd::Looping { step, call });
         }
     }
 }
@@ -1154,7 +1248,7 @@ mod tests {
         let mind = Scripted::new(script());
         let tools: Vec<Box<dyn Tool>> = vec![Box::new(Counter(Rc::default()))];
         let config = AgentConfig {
-            max_steps: 2,
+            max_steps: Some(2),
             ..AgentConfig::default()
         };
         let end = run(&mut runner, &mind, &spec(), &tools, &config, &mut |_| {}).unwrap();
@@ -1163,6 +1257,137 @@ mod tests {
             runner.history().manifest().unwrap().state,
             LifecycleState::Working
         );
+    }
+
+    /// Every text the agent was told in `request`, in order.
+    fn told(request: &ModelRequest) -> Vec<String> {
+        request
+            .messages
+            .iter()
+            .filter(|m| m.role == "user")
+            .flat_map(|m| m.content.iter())
+            .filter_map(|part| match part {
+                Part::Text { text } => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn first_told(mind: &Scripted, prefix: &str) -> Option<usize> {
+        mind.seen
+            .borrow()
+            .iter()
+            .position(|r| told(r).iter().any(|t| t.starts_with(prefix)))
+    }
+
+    #[test]
+    fn an_agent_near_its_step_limit_is_told_once_to_wrap_up() {
+        let root = tempfile::tempdir().unwrap();
+        let mut runner = Runner::new(agent(root.path())).unwrap();
+        let mind = Scripted::new((0..12).map(|_| vec![("count", json!({}))]).collect());
+        let tools: Vec<Box<dyn Tool>> = vec![Box::new(Counter(Rc::default()))];
+        let config = AgentConfig {
+            max_steps: Some(20),
+            ..AgentConfig::default()
+        };
+        let end = run(&mut runner, &mind, &spec(), &tools, &config, &mut |_| {}).unwrap();
+        assert_eq!(end, AgentEnd::StepLimit { step: 20 });
+        // Answers are steps 1, 3, 5...: step 11 is the sixth, with 10 left.
+        assert_eq!(first_told(&mind, "Step limit:"), Some(5));
+        let seen = mind.seen.borrow();
+        assert!(
+            told(&seen[5])
+                .iter()
+                .any(|t| t.contains("10 steps left of 20"))
+        );
+        for request in seen.iter() {
+            let notes = told(request);
+            assert!(
+                notes
+                    .iter()
+                    .filter(|t| t.starts_with("Step limit:"))
+                    .count()
+                    <= 1
+            );
+            assert!(
+                !notes.iter().any(|t| t.contains("same call")),
+                "a call with a new result each time is not a loop"
+            );
+        }
+    }
+
+    #[test]
+    fn without_a_step_limit_the_budget_is_the_limit_and_is_warned_before() {
+        let root = tempfile::tempdir().unwrap();
+        let history = History::create(
+            root.path(),
+            "worker",
+            Goal {
+                objective: "Count".into(),
+                done_when: "Counted".into(),
+            },
+            // Five answers at $0.01.
+            Limits {
+                budget_usd: 0.05,
+                ttl_days: 1,
+            },
+        )
+        .unwrap();
+        let mut runner = Runner::new(history).unwrap();
+        let mind = Scripted::new((0..10).map(|_| vec![("count", json!({}))]).collect());
+        let tools: Vec<Box<dyn Tool>> = vec![Box::new(Counter(Rc::default()))];
+        let config = AgentConfig {
+            max_steps: None,
+            ..AgentConfig::default()
+        };
+        let err = run(&mut runner, &mind, &spec(), &tools, &config, &mut |_| {}).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                RunError::BudgetExhausted { .. } | RunError::OverBudget { .. }
+            ),
+            "{err}"
+        );
+        // After four answers, $0.01 of $0.05 is left: a fifth of it.
+        assert_eq!(first_told(&mind, "Budget:"), Some(4));
+    }
+
+    #[test]
+    fn an_agent_repeating_a_call_with_the_same_result_is_told_then_stopped() {
+        let root = tempfile::tempdir().unwrap();
+        let mut runner = Runner::new(agent(root.path())).unwrap();
+        let mind = Scripted::new((0..8).map(|_| vec![("nope", json!({"x": 1}))]).collect());
+        let tools: Vec<Box<dyn Tool>> = vec![Box::new(Counter(Rc::default()))];
+        let end = run(
+            &mut runner,
+            &mind,
+            &spec(),
+            &tools,
+            &AgentConfig::default(),
+            &mut |_| {},
+        )
+        .unwrap();
+        let AgentEnd::Looping { step, call } = end else {
+            panic!("expected a loop, got {end:?}");
+        };
+        assert_eq!(step, 10, "the fifth call is step 10");
+        assert!(call.contains("nope"), "{call}");
+        // Told after the third call, before the fourth answer.
+        assert_eq!(first_told(&mind, "You made the same call 3 times"), Some(3));
+
+        // Running it again replays the loop without stopping, and goes on.
+        let mut runner = Runner::new(History::open(root.path(), "worker").unwrap()).unwrap();
+        let mind = Scripted::new(vec![vec![(FINISH, json!({"summary": "done"}))]]);
+        let end = run(
+            &mut runner,
+            &mind,
+            &spec(),
+            &tools,
+            &AgentConfig::default(),
+            &mut |_| {},
+        )
+        .unwrap();
+        assert!(matches!(end, AgentEnd::Finished { .. }), "{end:?}");
     }
 
     /// A stand-in for `agent.wait`: always waits for `w1`.

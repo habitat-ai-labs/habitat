@@ -24,7 +24,7 @@ use habitat_runtime::{Outcome, RunError, tools};
 
 use clap::{Parser, Subcommand};
 use habitat_core::bundle;
-use habitat_core::definition::{self, AgentDefinition};
+use habitat_core::definition::{self, AgentDefinition, MaxSteps};
 use habitat_core::grants::{Grants, Permission};
 use habitat_core::history::{HaltKind, History, Record};
 use habitat_core::keys::{self, Recipient as KeyRecipient};
@@ -3072,11 +3072,30 @@ fn run_agent(
             }
         },
     };
+    let free = mind
+        .each()
+        .iter()
+        .any(|one| one.is_local() || one.pricing() == Some(habitat_minds::Pricing::FREE));
+    let max_steps = match limits
+        .max_steps
+        .map(MaxSteps::Limit)
+        .or(definition.max_steps)
+    {
+        Some(MaxSteps::Limit(steps)) => Some(steps),
+        Some(MaxSteps::Unlimited) if free => {
+            println!(
+                "Steps: no step limit was set, but this mind costs nothing, so the budget can't stop it: it stops at step {FREE_MIND_STEPS}."
+            );
+            Some(FREE_MIND_STEPS)
+        }
+        Some(MaxSteps::Unlimited) => {
+            println!("Steps: no step limit; the budget is the limit.");
+            None
+        }
+        None => defaults.max_steps,
+    };
     let config = AgentConfig {
-        max_steps: limits
-            .max_steps
-            .or(definition.max_steps)
-            .unwrap_or(defaults.max_steps),
+        max_steps,
         compact_at_tokens: compact_at,
         max_tokens: definition
             .max_tokens
@@ -3125,11 +3144,25 @@ fn run_agent(
     );
     drop(runner);
     let result = match result {
-        Ok(AgentEnd::StepLimit { step }) => {
-            let reason = format!("it reached step {step}, its step limit (max_steps)");
-            let help = format!(
-                "Raise `max_steps` in its definition (`habitat set {name} --from FILE`) or run it with a higher --max-steps."
-            );
+        Ok(end @ (AgentEnd::StepLimit { .. } | AgentEnd::Looping { .. })) => {
+            let (reason, help) = match end {
+                AgentEnd::Looping { step, call } => (
+                    format!(
+                        "at step {step} it had made the same call {} times with the same result: {call}",
+                        habitat_runtime::agent::REPEATS_TO_STOP
+                    ),
+                    format!(
+                        "See what it was doing with `habitat log {name}`; running it again continues."
+                    ),
+                ),
+                AgentEnd::StepLimit { step } => (
+                    format!("it reached step {step}, its step limit (max_steps)"),
+                    format!(
+                        "Raise `max_steps` in its definition (`habitat set {name} --from FILE`) or run it with a higher --max-steps."
+                    ),
+                ),
+                _ => unreachable!("matched above"),
+            };
             History::open(root, name)?.halt(HaltKind::Blocked, &reason, None)?;
             println!("`{name}` is blocked: {reason}. {help}");
             notify::tell(
@@ -3185,7 +3218,7 @@ fn run_agent(
             println!("`{name}` is asleep until {until}. Run it after that time to continue.");
             Ok(ExitCode::SUCCESS)
         }
-        AgentEnd::StepLimit { .. } => unreachable!("handled above"),
+        AgentEnd::StepLimit { .. } | AgentEnd::Looping { .. } => unreachable!("handled above"),
     }
 }
 
@@ -3509,6 +3542,9 @@ fn check_label(check: &definition::Check) -> String {
 /// How many runs in a row may fail for a reason that may pass before the
 /// agent waits for a person.
 const MAX_RETRIES: u32 = 8;
+/// The step limit of an agent with `max_steps: none` and a mind that costs
+/// nothing: its budget never runs out, so this stops it.
+const FREE_MIND_STEPS: u64 = 300;
 
 /// The wait before the daemon tries a failed run again: 1 minute, doubling
 /// with each failure in a row, at most an hour.
@@ -3631,7 +3667,7 @@ fn starter_definition(name: &str, mind: Option<&str>, domains: &[String]) -> Str
          ttl_days: 7          # and retires after this many days\n\
          {domains}\
          # tools: [web.fetch, shell, file.read, file.write, memory.save]   # all if left out\n\
-         # max_steps: 60\n\
+         # max_steps: 60       # default 60; none: only the budget stops it\n\
          ---\n\
          # Role\n\
          \n\
