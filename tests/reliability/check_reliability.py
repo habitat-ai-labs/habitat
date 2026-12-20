@@ -488,7 +488,7 @@ Write report.md in the workspace, then finish.
         # has no image: the report must be partial, with no host fallback.
         shop("switch", "-q", "-c", "unit-base", "main")
         with settings.open("a", encoding="utf-8") as config:
-            config.write('\n[verification]\nlevel = "unit"\n[environment]\ntest = ["echo test"]\n'
+            config.write('\n[verification]\nlevel = "unit"\nretries = 2\n[environment]\ntest = ["echo test"]\n'
                          '[regression]\nenabled = true\n[fixer]\nenabled = false\n')
         shop("commit", "-q", "-am", "enable guest verification")
         unit_base = tip()
@@ -520,6 +520,10 @@ Write report.md in the workspace, then finish.
               code == 3 and unit_data.get("status") == "partial"
               and (unit_data.get("unit") or {}).get("outcome") == "error"
               and unit_data["unit"]["before"] == [], output)
+        attempts = unit_data["unit"]["attempts"]
+        check("missing VM image is a permanent error with no automatic retries",
+              len(attempts) == 1 and attempts[0]["side"] == "before"
+              and attempts[0]["number"] == 1 and attempts[0]["outcome"] == "error", output)
         case = (unit_data.get("findings") or [{}])[0].get("regression", {})
         check("generated case is retained without execution or reviewer credit",
               case.get("source") == source and case.get("outcome") == "not_run"

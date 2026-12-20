@@ -274,6 +274,7 @@ the following settings on the trusted **base** branch in
 ```toml
 [verification]
 level = "unit"
+retries = 1
 
 [environment]
 cpu = 2
@@ -314,6 +315,36 @@ A failed final suite or an execution error makes the report partial
 and prevents automatic inline publication. The suite result applies to
 the combined patch. It does not prove which individual finding caused a
 failure.
+
+### Recover an interrupted verification
+
+If a VM connection breaks, Habitat retries just that side of the comparison
+in a fresh guest. The default is one retry per side for both the configured
+suite and generated tests. Set `retries = 0` under `[verification]` to
+disable automatic retries, or `2` to allow two. Backoff is 250 ms and
+then 500 ms. Each attempt has a fresh VM timeout and can repeat setup,
+including permitted downloads. Automatic retries make no model calls.
+
+A failed assertion is a result. Missing images, invalid commands, guest
+errors and command timeouts do not trigger another automatic attempt.
+If a VM error persists, the review stays partial and inline posting is
+blocked. Fix the underlying issue and repeat the same review command
+using the same Habitat home.
+
+Habitat saves each completed side in the review's local history, including
+a failing baseline needed to check a fix. Recovery requires matching
+inputs, including the head archive, patch, test source, environment and
+file metadata for the VM and runtime. Damaged checkpoints, entries older
+than 24 hours and entries larger than 4 MiB are ignored. After the reports
+are written without a VM execution error, Habitat clears the checkpoints.
+This works independently of the dependency cache. A fresh GitHub Actions
+runner cannot recover these files from the PR comment.
+
+The Markdown report and GitHub evidence indicate retries and resumed checks.
+In `review.json`, inspect `unit.attempts` or
+`findings[].regression.evidence.attempts` for the side, attempt number,
+outcome and error. Number zero means a saved result was reused. The
+`before` and `after` arrays contain the final steps for each side.
 
 ### Generate regression tests per finding (experimental)
 
