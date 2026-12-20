@@ -53,6 +53,7 @@ done condition, from the file or from flags. Flags win over the file.
 | `provider` | JSON object sent as OpenRouter's `provider` ([privacy and routing](../guides/models.md#privacy-and-routing)) | none | yes |
 | `body` | `vm` or `host` | `vm` | yes |
 | `browser` | `lightpanda` or `cdp:ws(s)://...` | none | yes |
+| `cpu` | Virtual CPUs for its VM (1 to 64) | 2 | yes |
 | `memory` | Memory for its VM, in MiB (256 to 65536) | 384, or 1024 with `lightpanda` | yes |
 | `compact_at` | Tokens before older steps are summarized | from the model, see [memory.md](memory.md) | yes |
 | `context_window` | The mind's context window, for providers that do not publish it | from the provider | yes |

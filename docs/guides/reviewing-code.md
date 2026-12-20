@@ -237,6 +237,57 @@ that keep nothing and train on nothing get your code. A direct provider
 agent's log (in `logs/`) warns about it, and that provider's own policy
 applies.
 
+## Run existing tests in offline VMs (experimental)
+
+Reviews use static checks by default. To run a repository's existing test
+commands, first run `habitat setup` on the machine doing the review. Commit
+the following settings on the trusted **base** branch in
+`.habitat/review/review.toml`. Adapt the commands to your project.
+
+```toml
+[verification]
+level = "unit"
+
+[environment]
+cpu = 2
+memory_mib = 1024
+timeout_seconds = 300
+setup = ["python3 -V"]
+test = ["python3 -m unittest discover -s tests"]
+```
+
+The example uses Python's standard library. The guest must already have
+every required tool and dependency. It has no network access. The standard
+GitHub Action does not provision QEMU or the image. Keep the default static
+mode there unless a runner has been prepared with both.
+
+After a complete static review, Habitat sends a tar archive of the head
+commit to a fresh Linux VM. The archive uses Git export rules, excludes
+untracked files and Git history, and is limited to 64 MiB. Submodules
+are not populated. Commands run sequentially with separate shells in the
+same guest workspace. They share files but do not share shell variables.
+The timer covers extraction, patching, setup and tests per VM after boot.
+Allowed values are 1–64 CPUs, 256–65536 MiB and 1–3600 seconds.
+
+When a combined patch exists, Habitat boots a second clean VM with the
+same archive, applies the patch and repeats the commands. Files never
+sync back. Only bounded command output and status are included in
+`review.json` under `unit`. Treat output as untrusted. Each command retains
+up to 8 KiB per stream. See `unit.error` if a VM or command could not start.
+
+| Outcome | Meaning |
+| --- | --- |
+| `passed` / `failed` | Only the head was tested because there was no combined patch. |
+| `passed_both` | The suite passed before and after. No failure was reproduced. |
+| `failed_then_passed` | The suite failed on the head and passed with the combined patch. |
+| `regression` / `failed_both` | Tests failed on the patched tree. |
+| `error` | A prerequisite, execution step or timeout prevented verification. |
+
+A failed final suite or an execution error makes the report partial
+and prevents automatic inline publication. The suite result applies to
+the combined patch. It does not prove which individual finding caused a
+failure. Habitat does not generate new regression tests in this mode.
+
 ## Review status and exit codes
 
 Check `status` in `review.json` before interpreting an empty list of findings.
@@ -245,7 +296,7 @@ The same status appears in the terminal and at the top of `REVIEW.md`.
 | Status | Exit | Meaning |
 | --- | --- | --- |
 | `complete` | 0 | Every reviewer and every required follow-up stage returned usable output. Findings may still need attention. |
-| `partial` | 3 | At least one reviewer succeeded, but another reviewer or a required follow-up stage failed or ran out of budget. |
+| `partial` | 3 | At least one reviewer succeeded, but another reviewer, follow-up stage or required VM check failed or ran out of budget. |
 | `failed` | 1 | No reviewer returned usable output. |
 
 `coverage.completed` and `coverage.total` count reviewers only. See
@@ -352,8 +403,7 @@ and its pinned binary version.
 
 ## Limits for now
 
-- Reviews read code; they don't run it yet. A fix is checked to apply, not
-  to work: running the project's tests on it, and bringing the whole service
-  up to try a finding, come later.
+- Static reviews check that fixes apply. Unit verification can run an
+  existing suite offline. Service orchestration is still planned.
 - The reviewers and the verifier run on this computer, with no shell: they
   can read the repository and write in their own workspace, nothing else.
