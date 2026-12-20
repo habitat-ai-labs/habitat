@@ -57,3 +57,40 @@ You need `habitat`, `git`, Python 3 and a model key (for example
 Run step 2 again and it resumes: nothing is asked of the model twice. Run it
 with another `--mind` to compare models: that is a new review, with its own
 report, next to the first one.
+
+## Run the shop's tests in VMs (experimental)
+
+With `--unit`, the settings on `main` also run the shop's tests in isolated
+VMs, on the branch and on the branch with the fixes, and turn up to three
+findings into regression tests that run on their own. Nothing runs on your
+computer: each run is a fresh VM with no network.
+
+1. Download the VM image once, if you haven't:
+
+   ```bash
+   habitat setup
+   ```
+
+2. Build the shop in a new folder, with `--unit`:
+
+   ```bash
+   python make_shop.py shop-unit --unit
+   ```
+
+   ```text
+   Made /home/you/shop-unit: branch `main`, and `add-discounts` to review, with its tests run in VMs.
+   ```
+
+3. Review it as in step 2 above, with `--repo shop-unit`. It takes a few
+   minutes more: up to eight VMs boot, one after another.
+
+   ```text
+   Running unit checks in isolated VMs...
+   Unit checks: passed_both
+   Regression F1: reproduced_fixed
+   ```
+
+   `passed_both` means the shop's tests passed on the branch and with the
+   fixes. `reproduced_fixed` means the test written for that finding failed
+   on the branch and passed with its fix. The other outcomes are in
+   [Run existing tests in isolated VMs](../../docs/guides/reviewing-code.md#run-existing-tests-in-isolated-vms-experimental).

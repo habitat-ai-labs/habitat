@@ -1,12 +1,17 @@
 """Builds a small git repository to try `habitat review` on.
 
-    python make_shop.py [FOLDER]
+    python make_shop.py [FOLDER] [--unit]
 
 FOLDER (default: ./shop) gets a toy Python shop with two branches:
 
 - `main`: the shop, and its review settings in .habitat/review/;
 - `add-discounts`: a change with problems planted on purpose, listed in
   expected.md next to this script.
+
+With --unit, the settings on `main` also run the shop's tests in isolated
+VMs, before and after the fixes, and turn up to three findings into
+regression tests (see "Run existing tests in isolated VMs" in
+docs/guides/reviewing-code.md). It needs `habitat setup` first.
 """
 
 import subprocess
@@ -64,19 +69,21 @@ def order_total(conn, order_id):
         raise KeyError(f"no order {order_id}")
     return Decimal(row[1])
 ''',
+    "tests/__init__.py": "",
     "tests/test_cart.py": '''\
+import unittest
 from decimal import Decimal
 
 from shop import cart
 
 
-def test_average_price_of_an_empty_cart_is_zero():
-    assert cart.average_price([]) == Decimal("0")
+class CartTest(unittest.TestCase):
+    def test_average_price_of_an_empty_cart_is_zero(self):
+        self.assertEqual(cart.average_price([]), Decimal("0"))
 
-
-def test_subtotal():
-    items = [{"price": "2.50", "qty": 2}, {"price": "1.00", "qty": 1}]
-    assert cart.subtotal(items) == Decimal("6.00")
+    def test_subtotal(self):
+        items = [{"price": "2.50", "qty": 2}, {"price": "1.00", "qty": 1}]
+        self.assertEqual(cart.subtotal(items), Decimal("6.00"))
 ''',
 }
 
@@ -133,8 +140,24 @@ def write(folder, files):
         path.write_text(text, encoding="utf-8", newline="\n")
 
 
+# Appended to the settings on `main` with --unit. The image has Python's
+# standard library and no pytest, so the shop's tests use unittest.
+UNIT = """
+[verification]
+level = "unit"
+
+[environment]
+test = ["python3 -m unittest discover -s tests -t ."]
+
+[regression]
+enabled = true
+"""
+
+
 def main():
-    folder = Path(sys.argv[1] if len(sys.argv) > 1 else "shop").resolve()
+    args = [a for a in sys.argv[1:] if a != "--unit"]
+    unit = "--unit" in sys.argv[1:]
+    folder = Path(args[0] if args else "shop").resolve()
     if folder.exists() and any(folder.iterdir()):
         sys.exit(f"{folder} is not empty; pass another folder")
     folder.mkdir(parents=True, exist_ok=True)
@@ -143,15 +166,18 @@ def main():
     settings = folder / ".habitat" / "review"
     settings.mkdir(parents=True)
     for name in ("review.toml", "rules.md", "context.md"):
-        (settings / name).write_text((HERE / "settings" / name).read_text(encoding="utf-8"),
-                                     encoding="utf-8", newline="\n")
+        text = (HERE / "settings" / name).read_text(encoding="utf-8")
+        if unit and name == "review.toml":
+            text += UNIT
+        (settings / name).write_text(text, encoding="utf-8", newline="\n")
     git(folder, "add", ".")
     git(folder, "commit", "-q", "-m", "A small shop")
     git(folder, "switch", "-q", "-c", "add-discounts")
     write(folder, CHANGE)
     git(folder, "commit", "-q", "-am", "Add discounts, customer orders and charging")
     git(folder, "switch", "-q", "main")
-    print(f"Made {folder}: branch `main`, and `add-discounts` to review.")
+    print(f"Made {folder}: branch `main`, and `add-discounts` to review"
+          + (", with its tests run in VMs." if unit else "."))
     print(f"Next: habitat review --repo {folder} --base main --head add-discounts --mind <provider>/<model>")
 
 

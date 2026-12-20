@@ -579,6 +579,13 @@ Write report.md in the workspace, then finish.
         routes.clear()
         example = subprocess.run([sys.executable, str(ROOT / "examples" / "review" / "make_shop.py"),
                                   str(home / "example-shop")], capture_output=True, text=True)
+        with_unit = subprocess.run([sys.executable, str(ROOT / "examples" / "review" / "make_shop.py"),
+                                    str(home / "example-unit"), "--unit"], capture_output=True, text=True)
+        code_unit, out_unit = run("review", "--repo", str(home / "example-unit"), "--base", "add-discounts",
+                                  "--head", "add-discounts", "--mind", "openai/fixture")
+        check("the review example with --unit has settings that plan VM checks",
+              with_unit.returncode == 0 and code_unit == 0 and "Nothing to review" in out_unit,
+              with_unit.stdout + with_unit.stderr + out_unit)
         code, out = run("review", "--repo", str(home / "example-shop"), "--base", "add-discounts",
                         "--head", "add-discounts", "--mind", "openai/fixture")
         check("the review example builds a repository its settings can review",
