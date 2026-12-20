@@ -55,7 +55,7 @@ impl Summary {
         let reviewers = self
             .agents
             .iter()
-            .filter(|a| !matches!(a.role.as_str(), "verifier" | "fixer"));
+            .filter(|a| !matches!(a.role.as_str(), "verifier" | "fixer" | "regression"));
         (
             reviewers.clone().filter(|a| a.completed()).count(),
             reviewers.count(),
@@ -66,6 +66,10 @@ impl Summary {
         if self.coverage().0 == 0 {
             Status::Failed
         } else if self.agents.iter().any(|a| !a.completed())
+            || self
+                .regressions
+                .iter()
+                .any(super::regression::Case::incomplete)
             || self.unit.as_ref().is_some_and(|e| e.incomplete())
         {
             Status::Partial

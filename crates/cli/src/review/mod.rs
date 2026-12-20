@@ -29,6 +29,7 @@ use std::time::Duration;
 
 mod actions;
 mod github;
+mod regression;
 mod reliability;
 mod state;
 mod unit;
@@ -46,8 +47,7 @@ pub const CONFIG_DIR: &str = ".habitat/review";
 pub const CONFIG_FILE: &str = "review.toml";
 /// The whole review's budget when the settings don't say.
 pub const DEFAULT_BUDGET_USD: f64 = 1.0;
-/// The share of the budget the reviewers get. The verifier gets the rest,
-/// or half of it when the fixer runs, and the fixer what is left then.
+/// The remaining roles split the unused budget as each starts.
 const REVIEWERS_SHARE: f64 = 0.5;
 /// The largest diff reviewed when the settings don't say, in KiB.
 const DEFAULT_MAX_DIFF_KIB: u64 = 400;
@@ -95,6 +95,7 @@ pub struct Config {
     pub reviewers: Vec<ReviewerConfig>,
     pub verifier: Option<VerifierConfig>,
     pub fixer: Option<VerifierConfig>,
+    regression: Option<VerifierConfig>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -773,6 +774,17 @@ pub fn review(root: &Path, mut request: Request) -> Result<ExitCode, Box<dyn Err
     let mut unit_plan = config
         .verification
         .plan(config.environment, config.network)?;
+    let regression = config.regression.unwrap_or_default();
+    let generating = regression.enabled.unwrap_or(false);
+    if generating
+        && (unit_plan.is_none()
+            || config
+                .verifier
+                .as_ref()
+                .is_some_and(|v| v.enabled == Some(false)))
+    {
+        return Err("[regression] requires unit verification and an enabled verifier".into());
+    }
     config.cache.validate()?;
     if config.cache.enabled {
         let plan = unit_plan
@@ -881,9 +893,11 @@ pub fn review(root: &Path, mut request: Request) -> Result<ExitCode, Box<dyn Err
     }
     let mut instructions = Vec::new();
     for reviewer in &reviewers {
-        if !valid_role(&reviewer.name) || matches!(reviewer.name.as_str(), "verifier" | "fixer") {
+        if !valid_role(&reviewer.name)
+            || matches!(reviewer.name.as_str(), "verifier" | "fixer" | "regression")
+        {
             return Err(format!(
-                "reviewer `{}`: name it with a-z, 0-9 and `-` (verifier and fixer are reserved)",
+                "reviewer `{}`: name it with a-z, 0-9 and `-` (verifier, fixer and regression are reserved)",
                 reviewer.name
             )
             .into());
@@ -950,7 +964,7 @@ pub fn review(root: &Path, mut request: Request) -> Result<ExitCode, Box<dyn Err
         short(&base),
         stat.trim_end()
     );
-    let children = reviewers.len() as u32 + 2;
+    let children = reviewers.len() as u32 + 2 + u32::from(generating);
     let existing = History::open(root, &name);
     let reservation = match (&mut store, &pull) {
         (Some(store), Some(pr)) if config.limits.cumulative() => {
@@ -1088,7 +1102,7 @@ pub fn review(root: &Path, mut request: Request) -> Result<ExitCode, Box<dyn Err
                 &change.fill(VERIFIER),
             ),
             mind,
-            budget_usd: if fixing { left / 2.0 } else { left },
+            budget_usd: left / f64::from(1 + u32::from(fixing) + u32::from(generating)),
             files: vec![
                 "diff.patch".into(),
                 "candidates.json".into(),
@@ -1121,6 +1135,7 @@ pub fn review(root: &Path, mut request: Request) -> Result<ExitCode, Box<dyn Err
         agents: Vec::new(),
         fixes: Vec::new(),
         unit: None,
+        regressions: vec![],
     };
     let kept: Vec<Value> = summary
         .shown()
@@ -1131,6 +1146,48 @@ pub fn review(root: &Path, mut request: Request) -> Result<ExitCode, Box<dyn Err
             value
         })
         .collect();
+    // Generate independently of the proposed fix and only for confirmed findings.
+    let mut generation_report = None;
+    if generating && summary.verdicts.is_some() && !kept.is_empty() {
+        let targets = &kept[..kept.len().min(regression::LIMIT)];
+        std::fs::write(
+            workspace.join("targets.json"),
+            serde_json::to_vec_pretty(&json!({"findings": targets}))?,
+        )?;
+        let left =
+            parent.manifest()?.limits.budget_usd - history::set_aside_usd(&parent.records()?);
+        let mind = regression.mind.unwrap_or_else(|| mind.clone());
+        let role = Role {
+            role: "regression".into(),
+            name: format!("{name}-regression"),
+            definition: change.definition(
+                "regression",
+                &format!("Design regression tests for {}", short(&head)),
+                "regressions.json has a test or skip reason for every finding in targets.json",
+                &mind,
+                regression.max_steps.unwrap_or(80),
+                "regressions.json",
+                &regression::schema(),
+                &change.fill(include_str!("regression.md")),
+            ),
+            mind,
+            budget_usd: if fixing { left / 2.0 } else { left },
+            files: vec!["diff.patch".into(), "targets.json".into()],
+        };
+        generation_report = Some(if left <= 0.0 && History::open(root, &role.name).is_err() {
+            role.unfunded()
+        } else {
+            run_roles(root, &mut parent, std::slice::from_ref(&role), "regression")?;
+            let (mut report, file) = gather(root, &mut parent, &role, "regressions.json")?;
+            if let Some(text) = file {
+                match regression::parse(&text, targets.iter().filter_map(|t| t["id"].as_str())) {
+                    Ok(cases) => summary.regressions = cases,
+                    Err(why) => report.outcome = format!("invalid regressions.json: {why}"),
+                }
+            }
+            report
+        });
+    }
     let mut combined = None;
     if fixing && !kept.is_empty() {
         std::fs::write(
@@ -1210,9 +1267,12 @@ pub fn review(root: &Path, mut request: Request) -> Result<ExitCode, Box<dyn Err
             agents.push(report);
         }
     }
+    // A generation failure must not suppress the configured suite.
+    let run_suite = agents.iter().all(|a| a.completed());
+    agents.extend(generation_report);
     summary.agents = agents;
     if let Some(plan) = unit_plan
-        && summary.status() == reliability::Status::Complete
+        && run_suite
     {
         println!("Running unit checks in isolated VMs...");
         let evidence = plan.verify(
@@ -1223,7 +1283,26 @@ pub fn review(root: &Path, mut request: Request) -> Result<ExitCode, Box<dyn Err
             combined.as_deref(),
         );
         println!("Unit checks: {}", evidence.outcome);
+        let can_run = evidence.outcome != "error";
         summary.unit = Some(evidence);
+        for case in &mut summary.regressions {
+            if can_run && !case.source.is_empty() {
+                let patch = summary
+                    .fixes
+                    .iter()
+                    .find(|f| f.id == case.id)
+                    .and_then(|f| f.patch.as_deref());
+                case.evidence = Some(plan.compare(
+                    &crate::images_dir(root),
+                    &workspace.join("regression").join(&case.id),
+                    &repo,
+                    &head,
+                    patch,
+                    Some(&case.source),
+                ));
+            }
+            println!("Regression {}: {}", case.id, case.outcome());
+        }
     }
     if let (Some(store), Some(ticket)) = (&mut store, reservation) {
         store.settle(
@@ -1492,6 +1571,7 @@ pub struct Summary {
     /// What the fixer proposed for the findings shown.
     pub fixes: Vec<FixResult>,
     unit: Option<unit::Evidence>,
+    regressions: Vec<regression::Case>,
 }
 
 /// A candidate with what became of it.
@@ -1657,6 +1737,13 @@ impl Summary {
             if let Some(suggestion) = &f.suggestion {
                 md.push_str(&format!("\n**Suggestion:** {}\n", suggestion.trim()));
             }
+            if let Some(case) = self.regressions.iter().find(|x| x.id == c.id) {
+                md.push_str(&format!(
+                    "\n**Regression test:** {} — {}\n",
+                    case.outcome(),
+                    case.reason.trim()
+                ));
+            }
             if let Some(fix) = self.fixes.iter().find(|x| x.id == c.id) {
                 match (&fix.patch, &fix.problem) {
                     (Some(patch), _) => md.push_str(&format!(
@@ -1747,6 +1834,10 @@ impl Summary {
                 .iter()
                 .find(|x| x.id == j.candidate.id)
                 .map_or(Value::Null, |x| serde_json::to_value(x).unwrap_or_default());
+            if let Some(case) = self.regressions.iter().find(|x| x.id == j.candidate.id) {
+                value["regression"] = json!(case);
+                value["regression"]["outcome"] = json!(case.outcome());
+            }
             value["verdict"] = match j.verdict {
                 Some(v) => {
                     json!({"keep": v.keep, "reason": v.reason, "duplicate_of": v.duplicate_of})
@@ -1859,6 +1950,7 @@ mod tests {
             }],
             fixes: Vec::new(),
             unit: None,
+            regressions: vec![],
         };
         assert_eq!(
             summary.headline(),
@@ -1937,6 +2029,7 @@ mod tests {
             agents: Vec::new(),
             fixes: Vec::new(),
             unit: None,
+            regressions: vec![],
         };
         let md = summary.markdown();
         assert!(md.contains("found by rules, security</sub>"), "{md}");
