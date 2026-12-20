@@ -1,5 +1,7 @@
 //! Opt-in verification. Only the trusted base supplies commands. Each side
 //! of a comparison runs in a fresh guest, with no host file mirror.
+mod cache;
+pub(super) use cache::Options as CacheOptions;
 use habitat_bodies::{Body, Exec, VmBody, VmConfig, vm};
 use habitat_broker::{EgressPolicy, Proxy, ProxyConfig};
 use serde::{Deserialize, Serialize};
@@ -46,6 +48,10 @@ pub(super) struct Network {
 pub(super) struct Environment {
     #[serde(skip)]
     preset: Preset,
+    #[serde(skip)]
+    cache: CacheOptions,
+    #[serde(skip)]
+    cache_dir: std::path::PathBuf,
     cpu: u32,
     memory_mib: u32,
     timeout_seconds: u64,
@@ -57,6 +63,8 @@ impl Default for Environment {
     fn default() -> Self {
         Self {
             preset: Preset::Offline,
+            cache: CacheOptions::default(),
+            cache_dir: Default::default(),
             cpu: 2,
             memory_mib: 1024,
             timeout_seconds: 300,
@@ -108,6 +116,20 @@ struct Step {
     stderr: String,
 }
 
+impl Step {
+    fn cache(status: &str) -> Self {
+        Self {
+            stage: "cache",
+            index: 0,
+            exit: None,
+            timed_out: false,
+            truncated: false,
+            stdout: status.into(),
+            stderr: String::new(),
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub(super) struct Evidence {
     pub outcome: &'static str,
@@ -156,6 +178,11 @@ fn archive(repo: &Path, head: &str) -> Result<Vec<u8>> {
 }
 
 impl Environment {
+    pub fn enable_cache(&mut self, cache: CacheOptions, folder: std::path::PathBuf) {
+        self.cache = cache;
+        self.cache_dir = folder;
+    }
+
     fn run(
         &self,
         images: &Path,
@@ -168,27 +195,45 @@ impl Environment {
         let mut config = VmConfig::find(images, logs)?;
         config.cpus = self.cpu;
         config.memory_mib = self.memory_mib;
-        let proxy = if self.preset == Preset::PackageRegistries && !self.setup.is_empty() {
-            let mut policy = ProxyConfig::new(EgressPolicy::package_registries());
-            policy.log = Some(logs.join("egress.jsonl"));
-            Some(Proxy::start(policy)?)
-        } else {
-            None
-        };
+        let warmup = !self.cache.prepare.is_empty();
+        let proxy =
+            if self.preset == Preset::PackageRegistries && (!self.setup.is_empty() || warmup) {
+                let mut policy = ProxyConfig::new(EgressPolicy::package_registries());
+                policy.log = Some(logs.join("egress.jsonl"));
+                Some(Proxy::start(policy)?)
+            } else {
+                None
+            };
         config.network = proxy.as_ref().map(Proxy::port);
         let mut vm = VmBody::new(config, logs.join("empty"));
         vm.start()?;
         let start = Instant::now();
-        let mut execute = |vm: &VmBody,
-                           stage: &'static str,
-                           index: usize,
-                           line: &str,
-                           input: Option<&[u8]>|
+        let cache = if self.cache.enabled {
+            Some(cache::Entry::new(self, images, tar, patch, start)?)
+        } else {
+            None
+        };
+        let hit = if let Some(entry) = &cache {
+            let hit = entry.restore(&vm)?;
+            steps.push(Step::cache(if hit { "hit" } else { "miss" }));
+            hit
+        } else {
+            false
+        };
+        let execute = |vm: &VmBody,
+                       steps: &mut Vec<Step>,
+                       stage: &'static str,
+                       index: usize,
+                       line: &str,
+                       input: Option<&[u8]>|
          -> Result<bool> {
             let remaining = Duration::from_secs(self.timeout_seconds)
                 .checked_sub(start.elapsed())
                 .ok_or("unit timeout")?;
             let mut exec = Exec::sh(line).timeout(remaining);
+            if self.cache.enabled {
+                cache::configure(&mut exec);
+            }
             exec.stdin = input.map(Vec::from);
             let out = vm.exec_private(&exec)?;
             let clip = |bytes: &[u8]| {
@@ -211,10 +256,22 @@ impl Environment {
             }
             Ok(out.success())
         };
-        execute(&vm, "prepare", 1, "tar -xf -", Some(tar))?;
+        if warmup {
+            if !hit {
+                for (i, line) in self.cache.prepare.iter().enumerate() {
+                    execute(&vm, steps, "cache.prepare", i + 1, line, None)?;
+                }
+            }
+            vm.disconnect_network();
+            if !hit && let Some(entry) = &cache {
+                steps.push(Step::cache(entry.save(&vm).unwrap_or("write_failed")));
+            }
+        }
+        execute(&vm, steps, "prepare", 1, "tar -xf -", Some(tar))?;
         if let Some(diff) = patch {
             execute(
                 &vm,
+                steps,
                 "patch",
                 1,
                 "git apply --whitespace=nowarn -",
@@ -222,12 +279,20 @@ impl Environment {
             )?;
         }
         for (i, line) in self.setup.iter().enumerate() {
-            execute(&vm, "setup", i + 1, line, None)?;
+            execute(&vm, steps, "setup", i + 1, line, None)?;
         }
-        vm.disconnect_network();
+        if !warmup {
+            vm.disconnect_network();
+        }
         drop(proxy);
+        if !warmup
+            && !hit
+            && let Some(entry) = &cache
+        {
+            steps.push(Step::cache(entry.save(&vm).unwrap_or("write_failed")));
+        }
         for (i, line) in self.test.iter().enumerate() {
-            if !execute(&vm, "test", i + 1, line, None)? {
+            if !execute(&vm, steps, "test", i + 1, line, None)? {
                 return Ok(false);
             }
         }
@@ -332,6 +397,110 @@ mod tests {
         let log = std::fs::read_to_string(temp.path().join("egress.jsonl")).unwrap();
         assert_eq!(log.lines().count(), 1);
         assert!(log.contains("\"allowed\":false"));
+    }
+
+    #[test]
+    #[ignore = "requires QEMU and HABITAT_TEST_VM_IMAGES"]
+    fn cache_round_trip_across_guests() {
+        let temp = tempfile::tempdir().unwrap();
+        let images = std::path::PathBuf::from(std::env::var_os("HABITAT_TEST_VM_IMAGES").unwrap());
+        let mut env=Environment{
+            preset:Preset::PackageRegistries,
+            setup:vec![r#"test -z "$HTTPS_PROXY" && test -n "$PIP_CACHE_DIR" && test -n "$npm_config_cache" && test -n "$CARGO_HOME""#.into()],
+            test:vec![r#"test "$(wc -c < "$HABITAT_CACHE_DIR/payload")" = 262144 && echo changed > "$HABITAT_CACHE_DIR/payload""#.into()],
+            ..Environment::default()
+        };
+        let mut opts = CacheOptions::default();
+        opts.enabled = true;
+        opts.prepare=vec![r#"test -n "$HTTPS_PROXY" && dd if=/dev/urandom of="$HABITAT_CACHE_DIR/payload" bs=1024 count=256"#.into()];
+        env.enable_cache(opts, temp.path().join("cache"));
+        for (i, status) in ["miss", "hit"].iter().enumerate() {
+            let mut steps = vec![];
+            let result = env.run(
+                &images,
+                &temp.path().join(i.to_string()),
+                &[0; 1024],
+                None,
+                &mut steps,
+            );
+            assert!(matches!(result, Ok(true)), "{result:?} {steps:?}");
+            assert_eq!(steps[0].stdout, *status);
+            assert_eq!(steps.iter().any(|s| s.stage == "cache.prepare"), i == 0);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires QEMU and HABITAT_TEST_VM_IMAGES"]
+    fn cache_after_setup_stays_private_to_the_input_tree() {
+        let temp = tempfile::tempdir().unwrap();
+        let images = std::path::PathBuf::from(std::env::var_os("HABITAT_TEST_VM_IMAGES").unwrap());
+        let config: Config = toml::from_str(
+            r#"
+[verification]
+level="unit"
+[environment]
+setup=['test -z "$HTTPS_PROXY" && mkdir -p "$PIP_CACHE_DIR" && touch "$PIP_CACHE_DIR/download"']
+test=['test -f "$PIP_CACHE_DIR/download" && rm "$PIP_CACHE_DIR/download"']
+[cache]
+enabled=true
+"#,
+        )
+        .unwrap();
+        let mut plan = config
+            .verification
+            .plan(config.environment, config.network)
+            .unwrap()
+            .unwrap();
+        plan.enable_cache(config.cache, temp.path().join("cache"));
+        for (n, status) in ["miss", "hit", "miss"].into_iter().enumerate() {
+            let tar = vec![0; if n == 2 { 2048 } else { 1024 }];
+            let mut steps = vec![];
+            let result = plan.run(
+                &images,
+                &temp.path().join(n.to_string()),
+                &tar,
+                None,
+                &mut steps,
+            );
+            assert!(matches!(result, Ok(true)), "{result:?} {steps:?}");
+            assert_eq!(steps[0].stdout, status);
+            assert!(steps.iter().any(|s| s.stage == "setup"));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires QEMU, HABITAT_TEST_VM_IMAGES and live PyPI access"]
+    fn cache_real_wheel_with_pypi() {
+        let temp = tempfile::tempdir().unwrap();
+        let images = std::path::PathBuf::from(std::env::var_os("HABITAT_TEST_VM_IMAGES").unwrap());
+        let mut env=Environment {
+            preset:Preset::PackageRegistries,
+            setup:vec![r#"test -z "$HTTPS_PROXY" && python3 -m zipfile -e "$HABITAT_CACHE_DIR/six.whl" deps"#.into()],
+            test:vec![r#"PYTHONPATH=deps python3 -c 'import six; assert six.__version__=="1.17.0"'"#.into()],
+            ..Environment::default()
+        };
+        let mut options = CacheOptions::default();
+        options.enabled = true;
+        options.prepare = vec![
+            r#"python3 - <<'PY'
+import os, json, hashlib, urllib.request
+metadata=json.load(urllib.request.urlopen('https://pypi.org/pypi/six/1.17.0/json',timeout=15))
+wheel=next(f for f in metadata['urls'] if f['filename'].endswith('.whl'))
+data=urllib.request.urlopen(wheel['url'],timeout=15).read()
+assert hashlib.sha256(data).hexdigest()==wheel['digests']['sha256']
+open(os.environ['HABITAT_CACHE_DIR']+'/six.whl','wb').write(data)
+PY"#
+            .into(),
+        ];
+        env.enable_cache(options, temp.path().join("cache"));
+        for (i, status) in ["miss", "hit"].iter().enumerate() {
+            let mut steps = vec![];
+            let logs = temp.path().join(i.to_string());
+            let result = env.run(&images, &logs, &[0; 1024], None, &mut steps);
+            assert!(matches!(result, Ok(true)), "{result:?} {steps:?}");
+            assert_eq!(steps[0].stdout, *status);
+            assert_eq!(logs.join("egress.jsonl").exists(), i == 0);
+        }
     }
 
     #[test]

@@ -83,6 +83,8 @@ pub struct Config {
     environment: Option<unit::Environment>,
     #[serde(default)]
     network: unit::Network,
+    #[serde(default)]
+    cache: unit::CacheOptions,
     /// `zdr` (default), `no-training` or `none`.
     pub privacy: Option<String>,
     /// A file of [`CONFIG_DIR`] about the repository, given to every agent.
@@ -768,9 +770,22 @@ pub fn review(root: &Path, mut request: Request) -> Result<ExitCode, Box<dyn Err
             .map_err(|e| format!("{CONFIG_DIR}/{CONFIG_FILE} at {}: {e}", short(&base)))?,
         None => Config::default(),
     };
-    let unit_plan = config
+    let mut unit_plan = config
         .verification
         .plan(config.environment, config.network)?;
+    config.cache.validate()?;
+    if config.cache.enabled {
+        let plan = unit_plan
+            .as_mut()
+            .ok_or("[cache] requires unit verification")?;
+        let folder = root
+            .parent()
+            .ok_or("missing Habitat home")?
+            .join("cache")
+            .join("unit")
+            .join(review_hash(repo.to_string_lossy().as_bytes()));
+        plan.enable_cache(config.cache, folder);
+    }
     if config_text.is_none() {
         println!(
             "note: no {CONFIG_DIR}/{CONFIG_FILE} at {} ({}); using the built-in reviewers. \
