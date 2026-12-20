@@ -140,6 +140,30 @@ pub(super) struct Evidence {
 }
 
 impl Evidence {
+    // Only publish fixed descriptions. Guest output, errors and generated source
+    // can contain private data or markup, and stay in the local report.
+    pub fn description(&self) -> &'static str {
+        match self.outcome {
+            "passed" => "Passed on the PR head. No combined patch was tested.",
+            "failed" => "Failed on the PR head. No combined patch was tested.",
+            "passed_both" => "Passed on both the PR head and the combined patch.",
+            "failed_then_passed" => "Failed on the PR head and passed with the combined patch.",
+            "regression" => "Passed on the PR head and failed with the combined patch.",
+            "failed_both" => "Failed on both the PR head and the combined patch.",
+            _ => "The suite could not complete.",
+        }
+    }
+    #[cfg(test)]
+    pub(super) fn fixture(outcome: &'static str) -> Self {
+        Self {
+            outcome,
+            setup_network: Preset::Offline,
+            before: vec![],
+            after: vec![],
+            error: None,
+        }
+    }
+
     pub fn incomplete(&self) -> bool {
         !matches!(
             self.outcome,
@@ -568,13 +592,7 @@ PY"#
                 id: "F1".into(),
                 source: "import unittest".into(),
                 reason: "price".into(),
-                evidence: Some(Evidence {
-                    outcome,
-                    setup_network: Preset::Offline,
-                    before: vec![],
-                    after: vec![],
-                    error: None,
-                }),
+                evidence: Some(Evidence::fixture(outcome)),
             };
             assert_eq!(case.outcome(), expected);
             assert_eq!(case.incomplete(), partial);

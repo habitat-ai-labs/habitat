@@ -1328,7 +1328,7 @@ pub fn review(root: &Path, mut request: Request) -> Result<ExitCode, Box<dyn Err
     if delta {
         markdown.insert_str(0,&format!("**Incremental review** - only changes since {}. Earlier findings are outside this report.\n\n",short(&since)));
     }
-    std::fs::write(out.join("REVIEW.md"), markdown)?;
+    std::fs::write(out.join("REVIEW.md"), &markdown)?;
     std::fs::write(
         out.join("review.json"),
         serde_json::to_string_pretty(&report)?,
@@ -1354,7 +1354,7 @@ pub fn review(root: &Path, mut request: Request) -> Result<ExitCode, Box<dyn Err
                 store.state.advance(&pr, since, settings);
             }
             if let Some(remote) = &mut store.remote {
-                remote.message = std::fs::read_to_string(out.join("REVIEW.md"))?;
+                remote.message = markdown;
             }
             store.save()?;
         }
@@ -1681,8 +1681,9 @@ impl Summary {
         ));
         if let Some(unit) = &self.unit {
             md.push_str(&format!(
-                "**Unit checks (isolated VM):** {}. See review.json for step outputs.\n\n",
-                unit.outcome
+                "**Unit checks (isolated VM):** {}. {} See review.json for step outputs.\n\n",
+                unit.outcome,
+                unit.description()
             ));
         }
         for agent in self.agents.iter().filter(|a| !a.completed()) {
@@ -1741,7 +1742,7 @@ impl Summary {
                 md.push_str(&format!(
                     "\n**Regression test:** {} — {}\n",
                     case.outcome(),
-                    case.reason.trim()
+                    case.description()
                 ));
             }
             if let Some(fix) = self.fixes.iter().find(|x| x.id == c.id) {

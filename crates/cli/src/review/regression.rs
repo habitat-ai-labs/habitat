@@ -30,6 +30,29 @@ impl Case {
         }
     }
 
+    pub fn description(&self) -> &'static str {
+        match self.outcome() {
+            "reproduced_fixed" => {
+                "Reproduced on the PR head. The same test passed with this fix alone."
+            }
+            "reproduced" => "Reproduced on the PR head. No individual fix was tested.",
+            "not_reproduced"
+                if self
+                    .evidence
+                    .as_ref()
+                    .is_some_and(|e| e.outcome == "passed_both") =>
+            {
+                "The test passed both on the PR head and with this fix alone. It did not reproduce the bug."
+            }
+            "not_reproduced" => "The test passed on the PR head. No individual fix was tested.",
+            "still_failing" => "The test failed both on the PR head and with this fix alone.",
+            "regression" => "The test passed on the PR head and failed with this fix alone.",
+            "skipped" => "The agent skipped this finding. No test was generated.",
+            "not_run" => "The generated test did not run.",
+            _ => "The test could not complete. Evidence is inconclusive.",
+        }
+    }
+
     pub fn incomplete(&self) -> bool {
         matches!(
             self.outcome(),
