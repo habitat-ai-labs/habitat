@@ -67,6 +67,29 @@ pub(super) struct Entry {
     timeout: Duration,
 }
 
+struct CacheLock(fs::File);
+
+impl CacheLock {
+    fn acquire(folder: &Path) -> Result<Self> {
+        let file = fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(folder.join("cache.lock"))?;
+        file.try_lock()?;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for CacheLock {
+    fn drop(&mut self) {
+        // A concurrent fork can retain the open file description until exec.
+        // Closing our descriptor alone would leave the next write blocked.
+        let _ = self.0.unlock();
+    }
+}
+
 impl Entry {
     pub(super) fn new(
         plan: &Environment,
@@ -173,13 +196,7 @@ impl Entry {
     fn persist(&self, bytes: &[u8]) -> Result<()> {
         let folder = self.path.parent().ok_or("missing cache folder")?;
         fs::create_dir_all(folder)?;
-        let lock = fs::File::options()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(folder.join("cache.lock"))?;
-        lock.try_lock()?;
+        let _lock = CacheLock::acquire(folder)?;
         let tmp = self.path.with_extension("part");
         let mut file = fs::File::create(&tmp)?;
         file.write_all(review_hash(bytes).as_bytes())?;
@@ -249,6 +266,18 @@ mod tests {
             let options: Options = toml::from_str(text).unwrap();
             assert!(options.validate().is_err());
         }
+    }
+
+    #[test]
+    fn cache_unlocks_even_when_another_descriptor_survives() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lock = CacheLock::acquire(tmp.path()).unwrap();
+        // Model the descriptor inherited by a child between fork and exec.
+        let inherited = lock.0.try_clone().unwrap();
+        assert!(CacheLock::acquire(tmp.path()).is_err());
+        drop(lock);
+        let _next = CacheLock::acquire(tmp.path()).unwrap();
+        drop(inherited);
     }
 
     #[test]
