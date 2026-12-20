@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Prepares a Linux CI runner to run Habitat VMs: installs QEMU, opens KVM to
-# the runner's user, and downloads the VM image this Habitat uses into
+# Prepares a Linux CI runner to run Habitat VMs: installs QEMU, lets the
+# runner's user use KVM, and downloads the VM image this Habitat uses into
 # $HABITAT_HOME/images/<arch> with `habitat setup`, which checks each file
 # against SHA256SUMS.
 #
@@ -31,7 +31,14 @@ if ! command -v "qemu-system-$arch" >/dev/null; then
     sudo apt-get install -y -qq "$qemu" >/dev/null
 fi
 if [[ -e /dev/kvm ]]; then
-    sudo chmod 666 /dev/kvm
+    # An ACL for this user only, not a mode that opens KVM to everyone.
+    if [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then
+        if ! command -v setfacl >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq acl >/dev/null
+        fi
+        sudo setfacl -m "u:$(id -un):rw" /dev/kvm
+    fi
 else
     echo "::warning::No /dev/kvm on this runner: VMs run in software emulation, several times slower."
 fi

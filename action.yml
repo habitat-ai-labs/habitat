@@ -72,7 +72,7 @@ runs:
       shell: bash
       run: |
         set -euo pipefail
-        HABITAT_HOME="$HABITAT_REVIEW_DIR" bash "$GITHUB_ACTION_PATH/images/prepare-runner.sh" "$HABITAT_REVIEW_DIR/habitat"
+        HABITAT_HOME="$HABITAT_REVIEW_DIR/home" bash "$GITHUB_ACTION_PATH/images/prepare-runner.sh" "$HABITAT_REVIEW_DIR/habitat"
     - name: Fetch the PR as git objects
       shell: bash
       env:
