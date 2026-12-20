@@ -180,11 +180,11 @@ commands and formats may still change. What is built, by part:
 - **Policy:** strict budget, lifetime, tools, domains, grants, secrets, limits for spawned agents, retries with backoff, stuck runs stopped, a clear `blocked` state with what to do.
 - **Verification:** `verify:` checks (files, commands, JSON held to a schema) that gate `finish`.
 - **Around them:** a daemon that wakes agents and runs them side by side, as a service of your system; notifications; agents that spawn agents and give them files.
-- **Code review:** `habitat review` on local branches and GitHub pull requests (`--pr 42`, `--incremental`, `--post`, and a [reusable Action](docs/guides/reviewing-code.md#on-github-pull-requests)), with spending limits. Experimental: run the project's tests in [isolated VMs](docs/guides/reviewing-code.md#run-existing-tests-in-isolated-vms-experimental) and [generate a Python regression test per finding](docs/guides/reviewing-code.md#generate-regression-tests-per-finding-experimental).
+- **Code review:** `habitat review` on local branches and GitHub pull requests (`--pr 42`, `--incremental`, `--post`, and a [reusable Action](docs/guides/reviewing-code.md#on-github-pull-requests)), with spending limits. Experimental: run the project's tests in [isolated VMs](docs/guides/reviewing-code.md#run-existing-tests-in-isolated-vms-experimental), on your computer or on GitHub with `vm: 'true'`, and [generate a Python regression test per finding](docs/guides/reviewing-code.md#generate-regression-tests-per-finding-experimental).
 
 Next, and open for discussion in the [issues](https://github.com/habitat-ai-labs/habitat/issues):
 
-- Reviews that bring the whole service up (Docker Compose in the VM) and try the change as a user would; VMs on the packaged GitHub Action.
+- Reviews that bring the whole service up (Docker Compose in the VM) and try the change as a user would.
 - An open benchmark of models for code review.
 - Policy in one place, with human approval before chosen actions.
 - Bring the agent you already have: wrap any process (Claude Code, a Python script, LangGraph) and give it the same five parts.

@@ -289,9 +289,9 @@ test = ["python3 -m unittest discover -s tests"]
 ```
 
 The example uses Python's standard library. By default the guest has no
-network access. Registry access and caching are opt-in below. The standard
-GitHub Action does not provision QEMU or the image. Keep the default static
-mode there unless a runner has been prepared with both.
+network access. Registry access and caching are opt-in below. On GitHub, set
+the Action's `vm` input to `'true'` so it prepares the runner
+([VMs on GitHub](#vms-on-github)).
 
 After a complete static review, Habitat sends a tar archive of the head
 commit to a fresh Linux VM. The archive uses Git export rules, excludes
@@ -568,6 +568,33 @@ all workflows using the ledger so reservations cannot race. A new runner
 skips a completed revision in incremental mode. Set `inline-comments` to
 `false` for summary-only mode. The workflow also uploads the local reports
 and applicable patch as an artifact.
+
+### VMs on GitHub
+
+When the base settings use `level = "unit"`, add `vm: 'true'` to the
+Action's inputs:
+
+```yaml
+      - uses: habitat-ai-labs/habitat@v0.12.0
+        with:
+          github-token: ${{ github.token }}
+          openrouter-api-key: ${{ secrets.OPENROUTER_API_KEY }}
+          vm: 'true'
+```
+
+Before the review, the Action runs
+[`images/prepare-runner.sh`](https://github.com/habitat-ai-labs/habitat/blob/main/images/prepare-runner.sh)
+on the runner: it installs QEMU, opens `/dev/kvm` to the runner's user and
+downloads the VM image with `habitat setup`, which checks each file against
+the release's `SHA256SUMS`. It adds about a minute to a review. It needs a
+Linux runner, x86-64 or ARM64. GitHub's hosted `ubuntu-latest` runners have
+KVM; without KVM the VMs run in software emulation, several times slower.
+
+In this workflow, the pull request's code runs only inside those VMs: they
+have no network card, no secrets and no files from the runner but the
+archive of the commit, and registry access, if the base enables it, ends
+before the tests run. The model key and the GitHub token stay on the runner,
+outside the VMs.
 
 [Habitat's own workflow](https://github.com/habitat-ai-labs/habitat/blob/main/.github/workflows/review.yml)
 uses `./` and `version: source` to build the trusted base with Cargo before
