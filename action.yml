@@ -23,7 +23,7 @@ inputs:
     default: 'true'
   version:
     description: Habitat release tag or source to build the trusted Action checkout
-    default: v0.10.0
+    default: v0.11.0
 runs:
   using: composite
   steps:

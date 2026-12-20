@@ -510,7 +510,7 @@ reviewers in `found_by` too.
 
 The reusable Action ships in the Habitat repository. Add an
 `OPENROUTER_API_KEY` repository secret and a base branch review configuration
-with a default `mind`, or pass the `model` input. After the v0.10.0 release,
+with a default `mind`, or pass the `model` input. After the v0.11.0 release,
 save this workflow as `.github/workflows/review.yml`. Pin the Action to a
 reviewed commit for production.
 
@@ -541,7 +541,7 @@ jobs:
           ref: ${{ github.event.pull_request.base.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - uses: habitat-ai-labs/habitat@v0.10.0
+      - uses: habitat-ai-labs/habitat@v0.11.0
         with:
           github-token: ${{ github.token }}
           openrouter-api-key: ${{ secrets.OPENROUTER_API_KEY }}
