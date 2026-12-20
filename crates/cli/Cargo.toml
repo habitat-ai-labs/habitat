@@ -1,8 +1,8 @@
 [package]
 name = "habitat-ai"
-description = "Habitat AI: an open-source runtime for agents that outlive their machines."
+description = "Habitat AI: an open-source runtime for AI agents on any model, in isolated VMs, and a self-hosted AI code reviewer."
 readme = "../../README.md"
-keywords = ["ai", "agents", "microvm", "sandbox", "runtime"]
+keywords = ["ai", "agents", "code-review", "sandbox", "llm"]
 categories = ["command-line-utilities", "development-tools"]
 version.workspace = true
 edition.workspace = true

@@ -1,5 +1,8 @@
 name: Habitat PR review
-description: Review an authorized GitHub pull request with Habitat and publish verified findings.
+description: Self-hosted AI code review on your own model key. Reviewers, a verifier and a fixer; findings checked before posting.
+branding:
+  icon: eye
+  color: green
 inputs:
   github-token:
     description: Workflow GITHUB_TOKEN with pull-requests write and contents read
