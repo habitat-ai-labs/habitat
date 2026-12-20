@@ -24,7 +24,6 @@ habitat-bodies = { workspace = true, features = ["net"] }
 clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-sha2.workspace = true
 ureq.workspace = true
 rpassword.workspace = true
 toml.workspace = true

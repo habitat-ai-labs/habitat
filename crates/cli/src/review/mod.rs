@@ -596,6 +596,13 @@ fn valid_role(name: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
 }
 
+// Keep existing checkpoint and agent keys independent of the digest array type.
+fn review_hash(bytes: &[u8]) -> String {
+    history::sha256_hex(bytes)
+        .trim_start_matches("sha256:")
+        .to_owned()
+}
+
 /// Four hex digits that tell apart reviews of the same commits: FNV-1a over
 /// `parts`.
 fn fingerprint(parts: &[&str]) -> String {
@@ -786,16 +793,12 @@ pub fn review(root: &Path, mut request: Request) -> Result<ExitCode, Box<dyn Err
         return Err(format!("{CONFIG_DIR}/{context_name} is not at the base commit").into());
     }
 
-    use sha2::{Digest, Sha256};
-    let settings = format!(
-        "{:x}",
-        Sha256::digest(serde_json::to_vec(&(
-            env!("CARGO_PKG_VERSION"),
-            &mind,
-            request.budget,
-            request.post && request.actions_state
-        ))?)
-    );
+    let settings = review_hash(&serde_json::to_vec(&(
+        env!("CARGO_PKG_VERSION"),
+        &mind,
+        request.budget,
+        request.post && request.actions_state,
+    ))?);
     let mut store = pull
         .as_ref()
         .filter(|_| request.incremental || config.limits.cumulative() || request.actions_state)
@@ -903,7 +906,7 @@ pub fn review(root: &Path, mut request: Request) -> Result<ExitCode, Box<dyn Err
     ]);
     let name = if delta || config.limits.cumulative() {
         let key = serde_json::to_vec(&(&base, &head, &since, &settings))?;
-        format!("review-{:.24}", format!("{:x}", Sha256::digest(key)))
+        format!("review-{:.24}", review_hash(&key))
     } else {
         format!("review-{}-{}-{digest}", short(&head), short(&base))
     };
