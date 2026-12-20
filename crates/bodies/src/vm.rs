@@ -317,8 +317,34 @@ pub fn find_qemu(arch: Arch) -> Option<PathBuf> {
     dirs.into_iter().map(|d| d.join(&name)).find(|p| p.exists())
 }
 
+/// QEMU, stopped when this is dropped: a boot that fails halfway, or a VM
+/// that is dropped, never leaves it running.
+struct Qemu(Child);
+
+impl std::ops::Deref for Qemu {
+    type Target = Child;
+    fn deref(&self) -> &Child {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Qemu {
+    fn deref_mut(&mut self) -> &mut Child {
+        &mut self.0
+    }
+}
+
+impl Drop for Qemu {
+    fn drop(&mut self) {
+        if let Ok(None) = self.0.try_wait() {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+}
+
 struct Running {
-    child: Child,
+    child: Qemu,
     reader: BufReader<TcpStream>,
     writer: TcpStream,
     mux: Option<crate::netmux::HostMux>,
@@ -456,19 +482,21 @@ impl VmBody {
         }
         let qemu_log = self.config.log_dir.join("vm-qemu.log");
         let log_file = std::fs::File::create(&qemu_log)?;
-        let mut child = Command::new(&self.config.qemu)
-            .args(self.qemu_args(port, net_port))
-            .stdin(Stdio::null())
-            .stdout(log_file.try_clone()?)
-            .stderr(log_file)
-            .spawn()
-            .map_err(|e| BodyError::Spawn {
-                program: self.config.qemu.display().to_string(),
-                reason: e.to_string(),
-            })?;
+        let mut child = Qemu(
+            Command::new(&self.config.qemu)
+                .args(self.qemu_args(port, net_port))
+                .stdin(Stdio::null())
+                .stdout(log_file.try_clone()?)
+                .stderr(log_file)
+                .spawn()
+                .map_err(|e| BodyError::Spawn {
+                    program: self.config.qemu.display().to_string(),
+                    reason: e.to_string(),
+                })?,
+        );
 
         let deadline = Instant::now() + self.config.boot_timeout;
-        let failed = |child: &mut Child, why: &str| {
+        let failed = |child: &mut Qemu, why: &str| {
             let _ = child.kill();
             let _ = child.wait();
             let log = std::fs::read_to_string(&qemu_log).unwrap_or_default();
@@ -873,6 +901,23 @@ mod tests {
             "the system disk comes first"
         );
         assert!(drives[1].contains("vm-scratch.img") && !drives[1].contains("readonly"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dropped_qemu_is_stopped() {
+        let qemu = Qemu(Command::new("sleep").arg("30").spawn().unwrap());
+        let pid = qemu.id().to_string();
+        drop(qemu);
+        let alive = Command::new("kill")
+            .args(["-0", &pid])
+            .status()
+            .unwrap()
+            .success();
+        assert!(
+            !alive,
+            "a boot that fails halfway must not leave QEMU running"
+        );
     }
 
     #[test]
