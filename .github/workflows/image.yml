@@ -52,7 +52,7 @@ jobs:
       - name: Boot test
         run: |
           sudo chmod 666 /dev/kvm || true
-          HABITAT_TEST_VM_IMAGES="$PWD/out" HABITAT_TEST_BROWSER=1 \
+          HABITAT_TEST_VM_IMAGES="$PWD/out" HABITAT_TEST_BROWSER=1 HABITAT_TEST_INTERNET=1 \
             cargo test -p habitat-bodies -- --ignored --nocapture
       - name: Name the files for their architecture
         run: |

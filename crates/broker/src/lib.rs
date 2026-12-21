@@ -44,6 +44,33 @@ impl EgressPolicy {
         policy
     }
 
+    /// Exact container registry endpoints, for pulling images: Docker Hub,
+    /// GitHub's and Quay's, with the storage their layers are served from.
+    /// The proxy accepts only CONNECT on port 443.
+    pub fn container_registries() -> Self {
+        let mut policy = Self::allow([
+            // Docker Hub: the registry, its tokens, and where layers live.
+            "registry-1.docker.io",
+            "auth.docker.io",
+            "production.cloudflare.docker.com",
+            "production.cloudfront.docker.com",
+            "docker-images-prod.6aa30f8b08e16409b46e0173d6de2f56.r2.cloudflarestorage.com",
+            // GitHub Container Registry.
+            "ghcr.io",
+            "pkg-containers.githubusercontent.com",
+            // Quay.
+            "quay.io",
+            "cdn01.quay.io",
+            "cdn02.quay.io",
+            "cdn03.quay.io",
+            "cdn04.quay.io",
+            "cdn05.quay.io",
+            "cdn06.quay.io",
+        ]);
+        policy.registries_only = true;
+        policy
+    }
+
     /// Creates a policy that allows every host. Requests are still logged.
     pub fn any() -> Self {
         Self::allow(["*"])
