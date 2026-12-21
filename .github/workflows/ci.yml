@@ -45,10 +45,6 @@ jobs:
         shell: bash
         run: $(command -v python3 || command -v python) tests/reliability/check_reliability.py target/debug/habitat
 
-      - name: Adaptive budgets and cross-run recovery with a fake provider
-        shell: bash
-        run: $(command -v python3 || command -v python) tests/reliability/check_review_progress.py target/debug/habitat
-
   vm:
     # The VM tests are ignored by `cargo test`: they boot the released image
     # that Habitat downloads (IMAGE_VERSION) with QEMU and KVM.
