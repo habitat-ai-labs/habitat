@@ -21,6 +21,7 @@ instructions = "builtin:security"
 
 [budget]
 strategy = "adaptive"
+pause_after_incomplete = 2
 initial_per_agent_usd = 0.08
 extension_usd = 0.04
 reserve_verifier_usd = 0.08

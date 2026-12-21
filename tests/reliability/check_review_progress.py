@@ -32,6 +32,7 @@ privacy = "none"
 budget_usd = 0.50
 [budget]
 strategy = "adaptive"
+pause_after_incomplete = 2
 initial_per_agent_usd = 0.08
 extension_usd = 0.04
 reserve_verifier_usd = 0.08
@@ -113,6 +114,15 @@ enabled = false
     assert not (state / "posted.json").exists(), log
     print("ok    unfinished reviewer contributes validated findings without posting")
     env["HABITAT_HOME"] = str(home / "runner2")
+    data, log = run([export([item])], [], 3, *ci, verifier=[verdict, done])
+    assert "reused completed reviewer" in log and data["status"] == "partial", log
+    calls.clear()
+    env["HABITAT_HOME"] = str(home / "runner3")
+    paused = subprocess.run([str(CLI), "review", "--repo", str(repo), *ci], env=env, cwd=home,
+                            capture_output=True, text=True, encoding="utf-8", timeout=60)
+    assert paused.returncode == 3 and "Automatic review paused" in paused.stderr and not calls, paused
+    print("ok    consecutive incomplete runs pause without a model call")
+    env["GITHUB_RUN_ATTEMPT"] = "2"
     data, log = run([export([item]), done], [], 0, *ci, verifier=[verdict, done])
     assert len(calls) == 4 and "reused completed reviewer" in log, log
     assert "prior.json" in json.dumps(calls[0]) and data["coverage"]["completed"] == 2, log

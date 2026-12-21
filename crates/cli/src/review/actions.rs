@@ -56,6 +56,7 @@ pub(super) struct Remote {
     number: u64,
     id: Option<u64>,
     pub message: String,
+    pub manual_retry: bool,
 }
 
 impl Remote {
@@ -77,6 +78,12 @@ impl Remote {
             issues: format!("repos/{}/issues", pr.repository()),
             number: pr.number,
             id: None,
+            manual_retry: (event["action"] == "labeled"
+                && event["label"]["name"] == "habitat-review")
+                || env::var("GITHUB_RUN_ATTEMPT")
+                    .ok()
+                    .and_then(|n| n.parse::<u64>().ok())
+                    .is_some_and(|n| n > 1),
             message: format!("Habitat is reviewing {}.", &pr.head[..8]),
         };
         let mut state = State::default();

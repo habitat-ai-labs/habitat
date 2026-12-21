@@ -16,6 +16,8 @@ pub(super) struct State {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub progress_digest: Option<String>,
     #[serde(default)]
+    pub incomplete_runs: u32,
+    #[serde(default)]
     usage: Usage,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     receipts: std::collections::BTreeMap<String, u64>,

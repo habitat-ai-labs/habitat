@@ -1109,6 +1109,21 @@ pub fn review(root: &Path, mut request: Request) -> Result<ExitCode, Box<dyn Err
             )
         })
         .transpose()?;
+    let pause_after = config
+        .budget
+        .as_ref()
+        .and_then(|policy| policy.pause_after_incomplete);
+    if let (Some(limit), Some(store)) = (pause_after, &store)
+        && let Some(remote) = &store.remote
+        && store.state.incomplete_runs >= limit
+        && !remote.manual_retry
+    {
+        eprintln!(
+            "Automatic review paused after {} incomplete runs. Re-run this workflow manually or apply the habitat-review label. No model calls were made.",
+            store.state.incomplete_runs
+        );
+        return Ok(ExitCode::from(3));
+    }
     let existing = History::open(root, &name);
     let reservation = match (&mut store, &pull) {
         (Some(store), Some(pr)) if config.limits.cumulative() => {
@@ -1524,6 +1539,15 @@ pub fn review(root: &Path, mut request: Request) -> Result<ExitCode, Box<dyn Err
             println!("Regression {}: {}", case.id, case.outcome());
         }
     }
+    if let Some(store) = &mut store
+        && store.remote.is_some()
+    {
+        store.state.incomplete_runs = if summary.status() == reliability::Status::Complete {
+            0
+        } else {
+            store.state.incomplete_runs.saturating_add(1)
+        };
+    }
     if let (Some(store), Some(path)) = (&mut store, cache_path) {
         store.state.progress_digest = if summary.status() == reliability::Status::Complete {
             None
@@ -1549,6 +1573,12 @@ pub fn review(root: &Path, mut request: Request) -> Result<ExitCode, Box<dyn Err
         }
     }
     let mut markdown = summary.markdown();
+    if let (Some(limit), Some(store)) = (pause_after, &store)
+        && store.remote.is_some()
+        && store.state.incomplete_runs >= limit
+    {
+        markdown.push_str("\n\n**Automatic reviews paused.** Re-run the latest workflow manually or apply the habitat-review label to retry within the remaining budget.\n");
+    }
     let mut report = summary.json();
     report["diff_base_sha"] = json!(since);
     report["incremental"] = json!(delta);

@@ -11,6 +11,7 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 #[serde(deny_unknown_fields)]
 pub(super) struct Policy {
     strategy: String,
+    pub pause_after_incomplete: Option<u32>,
     initial_per_agent_usd: f64,
     extension_usd: f64,
     reserve_verifier_usd: f64,
@@ -42,6 +43,7 @@ impl Policy {
             || amounts.iter().any(|v| !v.is_finite() || *v < 0.0)
             || self.initial_per_agent_usd < 0.000001
             || self.extension_usd < 0.000001
+            || self.pause_after_incomplete == Some(0)
             || count == 0
         {
             return Err("invalid adaptive review budget".into());
@@ -161,6 +163,7 @@ mod tests {
     fn limits_pool_and_preserves_follow_up_budget() {
         let policy = Policy {
             strategy: "adaptive".into(),
+            pause_after_incomplete: None,
             initial_per_agent_usd: 0.08,
             extension_usd: 0.04,
             reserve_verifier_usd: 0.08,
