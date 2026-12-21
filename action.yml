@@ -24,6 +24,9 @@ inputs:
   inline-comments:
     description: Post verified inline comments in addition to the summary
     default: 'true'
+  resume-reviewers:
+    description: Cache validated reviewer exports across runs of this PR
+    default: 'false'
   vm:
     description: Prepare QEMU, KVM and the VM image, so base settings with unit verification run tests in isolated VMs (Linux runners)
     default: 'false'
@@ -83,7 +86,17 @@ runs:
         set -euo pipefail
         git -c credential.helper= -c 'credential.helper=!gh auth git-credential' fetch --no-tags --no-recurse-submodules origin "+refs/pull/$PR/head:refs/remotes/pr/head"
         test "$(git rev-parse refs/remotes/pr/head)" = "$HEAD_SHA"
+    - name: Restore previous reviewer exports
+      if: inputs.resume-reviewers == 'true' && inputs.incremental == 'true'
+      uses: actions/cache/restore@v4
+      continue-on-error: true
+      with:
+        path: ${{ runner.temp }}/habitat-progress-${{ github.event.pull_request.number }}/progress.json
+        key: habitat-progress-v1-${{ github.event.pull_request.number }}-${{ github.run_id }}-${{ github.run_attempt }}
+        restore-keys: |
+          habitat-progress-v1-${{ github.event.pull_request.number }}-
     - name: Review the event revision
+      id: review
       shell: bash
       env:
         GH_TOKEN: ${{ inputs.github-token }}
@@ -92,17 +105,28 @@ runs:
         MODEL: ${{ inputs.model }}
         BUDGET: ${{ inputs.budget }}
         INCREMENTAL: ${{ inputs.incremental }}
+        RESUME: ${{ inputs.resume-reviewers }}
         INLINE: ${{ inputs.inline-comments }}
       run: |
         set -euo pipefail
         [[ "$INCREMENTAL" =~ ^(true|false)$ && "$INLINE" =~ ^(true|false)$ ]]
         export HABITAT_HOME="$HABITAT_REVIEW_DIR/home"
+        if [[ "$RESUME" == true && "$INCREMENTAL" == true ]]; then
+          export HABITAT_REVIEW_PROGRESS="$RUNNER_TEMP/habitat-progress-$PR/progress.json"
+        fi
         args=(review --pr "$PR" --actions-state --out "$HABITAT_REVIEW_DIR/report")
         if [[ "$INCREMENTAL" == true ]]; then args+=(--incremental); fi
         if [[ "$INLINE" == true ]]; then args+=(--post); fi
         if [[ -n "$MODEL" ]]; then args+=(--mind "$MODEL"); fi
         if [[ -n "$BUDGET" ]]; then args+=(--budget "$BUDGET"); fi
         "$HABITAT_REVIEW_DIR/habitat" "${args[@]}"
+    - name: Save incomplete reviewer exports
+      if: failure() && steps.review.outcome == 'failure' && inputs.resume-reviewers == 'true' && inputs.incremental == 'true'
+      uses: actions/cache/save@v4
+      continue-on-error: true
+      with:
+        path: ${{ runner.temp }}/habitat-progress-${{ github.event.pull_request.number }}/progress.json
+        key: habitat-progress-v1-${{ github.event.pull_request.number }}-${{ github.run_id }}-${{ github.run_attempt }}
     - name: Keep the reports
       if: always() && env.HABITAT_REVIEW_DIR != ''
       uses: actions/upload-artifact@v4

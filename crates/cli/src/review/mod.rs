@@ -30,6 +30,7 @@ use std::time::Duration;
 mod actions;
 mod budget;
 mod github;
+mod progress;
 mod regression;
 mod reliability;
 mod state;
@@ -1237,14 +1238,50 @@ pub fn review(root: &Path, mut request: Request) -> Result<ExitCode, Box<dyn Err
     let mut agents = Vec::new();
     let mut found = Vec::new();
     let mut lengths = std::collections::HashMap::new();
+    let cache_path = (request.actions_state && request.incremental)
+        .then(progress::path)
+        .flatten();
+    let scope = review_hash(&serde_json::to_vec(&(
+        "review-progress-v1",
+        &base,
+        &since,
+        &settings,
+        &config_text,
+        pull.as_ref().map(|p| (p.repository(), p.number)),
+    ))?);
+    let previous = cache_path.as_deref().and_then(|path| {
+        let digest = store.as_ref()?.state.progress_digest.as_deref()?;
+        progress::Progress::load(path, digest, &scope)
+    });
+    let mut progress = progress::Progress::new(scope, &head);
+    if let Some(saved) = previous {
+        roles.retain_mut(|role| {
+            if let Some((agent, items)) = saved.restore(&repo, &head, role, &workspace) {
+                progress.record(role, true, &items);
+                found.extend(items.into_iter().map(|f| (role.reviewer.clone(), f)));
+                agents.push(agent);
+                false
+            } else {
+                true
+            }
+        });
+    }
     run_roles(root, &mut parent, &roles, "reviewers")?;
     if let Some(pool) = &allocation {
         pool.extend(root, &mut parent, &roles)?;
     }
     for role in &roles {
         let (mut report, file) = gather(root, &mut parent, role, "findings.json")?;
+        let file = file.or_else(|| progress::partial(root, role));
         match file.map(|text| checked_findings(&text, &repo, &head, &mut lengths)) {
             Some(Ok(findings)) => {
+                progress.record(role, report.completed(), &findings);
+                if !report.completed() && !findings.is_empty() {
+                    report.outcome.push_str(&format!(
+                        "; recovered {} partial finding(s)",
+                        findings.len()
+                    ));
+                }
                 println!("  {}: {} finding(s)", role.role, findings.len());
                 found.extend(findings.into_iter().map(|f| (role.reviewer.clone(), f)));
             }
@@ -1254,6 +1291,9 @@ pub fn review(root: &Path, mut request: Request) -> Result<ExitCode, Box<dyn Err
         agents.push(report);
     }
 
+    let reviewers_complete = agents.iter().all(AgentReport::completed);
+    let fixing = fixing && reviewers_complete;
+    let generating = generating && reviewers_complete;
     let candidates = merge(found);
     std::fs::write(
         workspace.join("candidates.json"),
@@ -1483,6 +1523,13 @@ pub fn review(root: &Path, mut request: Request) -> Result<ExitCode, Box<dyn Err
             }
             println!("Regression {}: {}", case.id, case.outcome());
         }
+    }
+    if let (Some(store), Some(path)) = (&mut store, cache_path) {
+        store.state.progress_digest = if summary.status() == reliability::Status::Complete {
+            None
+        } else {
+            progress.save(&path)
+        };
     }
     if let (Some(store), Some(ticket)) = (&mut store, reservation) {
         store.settle(

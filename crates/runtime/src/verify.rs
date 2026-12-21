@@ -52,6 +52,11 @@ pub fn check_schema(schema: &Value) -> Result<(), String> {
         .map_err(|e| format!("output_schema is not a valid JSON Schema: {e}"))
 }
 
+/// Validate a recovered agent export without executing any commands.
+pub fn matches_schema(schema: &Value, value: &Value) -> bool {
+    jsonschema::validator_for(schema).is_ok_and(|validator| validator.is_valid(value))
+}
+
 /// The longest a `run:` check may take, in seconds.
 pub const RUN_TIMEOUT_SECONDS: u64 = 300;
 

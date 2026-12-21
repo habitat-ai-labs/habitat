@@ -28,8 +28,10 @@ is a good answer for a change with no problems.
 
 ## How to answer
 
-Write `findings.json` in your workspace with `file.write`, then call
-`finish`. Each finding:
+Save findings.json with file.write as soon as you confirm a problem. Rewrite
+the complete JSON object with all confirmed findings after each addition.
+Do not append. When done, ensure the file holds your final findings (or an
+empty array in the findings field) and call finish. Each finding:
 
 - `rule`: the id or name of the project rule it breaks, as written in the
   rules; `bug` for a defect; `security` for a vulnerability.

@@ -63,7 +63,7 @@ impl Summary {
     }
 
     pub(super) fn status(&self) -> Status {
-        if self.coverage().0 == 0 {
+        if self.coverage().0 == 0 && self.candidates.is_empty() {
             Status::Failed
         } else if self.agents.iter().any(|a| !a.completed())
             || self

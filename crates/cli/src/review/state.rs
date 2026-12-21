@@ -13,6 +13,8 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct State {
     checkpoint: Option<Checkpoint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress_digest: Option<String>,
     #[serde(default)]
     usage: Usage,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
