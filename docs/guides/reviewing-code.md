@@ -491,6 +491,52 @@ See the `cache` steps of `unit.before` and `unit.after` in `review.json` for
 `hit`, `miss`, `saved`, `oversize` or `write_failed`. A failed save still
 allows tests to run. The VM timeout includes cache transfers.
 
+### Run the project's services (experimental)
+
+`level = "full"` runs the same checks with the project's services up: a
+database, a queue, the API itself. Each VM gets a scratch disk for Docker
+and runs the Compose file from the change.
+
+```toml
+[verification]
+level = "full"
+
+[network]
+preset = "container-registries"   # or "registries": packages too
+
+[environment]
+memory_mib = 2048
+timeout_seconds = 900
+compose = "compose.yaml"            # in the repository
+ready = ["curl -sf http://api:8000/health"]
+seed = ["python3 scripts/seed.py"]  # optional
+test = ["python3 -m pytest -q tests/integration"]
+```
+
+In each VM, after `setup`:
+
+1. Docker starts on the scratch disk, pulls the services' images from the
+   container registries and builds the ones with `build:`.
+2. The network is closed.
+3. The services start. Each `ready` command is retried every 2 seconds until
+   it passes, for up to `ready_timeout_seconds` (default 120).
+4. `seed`, then `test` (or a generated regression test) run in the VM, next
+   to the services.
+5. The services' last 200 log lines are kept in `review.json` as a `logs`
+   step, whether the checks passed or not.
+
+The VM has no bridge or firewall, so every service runs on the VM's own
+network. Their names, host names and aliases resolve to `127.0.0.1`, so
+`http://api:8000` works from the tests and from other services, but two
+services can't listen on the same port. `ports` and `networks` in the
+Compose file are ignored.
+
+The change chooses which images are pulled, from the allowed registries
+only, and the VM holds no secrets. Images are pulled again in each VM, so
+each side of the comparison pays the download: keep them small. The scratch
+disk is 8 GiB by default (`scratch_mib`). `[cache] prepare` can't be used
+with services yet.
+
 ## Review status and exit codes
 
 Check `status` in `review.json` before interpreting an empty list of findings.

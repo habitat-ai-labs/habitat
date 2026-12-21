@@ -577,6 +577,9 @@ mod tests {
         for host in ["docker.io", "evil.ghcr.io", "pypi.org", "example.com"] {
             assert!(!policy.permits(host), "{host}");
         }
+        let both = EgressPolicy::registries();
+        assert!(both.permits("pypi.org") && both.permits("ghcr.io"));
+        assert!(!both.permits("example.com") && !both.permits("evil.pypi.org"));
         let proxy = Proxy::start(ProxyConfig::new(policy)).unwrap();
         let reply = ask(&proxy, "GET http://ghcr.io/v2/ HTTP/1.1\r\n\r\n");
         assert!(reply.starts_with("HTTP/1.1 403"), "{reply}");
