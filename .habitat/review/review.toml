@@ -19,6 +19,14 @@ instructions = "builtin:correctness"
 name = "security"
 instructions = "builtin:security"
 
+[budget]
+strategy = "adaptive"
+pause_after_incomplete = 2
+initial_per_agent_usd = 0.08
+extension_usd = 0.04
+reserve_verifier_usd = 0.08
+reserve_fixer_usd = 0.06
+
 [limits]
 per_review_usd = 0.50
 per_pr_usd = 2.00

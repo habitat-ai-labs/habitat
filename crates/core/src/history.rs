@@ -589,6 +589,7 @@ pub fn set_aside_usd(records: &[Record]) -> f64 {
         .iter()
         .map(|entry| match entry {
             LogEntry::Spawned { budget_usd, .. } => *budget_usd,
+            LogEntry::ChildBudget { added_usd, .. } => *added_usd,
             LogEntry::Collected { returned_usd, .. } => -returned_usd,
             _ => 0.0,
         })
@@ -841,6 +842,13 @@ mod tests {
         );
         assert_eq!(set_aside_usd(&parent.records().unwrap()), 0.5);
         parent
+            .append(LogEntry::ChildBudget {
+                child: "helper".into(),
+                added_usd: 0.1,
+            })
+            .unwrap();
+        assert!((set_aside_usd(&parent.records().unwrap()) - 0.6).abs() < 1e-9);
+        parent
             .append(LogEntry::Collected {
                 child: "helper".into(),
                 returned_usd: 0.2,
@@ -848,7 +856,7 @@ mod tests {
             })
             .unwrap();
         let records = parent.records().unwrap();
-        assert!((set_aside_usd(&records) - 0.3).abs() < 1e-9, "given back");
+        assert!((set_aside_usd(&records) - 0.4).abs() < 1e-9, "given back");
         assert!(collected(&records, "helper"));
 
         // The same, recorded by a tool in its result.
@@ -865,7 +873,7 @@ mod tests {
             .unwrap();
         let records = parent.records().unwrap();
         assert!(spawned(&records, "other"));
-        assert!((set_aside_usd(&records) - 0.55).abs() < 1e-9);
+        assert!((set_aside_usd(&records) - 0.65).abs() < 1e-9);
 
         parent
             .wait(&["helper".to_owned()], false, "2099-01-01T00:00:00Z")

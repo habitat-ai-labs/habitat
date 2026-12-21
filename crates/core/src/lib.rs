@@ -137,6 +137,8 @@ pub enum LogEntry {
         child_id: String,
         budget_usd: f64,
     },
+    /// Additional USD reserved for an existing child, including provider overruns.
+    ChildBudget { child: String, added_usd: f64 },
     /// This agent was made by a parent agent, which it works for.
     SpawnedBy { parent: String, parent_id: String },
     /// The agent sleeps until its children end: all of them, or the first

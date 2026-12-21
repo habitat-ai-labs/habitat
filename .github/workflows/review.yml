@@ -33,5 +33,6 @@ jobs:
       - uses: ./
         with:
           version: source
+          resume-reviewers: 'true'
           github-token: ${{ github.token }}
           openrouter-api-key: ${{ secrets.OPENROUTER_API_KEY }}

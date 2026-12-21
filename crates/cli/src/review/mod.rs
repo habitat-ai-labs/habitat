@@ -28,7 +28,9 @@ use std::process::{Command, ExitCode, Stdio};
 use std::time::Duration;
 
 mod actions;
+mod budget;
 mod github;
+mod progress;
 mod regression;
 mod reliability;
 mod state;
@@ -82,6 +84,7 @@ pub struct Config {
     /// The language findings are written in. Default: English.
     pub language: Option<String>,
     pub budget_usd: Option<f64>,
+    budget: Option<budget::Policy>,
     #[serde(default)]
     limits: state::Limits,
     #[serde(default)]
@@ -1092,6 +1095,35 @@ pub fn review(root: &Path, mut request: Request) -> Result<ExitCode, Box<dyn Err
         );
     }
     let children = (reviewers.len() * parts.len()) as u32 + 2 + u32::from(generating);
+    let count = reviewers.len() * parts.len();
+    let allocation = config
+        .budget
+        .as_ref()
+        .map(|b| {
+            b.allocate(
+                total,
+                count,
+                verifier.enabled.unwrap_or(true),
+                fixing,
+                generating,
+            )
+        })
+        .transpose()?;
+    let pause_after = config
+        .budget
+        .as_ref()
+        .and_then(|policy| policy.pause_after_incomplete);
+    if let (Some(limit), Some(store)) = (pause_after, &store)
+        && let Some(remote) = &store.remote
+        && store.state.incomplete_runs >= limit
+        && !remote.manual_retry
+    {
+        eprintln!(
+            "Automatic review paused after {} incomplete runs. Re-run this workflow manually or apply the habitat-review label. No model calls were made.",
+            store.state.incomplete_runs
+        );
+        return Ok(ExitCode::from(3));
+    }
     let existing = History::open(root, &name);
     let reservation = match (&mut store, &pull) {
         (Some(store), Some(pr)) if config.limits.cumulative() => {
@@ -1173,7 +1205,9 @@ pub fn review(root: &Path, mut request: Request) -> Result<ExitCode, Box<dyn Err
     }
 
     // Reviewers, side by side: one per part of the change for each.
-    let share = total * REVIEWERS_SHARE / (reviewers.len() * parts.len()) as f64;
+    let share = allocation
+        .as_ref()
+        .map_or(total * REVIEWERS_SHARE / count as f64, |pool| pool.initial);
     let mut roles = Vec::new();
     for (reviewer, text) in reviewers.iter().zip(&instructions) {
         let mind = reviewer.mind.clone().unwrap_or_else(|| mind.clone());
@@ -1219,11 +1253,50 @@ pub fn review(root: &Path, mut request: Request) -> Result<ExitCode, Box<dyn Err
     let mut agents = Vec::new();
     let mut found = Vec::new();
     let mut lengths = std::collections::HashMap::new();
+    let cache_path = (request.actions_state && request.incremental)
+        .then(progress::path)
+        .flatten();
+    let scope = review_hash(&serde_json::to_vec(&(
+        "review-progress-v1",
+        &base,
+        &since,
+        &settings,
+        &config_text,
+        pull.as_ref().map(|p| (p.repository(), p.number)),
+    ))?);
+    let previous = cache_path.as_deref().and_then(|path| {
+        let digest = store.as_ref()?.state.progress_digest.as_deref()?;
+        progress::Progress::load(path, digest, &scope)
+    });
+    let mut progress = progress::Progress::new(scope, &head);
+    if let Some(saved) = previous {
+        roles.retain_mut(|role| {
+            if let Some((agent, items)) = saved.restore(&repo, &head, role, &workspace) {
+                progress.record(role, true, &items);
+                found.extend(items.into_iter().map(|f| (role.reviewer.clone(), f)));
+                agents.push(agent);
+                false
+            } else {
+                true
+            }
+        });
+    }
     run_roles(root, &mut parent, &roles, "reviewers")?;
+    if let Some(pool) = &allocation {
+        pool.extend(root, &mut parent, &roles)?;
+    }
     for role in &roles {
         let (mut report, file) = gather(root, &mut parent, role, "findings.json")?;
+        let file = file.or_else(|| progress::partial(root, role));
         match file.map(|text| checked_findings(&text, &repo, &head, &mut lengths)) {
             Some(Ok(findings)) => {
+                progress.record(role, report.completed(), &findings);
+                if !report.completed() && !findings.is_empty() {
+                    report.outcome.push_str(&format!(
+                        "; recovered {} partial finding(s)",
+                        findings.len()
+                    ));
+                }
                 println!("  {}: {} finding(s)", role.role, findings.len());
                 found.extend(findings.into_iter().map(|f| (role.reviewer.clone(), f)));
             }
@@ -1233,6 +1306,9 @@ pub fn review(root: &Path, mut request: Request) -> Result<ExitCode, Box<dyn Err
         agents.push(report);
     }
 
+    let reviewers_complete = agents.iter().all(AgentReport::completed);
+    let fixing = fixing && reviewers_complete;
+    let generating = generating && reviewers_complete;
     let candidates = merge(found);
     std::fs::write(
         workspace.join("candidates.json"),
@@ -1463,6 +1539,22 @@ pub fn review(root: &Path, mut request: Request) -> Result<ExitCode, Box<dyn Err
             println!("Regression {}: {}", case.id, case.outcome());
         }
     }
+    if let Some(store) = &mut store
+        && store.remote.is_some()
+    {
+        store.state.incomplete_runs = if summary.status() == reliability::Status::Complete {
+            0
+        } else {
+            store.state.incomplete_runs.saturating_add(1)
+        };
+    }
+    if let (Some(store), Some(path)) = (&mut store, cache_path) {
+        store.state.progress_digest = if summary.status() == reliability::Status::Complete {
+            None
+        } else {
+            progress.save(&path)
+        };
+    }
     if let (Some(store), Some(ticket)) = (&mut store, reservation) {
         store.settle(
             ticket,
@@ -1481,6 +1573,12 @@ pub fn review(root: &Path, mut request: Request) -> Result<ExitCode, Box<dyn Err
         }
     }
     let mut markdown = summary.markdown();
+    if let (Some(limit), Some(store)) = (pause_after, &store)
+        && store.remote.is_some()
+        && store.state.incomplete_runs >= limit
+    {
+        markdown.push_str("\n\n**Automatic reviews paused.** Re-run the latest workflow manually or apply the habitat-review label to retry within the remaining budget.\n");
+    }
     let mut report = summary.json();
     report["diff_base_sha"] = json!(since);
     report["incremental"] = json!(delta);
@@ -1567,6 +1665,15 @@ fn run_roles(
         .iter()
         .filter(|r| !tree::ended(root, &r.name))
         .collect();
+    launch_roles(root, parent, waiting, label)
+}
+
+fn launch_roles(
+    root: &Path,
+    parent: &History,
+    waiting: Vec<&Role>,
+    label: &str,
+) -> Result<(), Box<dyn Error>> {
     if waiting.is_empty() {
         return Ok(());
     }
@@ -1642,6 +1749,7 @@ fn gather(
     output: &str,
 ) -> Result<(AgentReport, Option<String>), Box<dyn Error>> {
     let result = tree::collect(root, parent, &role.name)?;
+    budget::account(parent, &role.name, result.spent_usd)?;
     let file = result
         .folder
         .as_ref()
