@@ -10,10 +10,12 @@ import sys
 compose = sys.argv[1]
 config = subprocess.run(
     ["docker", "compose", "-f", compose, "config", "--format", "json"],
-    check=True,
     capture_output=True,
     text=True,
 )
+if config.returncode != 0:
+    sys.stderr.write(config.stderr)
+    sys.exit(f"Compose could not read {compose}: see its message above")
 project = json.loads(config.stdout)
 names, lines = set(), ["services:"]
 for name, service in sorted(project.get("services", {}).items()):
@@ -29,6 +31,10 @@ for name, service in sorted(project.get("services", {}).items()):
         "    networks: !reset null",
         "    ports: !reset []",
         "    links: !reset []",
+        # Some Docker versions refuse a host name on the host's network; the
+        # name still resolves through /etc/hosts.
+        "    hostname: !reset null",
+        "    domainname: !reset null",
     ]
     if service.get("build"):
         lines += ["    build:", "      network: host"]

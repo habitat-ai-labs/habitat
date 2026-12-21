@@ -777,7 +777,7 @@ mod tests {
         std::fs::write(repo.join("web/index.html"), "price=1\n").unwrap();
         std::fs::write(
             repo.join("compose.yaml"),
-            "services:\n  web:\n    build: ./web\n    ports: ['8080:8080']\n",
+            "services:\n  web:\n    build: ./web\n    hostname: webhost\n    ports: ['8080:8080']\n",
         )
         .unwrap();
         git(&["add", "."]);
@@ -794,7 +794,7 @@ timeout_seconds = 900
 scratch_mib = 2048
 setup = ["cp /bin/busybox web/busybox"]
 compose = "compose.yaml"
-ready = ["busybox wget -qO- http://web:8080/ >/dev/null"]
+ready = ["busybox wget -qO- http://webhost:8080/ >/dev/null"]
 seed = ["busybox wget -qO- http://web:8080/ > seeded"]
 test = ["grep -qx 'price=1' seeded"]
 "#,
