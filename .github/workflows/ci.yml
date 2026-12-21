@@ -66,6 +66,13 @@ jobs:
         run: |
           cargo test -p habitat-bodies -- --ignored --skip browser
           cargo test -p habitat-ai -- --ignored review::unit --skip cache_real_wheel_with_pypi
+      # Real registries can refuse anonymous pulls (rate limits): reported, never blocking.
+      - name: Pull real images through the broker
+        continue-on-error: true
+        env:
+          HABITAT_TEST_VM_IMAGES: ${{ runner.temp }}/habitat/images/x86_64
+          HABITAT_TEST_INTERNET: '1'
+        run: cargo test -p habitat-bodies -- --ignored pulls_images --nocapture
       - name: Review the example shop with its tests in VMs, against a fake provider
         env:
           HABITAT_RELIABILITY_VM_IMAGES: ${{ runner.temp }}/habitat/images/x86_64

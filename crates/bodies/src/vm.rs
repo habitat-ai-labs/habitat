@@ -1237,10 +1237,16 @@ mod tests {
     }
 
     /// Docker pulls real images through the broker, with only the container
-    /// registries allowed. Needs internet as well as an image.
+    /// registries allowed. Needs internet as well as an image, and
+    /// HABITAT_TEST_INTERNET=1: registries limit anonymous pulls, so it is
+    /// not part of the offline VM tests.
     #[test]
-    #[ignore = "boots a VM and pulls from Docker Hub and Quay; needs internet"]
+    #[ignore = "boots a VM and pulls from Docker Hub and Quay; see the doc comment"]
     fn a_real_vm_pulls_images_through_the_broker() {
+        if std::env::var("HABITAT_TEST_INTERNET").is_err() {
+            eprintln!("skipped: HABITAT_TEST_INTERNET is not set");
+            return;
+        }
         let images = PathBuf::from(std::env::var("HABITAT_TEST_VM_IMAGES").unwrap());
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("egress.jsonl");
