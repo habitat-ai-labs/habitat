@@ -19,6 +19,8 @@ use serde_json::{Value, json};
 /// Settings for one run of the loop.
 #[derive(Debug, Clone)]
 pub struct AgentConfig {
+    /// Track new evidence in code review roles only.
+    pub review: bool,
     /// Highest step number the loop may reach. Steps already in the log
     /// count. `None`: no step limit, the budget is the limit.
     pub max_steps: Option<u64>,
@@ -59,6 +61,7 @@ impl AgentConfig {
 impl Default for AgentConfig {
     fn default() -> Self {
         Self {
+            review: false,
             max_steps: Some(60),
             max_tokens: 8192,
             compact_at_tokens: 24_000,
@@ -97,6 +100,8 @@ pub enum AgentEnd {
         /// The call it kept making, in one line.
         call: String,
     },
+    /// Review actions stopped returning new evidence.
+    Stalled { step: u64 },
     /// It was asked to stop (see [`lifecycle::request_stop`]), for example
     /// because the agent that spawned it stopped. Retiring it is up to the
     /// caller.
@@ -313,6 +318,93 @@ fn repeat_key(call: &ToolCall, result: &Value) -> u64 {
     hasher.finish()
 }
 
+const STALL_NOTE: &str = "Eight actions returned no new evidence. Stop exploring, save your current results and finish. Four more unproductive actions will stop this review.";
+
+/// Count distinct evidence rather than tool arguments. Rebuild from replayed
+/// results as well, so restarting a budget-blocked reviewer cannot reset it.
+#[derive(Default)]
+pub struct ReviewProgress {
+    seen: std::collections::HashSet<u64>,
+    idle: u32,
+}
+
+impl ReviewProgress {
+    /// Whether this result added useful information.
+    pub fn observe(&mut self, tool: &str, result: &Value) -> bool {
+        use std::hash::{Hash, Hasher};
+        let mut fresh = false;
+        if result.get("error").is_none() && self.seen.len() < 100_000 {
+            let mut add = |scope: &str, line: &str| {
+                if line.trim().is_empty() || line == "No matches." || self.seen.len() >= 100_000 {
+                    return;
+                }
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                (scope, line).hash(&mut h);
+                fresh |= self.seen.insert(h.finish());
+            };
+            match tool {
+                "repo.read" | "repo.grep" | "file.read" => {
+                    let scope = result["path"].as_str().unwrap_or("");
+                    if let Some(content) = result["content"]
+                        .as_str()
+                        .or_else(|| result["results"].as_str())
+                        .or_else(|| result.as_str())
+                    {
+                        for line in content.lines() {
+                            add(scope, line);
+                        }
+                    }
+                }
+                "file.write"
+                    if result["path"].as_str().is_some_and(|path| {
+                        matches!(
+                            path,
+                            "findings.json" | "fixes.json" | "verdicts.json" | "regressions.json"
+                        )
+                    }) =>
+                {
+                    add(tool, &result.to_string())
+                }
+                _ if tool.starts_with("repo.") => add(tool, &result.to_string()),
+                _ => {}
+            }
+        }
+        self.idle = if fresh {
+            0
+        } else {
+            self.idle.saturating_add(1)
+        };
+        fresh
+    }
+
+    fn warn(&self) -> bool {
+        self.idle == 8
+    }
+    /// Twelve consecutive unproductive actions exhaust the review allowance.
+    pub fn stalled(&self) -> bool {
+        self.idle >= 12
+    }
+}
+
+#[test]
+fn review_progress_ignores_overlapping_windows_and_empty_searches() {
+    let mut p = ReviewProgress::default();
+    assert!(p.observe(
+        "repo.read",
+        &json!({"path":"a","content":"1: a\n2: b\n3: c"})
+    ));
+    for _ in 0..4 {
+        assert!(!p.observe("repo.read", &json!({"path":"a","content":"2: b\n3: c"})));
+        assert!(!p.observe("repo.grep", &json!({"results":"No matches."})));
+    }
+    assert!(p.warn());
+    assert!(p.observe("repo.read", &json!({"path":"a","content":"4: d"})));
+    for n in 1..=12 {
+        p.observe("repo.grep", &json!({"error":format!("bad {n}")}));
+        assert_eq!(p.stalled(), n == 12);
+    }
+}
+
 /// What to tell the model after an answer without tools. An answer cut at
 /// the output limit loses its tool call, and the model cannot see why.
 fn nudge(answer: &ModelResponse, max_tokens: u32) -> String {
@@ -365,6 +457,7 @@ pub fn run(
     let mut replayed_any = false;
     let mut noted = false;
     let mut told_news = config.news.as_deref();
+    let mut progress = ReviewProgress::default();
     let mut warned = false;
     let mut repeats: std::collections::HashMap<u64, u32> = std::collections::HashMap::new();
 
@@ -491,6 +584,15 @@ pub fn run(
         step += 1;
 
         if answer.tool_calls.is_empty() {
+            if config.review {
+                progress.observe("", &Value::Null);
+                if progress.stalled() && !outcome.was_replayed() {
+                    return Ok(AgentEnd::Stalled { step: step - 1 });
+                }
+                if progress.warn() {
+                    tell(&mut messages, STALL_NOTE);
+                }
+            }
             messages.push(Message::user(nudge(&answer, config.max_tokens)));
             continue;
         }
@@ -656,6 +758,15 @@ pub fn run(
                     looping.get_or_insert((step, description.clone()));
                 } else if *times >= REPEATS_TO_WARN {
                     notes.push(repeat_note(&description, *times));
+                }
+            }
+            if config.review && call.name != FINISH {
+                progress.observe(&call.name, outcome.value());
+                if progress.stalled() && !outcome.was_replayed() {
+                    return Ok(AgentEnd::Stalled { step });
+                }
+                if progress.warn() {
+                    notes.push(STALL_NOTE.to_owned());
                 }
             }
             results.push(Part::ToolResult {

@@ -3095,6 +3095,12 @@ fn run_agent(
         None => defaults.max_steps,
     };
     let config = AgentConfig {
+        review: runner
+            .history()
+            .manifest()?
+            .parent
+            .as_deref()
+            .is_some_and(|p| p.starts_with("review-")),
         max_steps,
         compact_at_tokens: compact_at,
         max_tokens: definition
@@ -3144,8 +3150,15 @@ fn run_agent(
     );
     drop(runner);
     let result = match result {
-        Ok(end @ (AgentEnd::StepLimit { .. } | AgentEnd::Looping { .. })) => {
+        Ok(
+            end
+            @ (AgentEnd::StepLimit { .. } | AgentEnd::Looping { .. } | AgentEnd::Stalled { .. }),
+        ) => {
             let (reason, help) = match end {
+                AgentEnd::Stalled { step } => (
+                    format!("at step {step} the review had 12 actions without new evidence"),
+                    "Check the partial findings before retrying.".to_owned(),
+                ),
                 AgentEnd::Looping { step, call } => (
                     format!(
                         "at step {step} it had made the same call {} times with the same result: {call}",
@@ -3218,7 +3231,9 @@ fn run_agent(
             println!("`{name}` is asleep until {until}. Run it after that time to continue.");
             Ok(ExitCode::SUCCESS)
         }
-        AgentEnd::StepLimit { .. } | AgentEnd::Looping { .. } => unreachable!("handled above"),
+        AgentEnd::StepLimit { .. } | AgentEnd::Looping { .. } | AgentEnd::Stalled { .. } => {
+            unreachable!("handled above")
+        }
     }
 }
 
