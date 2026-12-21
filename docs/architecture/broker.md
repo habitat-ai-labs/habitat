@@ -50,8 +50,11 @@ The VM gets a network only when the agent has somewhere to go:
 
 `--allow-domain` on `habitat run` overrides the definition's list.
 
-Reviews use two fixed presets instead of a list. Each allows only `CONNECT`
-on port 443 to exact host names, without subdomains:
+The broker also has two fixed presets instead of a list. Each allows only
+`CONNECT` on port 443 to exact host names, without subdomains. Reviews use
+the package registries today (`[network] preset = "package-registries"`);
+the container registries are for reviews that run services with Docker,
+which come next and can't be chosen in a review yet:
 
 | Preset | Hosts |
 | --- | --- |
