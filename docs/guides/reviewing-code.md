@@ -271,9 +271,8 @@ only its part as `diff-N.patch` and the names of the files in the others. It
 can still read any file at the head. The findings of all parts are merged as
 that reviewer's, and the verifier and the fixer see the whole change.
 
-The reviewers' half of the budget is shared among all the parts, so a split
-change gets the same budget as a small one, spread thinner. Raise
-`budget_usd` for large pull requests.
+Splitting increases the number of reviewers sharing the same budget.
+Consider adaptive allocation for uneven work across parts.
 
 ### Steps, budget and loops
 
@@ -284,13 +283,75 @@ times with the same result is going in circles and is stopped, after a
 warning at the third. With a mind that costs nothing (a local model), the
 budget can't stop it, so it stops at step 300.
 
+For review agents, Habitat also counts consecutive actions without fresh
+evidence. It checks numbered lines across overlapping reads, search results
+and output writes. Errors and empty searches add no evidence. After eight
+unproductive actions it asks for conclusions. After twelve it stops the
+agent. This heuristic cannot judge the relevance of every new line.
+
 ## Budget and privacy
 
-The reviewers share half of the budget equally, and a reviewer of a large
+By default the reviewers share half of the budget equally, and a reviewer of a large
 change shares its share among its parts. The verifier, optional
 regression agent and fixer run in that order. Each gets the remaining
 budget divided by the number of enabled roles still to run, including
 itself. Unspent funds carry forward within the same `budget_usd`.
+
+### Adaptive allocation
+
+To share unused reviewer funds, set the following on the base branch.
+
+```toml
+[budget]
+strategy = "adaptive"
+initial_per_agent_usd = 0.08
+extension_usd = 0.04
+reserve_verifier_usd = 0.08
+reserve_fixer_usd = 0.06
+pause_after_incomplete = 2
+```
+
+With three reviewers and a $0.50 review, $0.36 is available to reviewers
+when verification and fixing are on and generation is off. Each starts
+with up to $0.08. After a round, the parent collects unused funds and
+accounts for the paid answer that crossed each limit. Reviewers that ran
+out of funds after gathering new evidence can resume their histories in
+up to four rounds of extensions. The parent divides available funds equally
+among eligible reviewers, up to the extension amount per reviewer per round.
+It records each increase before launching the next round.
+
+Reserves protect the follow-up stages as a group. Generation reserves
+another fixer share. Combined reserves are capped at half the requested
+budget for small runs. Follow-up agents still split the remaining amount
+as each starts. Costs are known after a provider answers, so concurrent
+final responses may exceed a cap. Set a provider-side limit for a hard
+billing ceiling.
+
+In Actions, optional `pause_after_incomplete` stops automatic model calls
+for that PR after the specified number of consecutive incomplete reports.
+A complete report resets the counter. Manually rerun the current workflow
+or apply the `habitat-review` label to retry within the remaining caps.
+A paused invocation exits with code 3 before reserving money.
+
+### Partial results and Actions recovery
+
+Reviewers are asked to rewrite the complete findings file as they go.
+An unfinished reviewer's last valid export can be checked by the verifier.
+Coverage stays incomplete. Fix generation, VM execution and inline
+publication wait until all reviewers finish.
+
+Set `resume-reviewers: 'true'` on the reusable Action with incremental
+reviews enabled to cache up to 1 MiB of reviewer exports on failure.
+These may contain unverified findings and code excerpts. Enable this only
+where readers of the repository's Actions caches may see that content.
+No model transcripts, agent permissions or executable state are restored.
+The bot comment holds a digest for the cache. Missing or mismatched data
+causes fresh work. Only completed reviewers on the same revision, base,
+diff range and settings count toward coverage on retry. Other validated
+findings can guide a new reviewer. After a push, only findings on unchanged
+files from an ancestor are offered as leads, and each reviewer runs again.
+
+### Provider privacy
 
 `privacy = "zdr"` is the default: with an `openrouter/` mind, only providers
 that keep nothing and train on nothing get your code. A direct provider
@@ -499,7 +560,7 @@ The same status appears in the terminal and at the top of `REVIEW.md`.
 | Status | Exit | Meaning |
 | --- | --- | --- |
 | `complete` | 0 | Every reviewer and every required follow-up stage returned usable output. Findings may still need attention. |
-| `partial` | 3 | At least one reviewer succeeded, but another reviewer, follow-up stage or required VM check failed or ran out of budget. |
+| `partial` | 3 | Some findings or coverage survived an incomplete review, or an automatic review paused after repeated failures. |
 | `failed` | 1 | No reviewer returned usable output. |
 
 `coverage.completed` and `coverage.total` count reviewers only. See
