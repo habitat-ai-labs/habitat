@@ -589,6 +589,7 @@ pub fn set_aside_usd(records: &[Record]) -> f64 {
         .iter()
         .map(|entry| match entry {
             LogEntry::Spawned { budget_usd, .. } => *budget_usd,
+            LogEntry::ChildBudget { added_usd, .. } => *added_usd,
             LogEntry::Collected { returned_usd, .. } => -returned_usd,
             _ => 0.0,
         })

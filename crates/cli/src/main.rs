@@ -3776,6 +3776,9 @@ fn summarize(record: &Record) -> String {
         LogEntry::Spawned {
             child, budget_usd, ..
         } => format!("spawned    `{child}` with ${budget_usd:.2} of its budget"),
+        LogEntry::ChildBudget { child, added_usd } => {
+            format!("reserved an additional {added_usd:.4} USD for {child}")
+        }
         LogEntry::SpawnedBy { parent, .. } => format!("spawned by `{parent}`"),
         LogEntry::Wait {
             children,

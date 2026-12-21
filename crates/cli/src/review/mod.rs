@@ -28,6 +28,7 @@ use std::process::{Command, ExitCode, Stdio};
 use std::time::Duration;
 
 mod actions;
+mod budget;
 mod github;
 mod regression;
 mod reliability;
@@ -82,6 +83,7 @@ pub struct Config {
     /// The language findings are written in. Default: English.
     pub language: Option<String>,
     pub budget_usd: Option<f64>,
+    budget: Option<budget::Policy>,
     #[serde(default)]
     limits: state::Limits,
     #[serde(default)]
@@ -1092,6 +1094,20 @@ pub fn review(root: &Path, mut request: Request) -> Result<ExitCode, Box<dyn Err
         );
     }
     let children = (reviewers.len() * parts.len()) as u32 + 2 + u32::from(generating);
+    let count = reviewers.len() * parts.len();
+    let allocation = config
+        .budget
+        .as_ref()
+        .map(|b| {
+            b.allocate(
+                total,
+                count,
+                verifier.enabled.unwrap_or(true),
+                fixing,
+                generating,
+            )
+        })
+        .transpose()?;
     let existing = History::open(root, &name);
     let reservation = match (&mut store, &pull) {
         (Some(store), Some(pr)) if config.limits.cumulative() => {
@@ -1173,7 +1189,9 @@ pub fn review(root: &Path, mut request: Request) -> Result<ExitCode, Box<dyn Err
     }
 
     // Reviewers, side by side: one per part of the change for each.
-    let share = total * REVIEWERS_SHARE / (reviewers.len() * parts.len()) as f64;
+    let share = allocation
+        .as_ref()
+        .map_or(total * REVIEWERS_SHARE / count as f64, |pool| pool.initial);
     let mut roles = Vec::new();
     for (reviewer, text) in reviewers.iter().zip(&instructions) {
         let mind = reviewer.mind.clone().unwrap_or_else(|| mind.clone());
@@ -1220,6 +1238,9 @@ pub fn review(root: &Path, mut request: Request) -> Result<ExitCode, Box<dyn Err
     let mut found = Vec::new();
     let mut lengths = std::collections::HashMap::new();
     run_roles(root, &mut parent, &roles, "reviewers")?;
+    if let Some(pool) = &allocation {
+        pool.extend(root, &mut parent, &roles)?;
+    }
     for role in &roles {
         let (mut report, file) = gather(root, &mut parent, role, "findings.json")?;
         match file.map(|text| checked_findings(&text, &repo, &head, &mut lengths)) {
@@ -1567,6 +1588,15 @@ fn run_roles(
         .iter()
         .filter(|r| !tree::ended(root, &r.name))
         .collect();
+    launch_roles(root, parent, waiting, label)
+}
+
+fn launch_roles(
+    root: &Path,
+    parent: &History,
+    waiting: Vec<&Role>,
+    label: &str,
+) -> Result<(), Box<dyn Error>> {
     if waiting.is_empty() {
         return Ok(());
     }
@@ -1642,6 +1672,7 @@ fn gather(
     output: &str,
 ) -> Result<(AgentReport, Option<String>), Box<dyn Error>> {
     let result = tree::collect(root, parent, &role.name)?;
+    budget::account(parent, &role.name, result.spent_usd)?;
     let file = result
         .folder
         .as_ref()
