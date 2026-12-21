@@ -50,6 +50,18 @@ The VM gets a network only when the agent has somewhere to go:
 
 `--allow-domain` on `habitat run` overrides the definition's list.
 
+Reviews use two fixed presets instead of a list. Each allows only `CONNECT`
+on port 443 to exact host names, without subdomains:
+
+| Preset | Hosts |
+| --- | --- |
+| Package registries | `pypi.org`, `files.pythonhosted.org`, `registry.npmjs.org`, `index.crates.io`, `static.crates.io`, `crates.io` |
+| Container registries | Docker Hub (`registry-1.docker.io`, `auth.docker.io` and its layer storage: `production.cloudflare.docker.com`, `production.cloudfront.docker.com`, `docker-images-prod.6aa30f8b08e16409b46e0173d6de2f56.r2.cloudflarestorage.com`), `ghcr.io` and `pkg-containers.githubusercontent.com`, `quay.io` and `cdn01.quay.io` to `cdn06.quay.io` |
+
+A registry that sends layers from another host, such as Docker Hub's
+storage in some AWS regions, is refused there; the egress log shows the
+host.
+
 ## Secrets
 
 Secrets are registered per machine, by name, with where their value comes
