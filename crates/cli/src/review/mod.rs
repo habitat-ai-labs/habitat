@@ -908,6 +908,7 @@ pub fn review(root: &Path, mut request: Request) -> Result<ExitCode, Box<dyn Err
         let plan = unit_plan
             .as_mut()
             .ok_or("[cache] requires unit verification")?;
+        plan.check_cache(&config.cache)?;
         let folder = root
             .parent()
             .ok_or("missing Habitat home")?
@@ -1433,7 +1434,16 @@ pub fn review(root: &Path, mut request: Request) -> Result<ExitCode, Box<dyn Err
         && run_suite
     {
         plan.enable_resume(parent.dir().join("verification"));
-        println!("Running unit checks in isolated VMs...");
+        let label = if plan.has_services() {
+            "Checks with services"
+        } else {
+            "Unit checks"
+        };
+        if plan.has_services() {
+            println!("Running checks with the project's services in isolated VMs...");
+        } else {
+            println!("Running unit checks in isolated VMs...");
+        }
         let evidence = plan.verify(
             &crate::images_dir(root),
             &workspace.join("unit"),
@@ -1441,7 +1451,7 @@ pub fn review(root: &Path, mut request: Request) -> Result<ExitCode, Box<dyn Err
             &head,
             combined.as_deref(),
         );
-        println!("Unit checks: {}", evidence.outcome);
+        println!("{label}: {}", evidence.outcome);
         let can_run = evidence.outcome != "error";
         summary.unit = Some(evidence);
         for case in &mut summary.regressions {

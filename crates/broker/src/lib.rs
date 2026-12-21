@@ -10,6 +10,35 @@ use habitat_core::SecretRef;
 pub mod proxy;
 pub use proxy::{Proxy, ProxyConfig, Secret};
 
+/// Package registries: Python, JavaScript and Rust.
+const PACKAGE_REGISTRIES: &[&str] = &[
+    "pypi.org",
+    "files.pythonhosted.org",
+    "registry.npmjs.org",
+    "index.crates.io",
+    "static.crates.io",
+    "crates.io",
+];
+
+/// Container registries: Docker Hub (the registry, its tokens, and where
+/// layers live), GitHub's and Quay's.
+const CONTAINER_REGISTRIES: &[&str] = &[
+    "registry-1.docker.io",
+    "auth.docker.io",
+    "production.cloudflare.docker.com",
+    "production.cloudfront.docker.com",
+    "docker-images-prod.6aa30f8b08e16409b46e0173d6de2f56.r2.cloudflarestorage.com",
+    "ghcr.io",
+    "pkg-containers.githubusercontent.com",
+    "quay.io",
+    "cdn01.quay.io",
+    "cdn02.quay.io",
+    "cdn03.quay.io",
+    "cdn04.quay.io",
+    "cdn05.quay.io",
+    "cdn06.quay.io",
+];
+
 /// Policy deciding which hosts an agent may reach.
 #[derive(Debug, Clone, Default)]
 pub struct EgressPolicy {
@@ -32,14 +61,16 @@ impl EgressPolicy {
 
     /// Exact package registry endpoints. The proxy accepts only CONNECT on port 443.
     pub fn package_registries() -> Self {
-        let mut policy = Self::allow([
-            "pypi.org",
-            "files.pythonhosted.org",
-            "registry.npmjs.org",
-            "index.crates.io",
-            "static.crates.io",
-            "crates.io",
-        ]);
+        Self::registries_of(PACKAGE_REGISTRIES)
+    }
+
+    /// Both presets: package and container registries.
+    pub fn registries() -> Self {
+        Self::registries_of(&[PACKAGE_REGISTRIES, CONTAINER_REGISTRIES].concat())
+    }
+
+    fn registries_of(hosts: &[&str]) -> Self {
+        let mut policy = Self::allow(hosts.iter().copied());
         policy.registries_only = true;
         policy
     }
@@ -48,27 +79,7 @@ impl EgressPolicy {
     /// GitHub's and Quay's, with the storage their layers are served from.
     /// The proxy accepts only CONNECT on port 443.
     pub fn container_registries() -> Self {
-        let mut policy = Self::allow([
-            // Docker Hub: the registry, its tokens, and where layers live.
-            "registry-1.docker.io",
-            "auth.docker.io",
-            "production.cloudflare.docker.com",
-            "production.cloudfront.docker.com",
-            "docker-images-prod.6aa30f8b08e16409b46e0173d6de2f56.r2.cloudflarestorage.com",
-            // GitHub Container Registry.
-            "ghcr.io",
-            "pkg-containers.githubusercontent.com",
-            // Quay.
-            "quay.io",
-            "cdn01.quay.io",
-            "cdn02.quay.io",
-            "cdn03.quay.io",
-            "cdn04.quay.io",
-            "cdn05.quay.io",
-            "cdn06.quay.io",
-        ]);
-        policy.registries_only = true;
-        policy
+        Self::registries_of(CONTAINER_REGISTRIES)
     }
 
     /// Creates a policy that allows every host. Requests are still logged.

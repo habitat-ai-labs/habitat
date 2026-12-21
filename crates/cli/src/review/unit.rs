@@ -22,6 +22,8 @@ enum Level {
     #[default]
     Static,
     Unit,
+    /// Unit, with the project's services running in Docker.
+    Full,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -37,6 +39,24 @@ enum Preset {
     #[default]
     Offline,
     PackageRegistries,
+    ContainerRegistries,
+    /// Package and container registries.
+    Registries,
+}
+
+impl Preset {
+    fn policy(self) -> Option<EgressPolicy> {
+        match self {
+            Self::Offline => None,
+            Self::PackageRegistries => Some(EgressPolicy::package_registries()),
+            Self::ContainerRegistries => Some(EgressPolicy::container_registries()),
+            Self::Registries => Some(EgressPolicy::registries()),
+        }
+    }
+
+    fn pulls_images(self) -> bool {
+        matches!(self, Self::ContainerRegistries | Self::Registries)
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -63,6 +83,15 @@ pub(super) struct Environment {
     timeout_seconds: u64,
     setup: Vec<String>,
     test: Vec<String>,
+    /// Full verification: the Compose file of the services, in the repository.
+    compose: Option<String>,
+    /// Commands that pass once the services are ready, each retried.
+    ready: Vec<String>,
+    ready_timeout_seconds: u64,
+    /// Commands that load data into the running services, before the tests.
+    seed: Vec<String>,
+    /// The scratch disk for Docker's images, in MiB.
+    scratch_mib: u64,
 }
 
 impl Default for Environment {
@@ -78,6 +107,11 @@ impl Default for Environment {
             timeout_seconds: 300,
             setup: vec![],
             test: vec![],
+            compose: None,
+            ready: vec![],
+            ready_timeout_seconds: 120,
+            seed: vec![],
+            scratch_mib: 8192,
         }
     }
 }
@@ -89,7 +123,9 @@ impl Verification {
                 return Err("verification.retries requires unit verification".into());
             }
             if env.is_some() || network.preset != Preset::Offline {
-                return Err("[environment] requires [verification] level = \"unit\"".into());
+                return Err(
+                    "[environment] requires [verification] level = \"unit\" or \"full\"".into(),
+                );
             }
             return Ok(None);
         }
@@ -116,8 +152,61 @@ impl Verification {
             return Err("verification.retries must be 0-2".into());
         }
         e.preset = network.preset;
+        services(self.level == Level::Full, &e)?;
         Ok(Some(e))
     }
+}
+
+/// Checks the services settings: they come with full verification only.
+fn services(full: bool, e: &Environment) -> Result<()> {
+    let Some(compose) = &e.compose else {
+        if full {
+            return Err(
+                "full verification needs [environment] compose, the Compose file of the services"
+                    .into(),
+            );
+        }
+        if !e.ready.is_empty() || !e.seed.is_empty() {
+            return Err(
+                "[environment] ready and seed need level = \"full\" and a compose file".into(),
+            );
+        }
+        return Ok(());
+    };
+    if !full {
+        return Err("[environment] compose needs [verification] level = \"full\"".into());
+    }
+    let safe = |c: char| c.is_ascii_alphanumeric() || "._-/".contains(c);
+    if compose.is_empty()
+        || compose.starts_with('/')
+        || !compose.chars().all(safe)
+        || compose
+            .split('/')
+            .any(|part| part.is_empty() || part == "..")
+    {
+        return Err("compose must be a relative path in the repository, with letters, digits, ., _, - and /".into());
+    }
+    if e.ready.is_empty() {
+        return Err("full verification needs [environment] ready: commands that pass once the services answer".into());
+    }
+    if e.ready
+        .iter()
+        .chain(&e.seed)
+        .any(|c| c.trim().is_empty() || c.contains('\0'))
+    {
+        return Err("[environment] ready and seed commands must not be empty".into());
+    }
+    if !e.preset.pulls_images() {
+        return Err("full verification pulls images: set [network] preset = \"container-registries\", or \"registries\" to also reach package registries".into());
+    }
+    if !(1..=3600).contains(&e.ready_timeout_seconds) || !(1024..=262_144).contains(&e.scratch_mib)
+    {
+        return Err(
+            "invalid services settings: ready_timeout_seconds 1-3600, scratch_mib 1024-262144"
+                .into(),
+        );
+    }
+    Ok(())
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -238,6 +327,19 @@ impl Environment {
         self.resume_dir = Some(folder);
     }
 
+    /// Whether this plan runs services with Docker.
+    pub fn has_services(&self) -> bool {
+        self.compose.is_some()
+    }
+
+    /// Refuses cache settings that can't work with this plan.
+    pub fn check_cache(&self, cache: &CacheOptions) -> Result<()> {
+        if self.has_services() && !cache.prepare.is_empty() {
+            return Err("[cache] prepare can't be combined with full verification yet: the services' images are pulled after the change is in the VM".into());
+        }
+        Ok(())
+    }
+
     pub fn enable_cache(&mut self, cache: CacheOptions, folder: std::path::PathBuf) {
         self.cache = cache;
         self.cache_dir = folder;
@@ -256,15 +358,19 @@ impl Environment {
         let mut config = VmConfig::find(images, logs)?;
         config.cpus = self.cpu;
         config.memory_mib = self.memory_mib;
+        if self.compose.is_some() {
+            config.scratch_mib = Some(self.scratch_mib);
+        }
         let warmup = !self.cache.prepare.is_empty();
-        let proxy =
-            if self.preset == Preset::PackageRegistries && (!self.setup.is_empty() || warmup) {
-                let mut policy = ProxyConfig::new(EgressPolicy::package_registries());
+        let needs_network = !self.setup.is_empty() || warmup || self.compose.is_some();
+        let proxy = match self.preset.policy() {
+            Some(policy) if needs_network => {
+                let mut policy = ProxyConfig::new(policy);
                 policy.log = Some(logs.join("egress.jsonl"));
                 Some(Proxy::start(policy)?)
-            } else {
-                None
-            };
+            }
+            _ => None,
+        };
         config.network = proxy.as_ref().map(Proxy::port);
         let mut vm = VmBody::new(config, logs.join("empty"));
         vm.start()?;
@@ -291,13 +397,19 @@ impl Environment {
             let remaining = Duration::from_secs(self.timeout_seconds)
                 .checked_sub(start.elapsed())
                 .ok_or("unit timeout")?;
-            let mut exec = if stage == "regression" {
-                Exec::new(
+            let mut exec = match stage {
+                "regression" => Exec::new(
                     "python3",
                     &["-I", "-c", include_str!("regression_runner.py")],
-                )
-            } else {
-                Exec::sh(line)
+                ),
+                // The command comes on stdin, so it is never quoted into the loop.
+                "ready" => Exec::sh(&format!(
+                    "cmd=$(cat); end=$(($(date +%s) + {})); \
+                     until sh -c \"$cmd\"; do \
+                     [ \"$(date +%s)\" -lt \"$end\" ] || exit 1; sleep 2; done",
+                    self.ready_timeout_seconds
+                )),
+                _ => Exec::sh(line),
             }
             .timeout(remaining);
             if self.cache.enabled {
@@ -326,6 +438,13 @@ impl Environment {
                     Some(11) => Ok(false),
                     _ => Err("regression did not complete exactly one unittest".into()),
                 };
+            }
+            if !out.success() && stage == "ready" {
+                return Err(format!(
+                    "the services were not ready: ready command {index} did not pass within {}s",
+                    self.ready_timeout_seconds
+                )
+                .into());
             }
             if !out.success() && (stage != "test" || matches!(out.code, Some(126 | 127))) {
                 return Err(format!("{stage} command {index} could not complete").into());
@@ -357,6 +476,24 @@ impl Environment {
         for (i, line) in self.setup.iter().enumerate() {
             execute(&vm, steps, "setup", i + 1, line, None)?;
         }
+        let compose = self.compose.as_ref().map(|file| {
+            format!("docker compose -f {file} -f /tmp/habitat-services.override.yaml --ansi never")
+        });
+        if let (Some(file), Some(compose)) = (&self.compose, &compose) {
+            execute(&vm, steps, "services", 1, "habitat-docker start", None)?;
+            let images = format!(
+                "set -e\npython3 -I -c \"$(cat)\" {file} >/dev/null\n\
+                 {compose} pull --ignore-buildable --quiet\n{compose} build --quiet"
+            );
+            execute(
+                &vm,
+                steps,
+                "services",
+                2,
+                &images,
+                Some(include_str!("services_override.py").as_bytes()),
+            )?;
+        }
         if !warmup {
             vm.disconnect_network();
         }
@@ -367,17 +504,52 @@ impl Environment {
         {
             steps.push(Step::cache(entry.save(&vm).unwrap_or("write_failed")));
         }
-        // Generated code enters a separate guest only after setup, cache export
-        // and network teardown. It cannot alter the configured suite's results.
-        if let Some(source) = regression {
-            return execute(&vm, steps, "regression", 1, "", Some(source.as_bytes()));
-        }
-        for (i, line) in self.test.iter().enumerate() {
-            if !execute(&vm, steps, "test", i + 1, line, None)? {
-                return Ok(false);
+        let result = (|| {
+            if let Some(compose) = &compose {
+                execute(&vm, steps, "services", 3, &format!("{compose} up -d"), None)?;
+                for (i, line) in self.ready.iter().enumerate() {
+                    execute(&vm, steps, "ready", i + 1, line, Some(line.as_bytes()))?;
+                }
+                for (i, line) in self.seed.iter().enumerate() {
+                    execute(&vm, steps, "seed", i + 1, line, None)?;
+                }
+            }
+            // Generated code enters a separate guest only after setup, cache
+            // export and network teardown. It cannot alter the configured
+            // suite's results.
+            if let Some(source) = regression {
+                return execute(&vm, steps, "regression", 1, "", Some(source.as_bytes()));
+            }
+            for (i, line) in self.test.iter().enumerate() {
+                if !execute(&vm, steps, "test", i + 1, line, None)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        })();
+        if let Some(compose) = &compose {
+            // The services' own logs are evidence too, whatever happened.
+            let logs = Exec::sh(&format!(
+                "{compose} logs --no-color --timestamps --tail 200"
+            ))
+            .timeout(Duration::from_secs(30));
+            if let Ok(out) = vm.exec_private(&logs) {
+                let text = |bytes: &[u8]| {
+                    let tail = &bytes[bytes.len().saturating_sub(8192)..];
+                    String::from_utf8_lossy(tail).into_owned()
+                };
+                steps.push(Step {
+                    stage: "logs".into(),
+                    index: 1,
+                    exit: out.code,
+                    timed_out: out.timed_out,
+                    truncated: out.stdout.len() > 8192 || out.stderr.len() > 8192,
+                    stdout: text(&out.stdout),
+                    stderr: text(&out.stderr),
+                });
             }
         }
-        Ok(true)
+        result
     }
 
     pub fn verify(
@@ -508,6 +680,143 @@ mod tests {
         );
         let config: Config = toml::from_str("[network]\npreset='package-registries'").unwrap();
         assert!(config.verification.plan(None, config.network).is_err());
+    }
+
+    fn full(extra: &str) -> Result<Option<Environment>> {
+        let config: Config = toml::from_str(&format!(
+            "[verification]\nlevel='full'\n[network]\npreset='container-registries'\n\
+             [environment]\ntest=['true']\n{extra}"
+        ))?;
+        config.verification.plan(config.environment, config.network)
+    }
+
+    #[test]
+    fn full_verification_needs_compose_ready_and_registries() {
+        let ok = full("compose='deploy/compose.yaml'\nready=['curl -sf http://api/']").unwrap();
+        assert!(ok.unwrap().has_services());
+        for (extra, why) in [
+            ("ready=['true']", "compose"),
+            ("compose='compose.yaml'", "ready"),
+            ("compose='/etc/compose.yaml'\nready=['true']", "relative"),
+            ("compose='../compose.yaml'\nready=['true']", "relative"),
+            ("compose='a b.yaml'\nready=['true']", "relative"),
+            ("compose='compose.yaml'\nready=[' ']", "empty"),
+            (
+                "compose='compose.yaml'\nready=['true']\nscratch_mib=10",
+                "scratch_mib",
+            ),
+        ] {
+            let err = full(extra).unwrap_err().to_string();
+            assert!(err.contains(why), "{extra}: {err}");
+        }
+        let offline: Config = toml::from_str(
+            "[verification]\nlevel='full'\n[environment]\ntest=['true']\ncompose='c.yaml'\nready=['true']",
+        )
+        .unwrap();
+        let err = offline
+            .verification
+            .plan(offline.environment, offline.network);
+        assert!(
+            err.unwrap_err()
+                .to_string()
+                .contains("container-registries")
+        );
+        let unit: Config = toml::from_str(
+            "[verification]\nlevel='unit'\n[environment]\ntest=['true']\ncompose='c.yaml'\nready=['true']",
+        )
+        .unwrap();
+        let err = unit.verification.plan(unit.environment, unit.network);
+        assert!(err.unwrap_err().to_string().contains("level = \"full\""));
+        let both: Config = toml::from_str(
+            "[verification]\nlevel='full'\n[network]\npreset='registries'\n\
+             [environment]\ntest=['true']\ncompose='c.yaml'\nready=['true']\nseed=['true']",
+        )
+        .unwrap();
+        assert!(
+            both.verification
+                .plan(both.environment, both.network)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn full_verification_does_not_take_a_cache_prepared_before_the_change() {
+        let plan = full("compose='c.yaml'\nready=['true']").unwrap().unwrap();
+        let config: Config = toml::from_str("[cache]\nenabled=true\nprepare=['true']").unwrap();
+        assert!(plan.check_cache(&config.cache).is_err());
+        let config: Config = toml::from_str("[cache]\nenabled=true").unwrap();
+        assert!(plan.check_cache(&config.cache).is_ok());
+    }
+
+    #[test]
+    #[ignore = "needs QEMU and HABITAT_TEST_VM_IMAGES"]
+    fn full_verification_builds_and_runs_services_on_both_sides() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path();
+        let git = |args: &[&str]| {
+            let ok = Command::new("git")
+                .current_dir(repo)
+                .args(["-c", "user.name=test", "-c", "user.email=test@example.org"])
+                .args(["-c", "commit.gpgsign=false", "-c", "core.autocrlf=false"])
+                .args(args)
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok);
+        };
+        git(&["init", "-q"]);
+        std::fs::create_dir(repo.join("web")).unwrap();
+        // An image built from nothing but the VM's busybox: no registry needed.
+        std::fs::write(
+            repo.join("web/Dockerfile"),
+            "FROM scratch\nCOPY busybox /bin/busybox\nCOPY index.html /www/index.html\n\
+             CMD [\"/bin/busybox\", \"sh\", \"-c\", \"echo web-started; \
+             exec /bin/busybox httpd -f -p 8080 -h /www\"]\n",
+        )
+        .unwrap();
+        std::fs::write(repo.join("web/index.html"), "price=1\n").unwrap();
+        std::fs::write(
+            repo.join("compose.yaml"),
+            "services:\n  web:\n    build: ./web\n    ports: ['8080:8080']\n",
+        )
+        .unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "fixture"]);
+        let config: Config = toml::from_str(
+            r#"
+[verification]
+level = "full"
+[network]
+preset = "container-registries"
+[environment]
+memory_mib = 1024
+timeout_seconds = 900
+scratch_mib = 2048
+setup = ["cp /bin/busybox web/busybox"]
+compose = "compose.yaml"
+ready = ["busybox wget -qO- http://web:8080/ >/dev/null"]
+seed = ["busybox wget -qO- http://web:8080/ > seeded"]
+test = ["grep -qx 'price=1' seeded"]
+"#,
+        )
+        .unwrap();
+        let env = config
+            .verification
+            .plan(config.environment, config.network)
+            .unwrap()
+            .unwrap();
+        let images = std::path::PathBuf::from(std::env::var_os("HABITAT_TEST_VM_IMAGES").unwrap());
+        let patch = "--- a/web/index.html\n+++ b/web/index.html\n@@ -1 +1 @@\n-price=1\n+price=2\n";
+        let evidence = env.verify(&images, &repo.join("logs"), repo, "HEAD", Some(patch));
+        assert_eq!(evidence.outcome, "regression", "{evidence:?}");
+        let logs = evidence.before.iter().find(|s| s.stage == "logs").unwrap();
+        assert!(logs.stdout.contains("web-started"), "{logs:?}");
+        assert!(
+            evidence
+                .before
+                .iter()
+                .any(|s| s.stage == "ready" && s.exit == Some(0))
+        );
     }
 
     #[test]

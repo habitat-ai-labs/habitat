@@ -140,7 +140,7 @@ impl Checkpoint {
             files.push((path, meta.len(), meta.modified().ok()?));
         }
         let inputs = serde_json::to_vec(&(
-            "vm-check-v1",
+            "vm-check-v2",
             head,
             review_hash(tar),
             patch,
@@ -153,6 +153,13 @@ impl Checkpoint {
             &plan.test,
             plan.preset,
             &plan.cache,
+            (
+                &plan.compose,
+                &plan.ready,
+                plan.ready_timeout_seconds,
+                &plan.seed,
+                plan.scratch_mib,
+            ),
         ))
         .ok()?;
         Some(Self {
