@@ -127,11 +127,20 @@ Each line has a `kind` field. v0 kinds:
 | `granted` | The owner gives a permission on a machine | `permission`, `body` |
 | `revoked` | A permission is taken away (by the owner, on move, on retirement) | `permission`, `reason` |
 | `spawned` | The agent spawns a child; `budget_usd` of its budget is set aside for it | `child`, `child_id`, `budget_usd` |
+| `child_budget` | The parent sets aside more of its budget for an existing child | `child`, `added_usd` |
 | `spawned_by` | The agent is created as a child of another | `parent`, `parent_id` |
 | `wait` | The agent sleeps until its children end (all, or `any`), or until a time | `children`, `any`, `until` |
 | `collected` | The agent receives what a child that ended left: the budget it did not spend, and its files under `children/<child>/` | `child`, `returned_usd`, `files` |
 | `limits` | The budget or lifetime changes and the goal stays | `limits` |
 | `halted` | A run stopped before the goal was met | `halt` (`retrying` or `blocked`), `reason`, optional `retry_at` |
+
+The amount set aside for children is the sum of `spawned.budget_usd`
+and `child_budget.added_usd` minus the sum of `collected.returned_usd`,
+with a floor of zero. Each `added_usd` is a positive increment in USD,
+not a replacement total. It can reserve an extension or account for a
+provider response that already cost more than the reservation. It does
+not record another model call. When the child's limit changes, the child
+records `limits` in its own history.
 
 In a `model_call` response, `cost_usd` is what the call cost; when the
 provider reported none, it is an estimate at a default price and
