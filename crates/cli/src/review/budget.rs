@@ -33,20 +33,38 @@ impl Policy {
         fix: bool,
         generate: bool,
     ) -> Result<Pool> {
-        let amounts = [
-            self.initial_per_agent_usd,
-            self.extension_usd,
-            self.reserve_verifier_usd,
-            self.reserve_fixer_usd,
-        ];
-        if self.strategy != "adaptive"
-            || amounts.iter().any(|v| !v.is_finite() || *v < 0.0)
-            || self.initial_per_agent_usd < 0.000001
-            || self.extension_usd < 0.000001
-            || self.pause_after_incomplete == Some(0)
-            || count == 0
-        {
-            return Err("invalid adaptive review budget".into());
+        let config = ".habitat/review/review.toml";
+        if self.strategy != "adaptive" {
+            return Err(format!("set budget.strategy to 'adaptive' in {config}").into());
+        }
+        for (key, value, minimum) in [
+            (
+                "initial_per_agent_usd",
+                self.initial_per_agent_usd,
+                0.000001,
+            ),
+            ("extension_usd", self.extension_usd, 0.000001),
+            ("reserve_verifier_usd", self.reserve_verifier_usd, 0.0),
+            ("reserve_fixer_usd", self.reserve_fixer_usd, 0.0),
+        ] {
+            if !value.is_finite() || value < minimum {
+                return Err(format!(
+                    "set budget.{key} in {config} to a finite amount of at least {minimum} USD"
+                )
+                .into());
+            }
+        }
+        if self.pause_after_incomplete == Some(0) {
+            return Err(format!(
+                "set budget.pause_after_incomplete in {config} to a positive integer or omit it"
+            )
+            .into());
+        }
+        if count == 0 {
+            return Err(format!(
+                "no reviewers selected: enable at least one [[reviewers]] entry in {config}"
+            )
+            .into());
         }
         // Scale reserves down together when a caller requests a tiny review.
         let reserve = if verify {
@@ -159,16 +177,87 @@ impl Pool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn limits_pool_and_preserves_follow_up_budget() {
-        let policy = Policy {
+
+    fn policy() -> Policy {
+        Policy {
             strategy: "adaptive".into(),
             pause_after_incomplete: None,
             initial_per_agent_usd: 0.08,
             extension_usd: 0.04,
             reserve_verifier_usd: 0.08,
             reserve_fixer_usd: 0.06,
-        };
+        }
+    }
+
+    #[test]
+    fn errors_identify_the_setting_and_the_required_value() {
+        for (invalid, key, remedy) in [
+            (
+                Policy {
+                    strategy: "auto".into(),
+                    ..policy()
+                },
+                "strategy",
+                "'adaptive'",
+            ),
+            (
+                Policy {
+                    initial_per_agent_usd: 0.0,
+                    ..policy()
+                },
+                "initial_per_agent_usd",
+                "0.000001",
+            ),
+            (
+                Policy {
+                    extension_usd: f64::NAN,
+                    ..policy()
+                },
+                "extension_usd",
+                "0.000001",
+            ),
+            (
+                Policy {
+                    reserve_verifier_usd: -0.1,
+                    ..policy()
+                },
+                "reserve_verifier_usd",
+                "at least 0",
+            ),
+            (
+                Policy {
+                    reserve_fixer_usd: f64::INFINITY,
+                    ..policy()
+                },
+                "reserve_fixer_usd",
+                "finite",
+            ),
+            (
+                Policy {
+                    pause_after_incomplete: Some(0),
+                    ..policy()
+                },
+                "pause_after_incomplete",
+                "positive integer",
+            ),
+        ] {
+            let msg = invalid
+                .allocate(0.5, 3, true, true, false)
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(
+                msg.contains(&format!("budget.{key}"))
+                    && msg.contains(remedy)
+                    && msg.contains("review.toml"),
+                "{msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn limits_pool_and_preserves_follow_up_budget() {
+        let policy = policy();
         let pool = policy.allocate(0.50, 3, true, true, false).unwrap();
         assert_eq!(pool.initial, 0.08);
         assert!((pool.ceiling - 0.36).abs() < 1e-9);
