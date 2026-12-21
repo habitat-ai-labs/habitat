@@ -1236,6 +1236,50 @@ mod tests {
         );
     }
 
+    /// Docker pulls real images through the broker, with only the container
+    /// registries allowed. Needs internet as well as an image.
+    #[test]
+    #[ignore = "boots a VM and pulls from Docker Hub and Quay; needs internet"]
+    fn a_real_vm_pulls_images_through_the_broker() {
+        let images = PathBuf::from(std::env::var("HABITAT_TEST_VM_IMAGES").unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("egress.jsonl");
+        let mut proxy_config =
+            habitat_broker::ProxyConfig::new(habitat_broker::EgressPolicy::container_registries());
+        proxy_config.log = Some(log.clone());
+        let proxy = habitat_broker::Proxy::start(proxy_config).unwrap();
+        let mut config = VmConfig::find(&images, dir.path()).unwrap();
+        config.boot_timeout = Duration::from_secs(300);
+        config.memory_mib = 1024;
+        config.scratch_mib = Some(4096);
+        config.network = Some(proxy.port());
+        let mut body = VmBody::new(config, dir.path().join("ws"));
+        body.start().unwrap();
+        let script = "set -e\n\
+             habitat-docker start\n\
+             docker pull -q busybox:1.37\n\
+             docker pull -q quay.io/prometheus/busybox:latest\n\
+             docker run --rm --network host busybox:1.37 echo from-docker-hub\n\
+             docker run --rm --network host quay.io/prometheus/busybox:latest echo from-quay\n\
+             curl -sf https://example.com/ >/dev/null && echo leaked || echo blocked\n";
+        let out = body
+            .exec(&Exec::sh(script).timeout(Duration::from_secs(900)))
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        body.stop().unwrap();
+        let logged = std::fs::read_to_string(&log).unwrap_or_default();
+        assert!(out.success(), "{stdout}\n{stderr}\n{logged}");
+        assert!(
+            stdout.contains("from-docker-hub") && stdout.contains("from-quay"),
+            "{stdout}"
+        );
+        assert!(
+            stdout.contains("blocked"),
+            "only registries are reachable: {stdout}"
+        );
+    }
+
     /// Drives Lightpanda inside a real VM. Needs an image built with
     /// LIGHTPANDA set, in HABITAT_TEST_VM_IMAGES, and HABITAT_TEST_BROWSER=1.
     #[test]

@@ -564,6 +564,25 @@ mod tests {
     }
 
     #[test]
+    fn container_registry_preset_is_exact() {
+        let policy = EgressPolicy::container_registries();
+        for host in [
+            "registry-1.docker.io",
+            "AUTH.docker.io",
+            "ghcr.io",
+            "cdn03.quay.io",
+        ] {
+            assert!(policy.permits(host), "{host}");
+        }
+        for host in ["docker.io", "evil.ghcr.io", "pypi.org", "example.com"] {
+            assert!(!policy.permits(host), "{host}");
+        }
+        let proxy = Proxy::start(ProxyConfig::new(policy)).unwrap();
+        let reply = ask(&proxy, "GET http://ghcr.io/v2/ HTTP/1.1\r\n\r\n");
+        assert!(reply.starts_with("HTTP/1.1 403"), "{reply}");
+    }
+
+    #[test]
     fn forwards_allowed_hosts_and_refuses_others() {
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("egress.jsonl");
